@@ -52,7 +52,7 @@ packages:
   - name: k1LoW/mo@v1.8.2
   # --- editor: neovim + 検索バックエンド (fzf-lua) / linter / formatter ---
   - name: neovim/neovim@v0.12.6
-  - name: BurntSushi/ripgrep@15.2.0
+  - name: BurntSushi/ripgrep@16.0.0
   - name: sharkdp/fd@v10.5.2
   # treesitter パーサーのビルドに必要 (tree-sitter-manager.nvim)
   - name: tree-sitter/tree-sitter@v0.27.2
