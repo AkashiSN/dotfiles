@@ -8,8 +8,9 @@
 #
 # 出力: hookSpecificOutput.additionalContext（Claude のコンテキストへ注入される）
 #
-# 登録は private_dot_claude/settings.json.tmpl の PostToolUse で行う。
-# hooks は全設定ソースがマージされるため、他の層に同じ登録を書くと二重に走る。
+# 登録は Claude Code 設定の PostToolUse で、policy 層かユーザ層のどちらか 1 か所だけに書く
+# (どちらに置くかはリポジトリの CLAUDE.md の対応表を見る)。hooks は全設定ソースがマージされる
+# ため、両方に書くと二重に走る。
 set -uo pipefail
 
 command -v jq >/dev/null 2>&1 || exit 0

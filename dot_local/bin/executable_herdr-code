@@ -1,0 +1,49 @@
+#!/bin/bash
+# herdr-code - カレントディレクトリを VS Code で開く (SSH 先なら手元の PC の Remote-SSH)
+#
+# 実際に行うこと:
+#   1. portfwd-open --vscode でカレントディレクトリを手元の PC の portfwd daemon へ送る
+#   2. daemon が vscode://vscode-remote/ssh-remote+<host><dir> を開き、VS Code が
+#      Remote-SSH でこのホストへ接続してそのディレクトリを開く
+#   3. 1 が届かない (SSH で入っていない、逆チャネルが無い) ときは、このホストの VS Code の
+#      code コマンドがあればそれで開く (手元の mac で herdr を使っているときなど)
+#   4. どちらもできなければ理由を herdr の通知に出す (type = "shell" は出力の行き場が無いため)
+#
+# LC_PORTFWD_HOST を ~/.config/portfwd/host から補う理由:
+#   herdr のコマンドはサーバ起動時の環境で動くので、変数を引き継いでいないことがある。
+#   値はシェル起動時に dot_config/shell/env.sh が保存しているので、それを使う。
+#
+# 使用方法:
+#   herdr-code
+#   - herdr の <prefix> v から herdr-here 越しに呼ばれ、フォーカス中ペインの前面プロセスの
+#     cwd (Claude Code が worktree へ移っていればその worktree) を開く。
+#
+# 関連: portfwd-open / herdr-here / docs/herdr-cheatsheet.md / docs/portfwd-cheatsheet.md
+set -uo pipefail
+
+if [ -z "${LC_PORTFWD_HOST:-}" ]; then
+	host_file="${XDG_CONFIG_HOME:-$HOME/.config}/portfwd/host"
+	if [ -r "$host_file" ]; then
+		read -r LC_PORTFWD_HOST <"$host_file" || true
+		export LC_PORTFWD_HOST
+	fi
+fi
+
+if err=$("$HOME/.local/bin/portfwd-open" --vscode "$PWD" 2>&1); then
+	exit 0
+fi
+
+# このホストの VS Code の CLI。macOS は PATH に入れていなくてもアプリ内の実体を使う。
+code_bin=$(command -v code 2>/dev/null) ||
+	code_bin="/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+if [ -x "$code_bin" ] && "$code_bin" --new-window "$PWD" >/dev/null 2>&1; then
+	exit 0
+fi
+
+# popup や shell の PATH に herdr がある保証は無いので、herdr が渡す実体パスを優先する
+herdr_bin=${HERDR_BIN_PATH:-herdr}
+if [ -n "${HERDR_SOCKET_PATH:-}" ] && command -v "$herdr_bin" >/dev/null 2>&1; then
+	"$herdr_bin" notification show "VS Code を開けませんでした" --body "$err" >/dev/null 2>&1 || true
+fi
+printf '%s\n' "$err" >&2
+exit 1

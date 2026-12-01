@@ -225,6 +225,37 @@ Host <alias>
 - 非 Windows は `Tag portfwd` を付けると `Match tagged portfwd` ブロックの `ControlMaster` が
   効く。Windows は `Tag` が使えないので付けない（`RemoteForward` は元から Host ブロック側）。
 
+## VS Code で開く（`portfwd-open --vscode`）
+
+URL の代わりに **SSH 先のディレクトリ**を送ると、手元の PC の VS Code が Remote-SSH で
+その SSH 先へ接続し、そのディレクトリを開く。herdr の `<prefix> v`（`herdr-code`、
+[herdr-cheatsheet.md](herdr-cheatsheet.md#カスタムコマンドpopup)）がこれを呼ぶ。
+
+```sh
+portfwd-open --vscode          # カレントディレクトリ
+portfwd-open --vscode ~/repo   # 指定したディレクトリ（実パスに解決して送る）
+```
+
+```
+remote: {"host": $LC_PORTFWD_HOST, "vscode": "/home/<user>/repo"} を portfwd.sock へ POST
+local : portfwd daemon が受信
+   1. URL と同じく SetEnv LC_PORTFWD_HOST の照合
+   2. vscode://vscode-remote/ssh-remote+<host>/home/<user>/repo?windowId=_blank を組み立てて開く
+```
+
+- `<host>` は手元の ssh config の Host 別名（= `LC_PORTFWD_HOST`）。VS Code の Remote-SSH も
+  同じ `~/.ssh/config` を読むので、`ProxyCommand` もそのまま使われる。
+- `windowId=_blank` は VS Code の URL ハンドラが解釈するクエリで、最後に使ったウィンドウを
+  置き換えずに新しいウィンドウで開かせる。
+- **リレーは張らない。** 接続は VS Code が自分で ssh を張る。
+- URI は daemon 側で組み立てる。リモートから受け取るのはパスだけなので、vscode:// を
+  任意に開ける口にはならない。パスは絶対パスに限り、制御文字と `\` を含むものは拒否する。
+- 手元の PC に VS Code と Remote - SSH 拡張が要る。`vscode://` は VS Code のインストール時に
+  OS へ登録される。
+- `--vscode` のディレクトリが無ければ終了コード 2（`ディレクトリがありません: <dir>`）。
+- **SSH 先の `<prefix> v` を使うには、手元の daemon がこの版である必要がある。** 旧版の daemon は
+  `{"host","vscode"}` を `host/url がありません` で拒否する。
+
 ## 逆チャネルがユーザごとに分かれる理由
 
 逆チャネルの listen 端は **Unix domain socket**（`$XDG_RUNTIME_DIR/portfwd.sock`
@@ -264,7 +295,8 @@ Host <alias>
     その別ホストのリモート loopback へ中継してしまう。
 - 同じ callback ポートに **別ホスト**の通知が来たら reject する。張り替えると先行フローの
   ブラウザ callback を後発ホストへ誤配送してしまうため、奪わない。
-- http/https 以外のスキームは開かない。
+- http/https 以外のスキームは開かない。VS Code（`vscode://`）だけは例外だが、URI はリモートから
+  受け取らず daemon が組み立てる（上の「VS Code で開く」）。
 - reject / error は **HTTP 4xx** で返すため `portfwd-open` が非ゼロ終了する。これにより逆チャネルに
   届かない／弾かれた場合は各ツールが従来動作へフォールバックする（`aws login` は `--remote`）。
   - **限界**: SOCKS5 CONNECT の失敗はリレー確立後（通知に 200 を返した後）に起きるため、

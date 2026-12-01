@@ -2,8 +2,9 @@
 """portfwd - SSH 先のブラウザ起動をローカルへ転送するローカル daemon.
 
 リモートの portfwd-open シムが RemoteForward 経由で 127.0.0.1:55999 へ
-{"host","url"} を POST する。SSH 先の listen 端は Unix domain socket
-(/run/user/<uid>/portfwd.sock) で、この daemon が受けるローカル側は TCP のまま。
+{"host","url"} を POST する。{"host","vscode"} のときは、SSH 先のそのディレクトリを
+VS Code の Remote-SSH で開く（`portfwd-open --vscode`、herdr の prefix+v）。
+SSH 先の listen 端は Unix domain socket (/run/user/<uid>/portfwd.sock) で、この daemon が受けるローカル側は TCP のまま。
 daemon は url の callback ポートをローカルで listen し、
 その ssh 接続の DynamicForward(SOCKS5) を通してリモートの同じポートへ中継したうえで、
 ローカルのブラウザを開く。
@@ -19,6 +20,7 @@ daemon の寿命は OS のサービスマネージャ（macOS は launchd、Wind
 import http.client
 import json
 import os
+import posixpath
 import re
 import socket
 import subprocess
@@ -29,7 +31,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 PORT = int(os.environ.get("PORTFWD_PORT", "55999"))
 # 未設定なら OS ごとの既定を使う（darwin=open / windows=os.startfile / それ以外=xdg-open）。
@@ -514,20 +516,45 @@ def _open_url(url):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _vscode_uri(host, path):
+    """SSH 先のディレクトリを Remote-SSH で開く vscode:// URI を組み立てる。不正なら None。
+
+    URI はリモートから受け取らず、ここで組み立てる。任意のスキームを開ける口にしないため。
+    host は ssh config の Host 別名（= LC_PORTFWD_HOST）で、Remote-SSH も同じ ssh config を
+    読むのでそのまま使える。path は絶対パスに限り、制御文字を含むものは弾く。
+    windowId=_blank で、最後に使ったウィンドウを置き換えずに新しいウィンドウで開く。"""
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    if re.search(r'[\x00-\x1f\x7f\\]', path):
+        return None
+    path = posixpath.normpath(path)
+    if path.startswith("//"):
+        path = "/" + path.lstrip("/")
+    return f"vscode://vscode-remote/ssh-remote+{host}{quote(path, safe='/')}?windowId=_blank"
+
+
 def handle_notification(payload: dict) -> str:
     """1 通知を処理し、結果メッセージを返す。例外は投げず "ok:" / "reject:" / "error:"
     で始まる文字列で返す（do_POST が prefix で HTTP ステータスを決める）。"""
     host = payload.get("host")
     url = payload.get("url")
-    if not host or not url:
+    vscode = payload.get("vscode")
+    if not host or not (url or vscode):
         return "reject: host/url がありません"
+    if url and vscode:
+        return "reject: url と vscode は同時に指定できません"
     try:
-        if not re.fullmatch(r'[A-Za-z0-9._-]+', host):
+        if not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9._-]+', host):
             return f"reject: 不正な host ({host})"
-        parsed = urlparse(url)
-        # http/https のみ開く（file:// や javascript: などの踏み台化を防ぐ）。
-        if parsed.scheme not in ("http", "https"):
-            return f"reject: 非対応スキーム ({parsed.scheme or 'なし'})"
+        if vscode:
+            target = _vscode_uri(host, vscode)
+            if target is None:
+                return f"reject: 不正なパス ({vscode})"
+        else:
+            parsed = urlparse(url)
+            # http/https のみ開く（file:// や javascript: などの踏み台化を防ぐ）。
+            if parsed.scheme not in ("http", "https"):
+                return f"reject: 非対応スキーム ({parsed.scheme or 'なし'})"
 
         # ssh config 上で明示的にオプトインされたホストか確かめる。SetEnv で送っている
         # LC_PORTFWD_HOST が通知の host と一致することが条件。callback の有無に関わらず必須。
@@ -536,6 +563,11 @@ def handle_notification(payload: dict) -> str:
             return f"reject: ssh -G {host} が失敗しました"
         if f"LC_PORTFWD_HOST={host}" not in conf.get("setenv", []):
             return f"reject: {host} は portfwd 対象ではありません (SetEnv 不一致)"
+
+        # VS Code は Remote-SSH が自分で ssh を張るので、リレーは要らない。
+        if vscode:
+            _open_url(target)
+            return f"ok: via {host}, opened {target}"
 
         # URL から localhost のポートが読み取れたときだけリレーする。OAuth の authorize URL
         # なら redirect_uri の callback ポート、ローカルのページ URL ならそのポート。どちらでも

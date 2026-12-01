@@ -45,7 +45,7 @@ session
 | **session** | — | herdr サーバそのもの | `herdr` | `<prefix> q` でデタッチ | — |
 | **workspace** (= space) | `spaces` 節 | cwd + git ブランチ。タブを束ねる | `<prefix> shift+n` | `<prefix> w` ピッカー / `<prefix> g` navigate | `w2Q` |
 | **tab** | space の下 | ペインのレイアウト 1 つ | `<prefix> c` | `<prefix> 1..9` / `<prefix> p` / `<prefix> n` | `w2Q:t1` |
-| **pane** | — | 端末 1 つ | `<prefix> v` / `<prefix> -` | `<prefix> h/j/k/l` | `w2Q:p1` |
+| **pane** | — | 端末 1 つ | `<prefix> \` / `<prefix> -` | `<prefix> h/j/k/l` | `w2Q:p1` |
 | **agent** | `agents` 節 | pane で検出された AI CLI | pane で `claude` 等を起動 | `<prefix> g` | （pane に付く） |
 
 > **pane の番号は tab ではなく space 単位**。`w2Q:t2` の中の pane が `w2Q:p2` になっている
@@ -175,7 +175,7 @@ flowchart LR
 | `<prefix> p` / `<prefix> n` | 前 / 次のタブ | workspaces / tabs |
 | `<prefix> 1..9` | **タブ**を番号で切替 | workspaces / tabs |
 | `<prefix> shift+x` | タブを閉じる | workspaces / tabs |
-| `<prefix> v` | ペインを縦分割 | panes |
+| `<prefix> \` | ペインを縦分割（既定は `<prefix> v` だが、そこは VS Code に譲っている。横分割の `-` と形で対になるキー） | panes |
 | `<prefix> -` | ペインを横分割 | panes |
 | `<prefix> x` | ペインを閉じる | panes |
 | `<prefix> shift+p` | ペイン名変更 | panes |
@@ -220,6 +220,7 @@ PostToolUse hook（`worktree-enter-reminder.sh`、[Claude Code チートシー�
 | `<prefix> f` | yazi を popup で開く（プレビュー付きファイラ。テキストファイルは `Enter` で `$EDITOR`(=nvim)） |
 | `<prefix> m` | md を選んで `mo` に渡す（**ブラウザ**で開く。mermaid・全文検索・保存即反映が要るとき。選択 UI は `Tab` で複数選択、`Ctrl-R` は選ばずにタブを開き直す、`Ctrl-G` は `.gitignore` 対象も出す） |
 | `<prefix> shift+m` | glow を popup で開く（**端末内**の markdown ビューア。ペインを見ながらざっと読む用） |
+| `<prefix> v` | そのディレクトリを **VS Code** で開く（popup は出ない。SSH 先なら手元 PC の VS Code が Remote-SSH で接続。下記） |
 
 **閉じ方**: popup は**中のコマンドが終了したときだけ**閉じる（gitui / yazi / glow とも `q`）。
 popup は Escape を含む全ての入力を中のアプリへ渡すため、herdr 側に「popup だけ閉じる」キーは無い。
@@ -227,6 +228,17 @@ popup は Escape を含む全ての入力を中のアプリへ渡すため、her
 選択 UI だけで、表示そのものはブラウザへ出るため（`Esc` で何も選ばずに閉じてもよい）。詳細は
 [git 差分レビュー チートシート](git-diff-cheatsheet.md) と
 [Markdown プレビュー チートシート](markdown-preview-cheatsheet.md)。
+
+**VS Code（`<prefix> v`）の中身**: `type = "shell"` で裏で動くのは `~/.local/bin/herdr-code`（chezmoi ソース =
+`dot_local/bin/executable_herdr-code`）。他と同じく `herdr-here` を挟んでフォーカス中ペインの cwd へ移り、
+`portfwd-open --vscode` でそのパスを手元 PC の portfwd daemon へ送る。daemon が
+`vscode://vscode-remote/ssh-remote+<host><path>?windowId=_blank` を開き、VS Code が Remote-SSH で SSH 先へ
+接続して**新しいウィンドウ**で開く（`<host>` は `LC_PORTFWD_HOST` = 手元の ssh config の Host 別名。仕組みは
+[portfwd-cheatsheet.md](portfwd-cheatsheet.md#vs-code-で開くportfwd-open---vscode)）。
+逆チャネルに届かない（手元の mac で herdr を直接使っている、SSH が切れている）ときは、このホストの
+`code` コマンド（macOS は PATH に無くても `/Applications/Visual Studio Code.app` の中の実体）で
+`code --new-window <cwd>` を開く。どちらもできなければ herdr の通知で理由を出す
+（端末には何も出ないため）。
 
 `<prefix> m` の一覧は既定で `.gitignore` などの**無視設定に従う**ので、`.superpowers/` や
 `docs/superpowers/` に溜まるエージェントの作業ログは出ない。**`Ctrl-G`** で無視設定を外した一覧と
@@ -298,7 +310,8 @@ yazi 内で `.` を押せば一時的にトグルできる。
 | `[experimental] switch_ascii_input_source_in_prefix` | `true` | prefix モード中だけ ASCII 配列へ一時切替し、抜けたら元へ戻す（日本語 IME 有効のまま prefix を取りこぼさない。macOS 専用） |
 | `[experimental] reveal_hidden_cursor_for_cjk_ime` | `true` | claude/codex など自前カーソル描画の TUI でも IME 候補ウィンドウが追従する |
 | `[experimental] cjk_ime_agents` | `["claude","codex","kiro","cline"]` | カーソル追従を実際に使うエージェントに限定 |
-| `[[keys.command]]` | `<prefix> d` = gitui / `<prefix> f` = yazi | 差分確認とファイル探索を popup で。nvim を開かずサッと見る用（詳細は上の「カスタムコマンド（popup）」） |
+| `[keys] split_vertical` | `prefix+backslash` | 既定の `prefix+v` を VS Code に譲るための退避。横分割の `prefix+minus` と形で対にする |
+| `[[keys.command]]` | `<prefix> d` = difit / `<prefix> shift+d` = gitui / `<prefix> f` = yazi / `<prefix> m` = mo / `<prefix> shift+m` = glow / `<prefix> v` = VS Code | 差分確認・ファイル探索・md 閲覧を popup で。nvim を開かずサッと見る用。VS Code だけは popup を出さず裏で開く（詳細は上の「カスタムコマンド（popup）」） |
 
 > **`onboarding` をわざわざ書いている理由**: herdr はウィザードで選ばせたあと
 > `~/.config/herdr/config.toml` へ `onboarding = false` を**自分で書き戻す**。ソース側が
@@ -418,7 +431,7 @@ PC とスマホで同じエージェントを触りたいときは、エージ�
 | --- | --- |
 | shpool による SSH 切断耐性ラッパー | herdr の永続セッション（サーバ常駐） + `herdr --remote` |
 | `claude --remote-control`（モバイル操作） | `herdr --remote <ssh-target>` でセッションへアタッチ。加えて SSH 接続先で引数なしの `claude` は zsh ラッパー（`50-functions.zsh`）が `--remote-control` を自動付与する |
-| ide.lua の codex/claude/terminal パネル配置 | `<prefix> v` / `<prefix> -` で分割し、各ペインで `codex` / `claude` を直接起動 |
+| ide.lua の codex/claude/terminal パネル配置 | `<prefix> \` / `<prefix> -` で分割し、各ペインで `codex` / `claude` を直接起動 |
 | 非フォーカス端末の追従スクロール自作 | herdr のペイン管理・サイドバーで状態を把握 |
 | nvim ide.lua の CJK IME 回避（SIGUSR1/Resync 等） | `[experimental]` の CJK IME オプション |
 | 狭画面フォールバック（iPad/Termius） | `[ui] mobile_width_threshold` によるモバイル 1 カラムレイアウト |

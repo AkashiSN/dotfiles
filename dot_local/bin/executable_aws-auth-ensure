@@ -23,9 +23,9 @@
 #     立っていれば、打つべきコマンドを案内して非ゼロ終了する
 #
 # --wait: 走り続けているアプリの中から呼ばれるモード。
-#   Claude Code の awsAuthRefresh 設定がここを引数なしで呼ぶ (~/.claude/settings.json、
-#   private_dot_claude/modify_settings.json.tmpl)。認証パネルの中で走るため、ログイン UI を
-#   このプロセスで出すことはできない。そこでログインは aws-login の委譲 (herdr の popup、
+#   Claude Code の awsAuthRefresh 設定がここを引数なしで呼ぶ (設定は Claude Code の policy 層か
+#   ユーザ層。どちらに置くかはリポジトリの CLAUDE.md の対応表を見る)。認証パネルの中で走るため、
+#   ログイン UI をこのプロセスで出すことはできない。そこでログインは aws-login の委譲 (herdr の popup、
 #   無理ならタブ) に任せ、ここでは認証が通るまで待つ。呼び出し元はこの間ブロックされるので、
 #   通ればアプリを起動し直さずに復帰する。
 #   プロファイルを省略すると AWS_PROFILE を使う。SDK が資格情報を解決するときに見るのと同じ

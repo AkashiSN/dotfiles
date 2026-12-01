@@ -45,10 +45,11 @@ $S/identities.sh "$(pwd)" codex   # → <team> <reviewer>
 ```bash
 S=~/.agents/skills/agmsg/scripts
 
-codex-spawn <reviewer> --fresh            # 起動。ペインが開く。最後に「seat を記録した」と出る
+since=$(date -u +%Y-%m-%dT%H:%M:%SZ)              # 返信待ちの起点。spawn と send より前に取る
+codex-spawn <reviewer> --fresh                    # 起動。ペインが開く。最後に「seat を記録した」と出る
 $S/delivery.sh status codex "$(pwd)"              # → Codex bridge: ... alive を確認してから送る
 $S/send.sh <team> <self> <reviewer> "<依頼>"
-# 返信を待つ: $S/history.sh <team> に "<reviewer> → <self>" が現れる
+# 返信を待つ（下の「返信を待つ」）
 $S/despawn.sh <team> <self> <reviewer> --force    # 片付け → status=forced
 $S/delivery.sh status codex "$(pwd)"              # → no identities registered for this project
 ```
@@ -59,6 +60,30 @@ $S/delivery.sh status codex "$(pwd)"              # → no identities registered
 
 依頼文には**対象ファイル・変更の背景・見てほしい観点**を書く。背景が無いと、意図的な設計を
 バグとして報告される。
+
+## 返信を待つ
+
+「`since` 以降に `<reviewer> → <self>` のメッセージがあるか」で判定する。Bash の
+`run_in_background` で回すと、返信が来た時点で終了して通知される。
+
+```bash
+until $S/history.sh <team> <reviewer> 5 | awk -v s="$since" -v h="] <reviewer> → <self>:" \
+  'substr($0,1,3) != "   " && index($0, h) && match($0, /\[[^]]+\]/) &&
+   substr($0, RSTART+1, RLENGTH-2) >= s { f=1 } END { exit !f }'; do sleep 20; done; echo replied
+```
+
+返信が来たら `$S/history.sh <team> <reviewer> 3` の最新の `<reviewer> → <self>` を読む
+（`<reviewer>` で絞ると、自分が送った依頼も一緒に出る）。再レビューを頼むときは、
+`send.sh` の前に `since` を取り直してから同じ待ち方をする。
+
+- **`since` は `codex-spawn` / `send.sh` より前に取る。** `--boot-prompt` 付きの `codex-spawn` は
+  戻るまでに 1〜2 分かかり、その間に codex がレビューを終えて返信していることがある。spawn の
+  後に起点を取ると、その返信を見落とす。
+- **`history.sh` の行数を数えて「増えたら返信」としない。** `history.sh` は最新の `limit` 件
+  （既定 20）しか出さないので、件数が上限に張りつくと、新しい返信が入っても古い行が押し出されて
+  数が変わらない。時刻で比べれば件数の上限に左右されない。
+- `history.sh` の見出し行は `  ● [<時刻>] <from> → <to>: ...` の形で、本文の 2 行目以降は
+  空白 6 つで字下げされる。字下げされた行を除くのは、本文中の文字列を見出しと取り違えないため。
 
 ## 起動フラグ
 
@@ -78,7 +103,13 @@ $S/delivery.sh status codex "$(pwd)"              # → no identities registered
 ## 送っても返信が来ないとき
 
 spawn は codex の readiness を待たないので、送る前に bridge の生存を確認する。送信は成功して
-いるのに `history.sh` の自分宛が増えないときは、受信経路を疑う。
+いるのに `since` 以降の `<reviewer> → <self>` が現れないときは、受信経路を疑う。
+
+返信のときに codex のペインへ `herdr: 'agent get' ... Operation not permitted` や
+`agmsg: could not name this herdr pane` が出ても、続けて `Sent to <self>` が出ていれば送信は
+済んでいる。codex のコマンドは sandbox（`network_access = false`）の中で動き、herdr のソケットへ
+繋げないので、送信のついでに行うペインの命名だけが失敗している。`read-only file system` の
+aqua の WRN も同じ sandbox によるもので、無視してよい。
 
 ```bash
 $S/delivery.sh status codex "$(pwd)"
@@ -104,7 +135,7 @@ $S/delivery.sh status codex "$(pwd)"
 当たっても通る。返信は codex 側から送られるので受け取れる。
 
 ```bash
-codex-spawn <reviewer> --fresh --boot-prompt "<依頼。返信は
+codex-spawn <reviewer> --fresh --boot-prompt "<依頼。最後に、終わったら
 ~/.agents/skills/agmsg/scripts/send.sh <team> <reviewer> <self> \"<結果>\" で送るよう書く>"
 ```
 
@@ -117,11 +148,11 @@ codex-spawn <reviewer> --fresh --boot-prompt "<依頼。返信は
   開いていた側のセッションが切れる。**
   app-server はプロジェクトパスだけでキーされ設定を見ずに再利用されるので、`codex-spawn`
   と zsh の `codex` 関数は起動前に `codex-appserver-evict` で食い違う app-server を畳む。
-- Bedrock 用の一時 home を作り直した直後（`~/.codex/config.toml` かオーバレイを更新した後）は、
-  ペインで `Hooks need review` が出る。`Trust all and continue` を選ぶ。codex が `hooks.state` を
-  一時 home へ書くので、以後は聞かれない。対象は agmsg の配信フック。
+- 一時 home を作り直した直後（`~/.codex/config.toml` かオーバレイを更新した後）は、ペインで
+  `Hooks need review` が出る。`Trust all and continue` を選ぶ。codex が `hooks.state` を一時 home へ
+  書くので、以後は聞かれない。対象は agmsg の配信フック（`session-start.sh` / `session-end.sh`）。
 
 ## 関連
 
-- 仕組みと落とし穴: `~/.local/share/chezmoi/docs/agmsg-cheatsheet.md`
-- Bedrock 起動の経路: `~/.local/share/chezmoi/docs/zsh-cheatsheet.md`
+- 仕組みと落とし穴: chezmoi のソース（`chezmoi source-path`）の `docs/agmsg-cheatsheet.md`
+- Bedrock 起動の経路: 同じく `docs/zsh-cheatsheet.md` の「関数」節
