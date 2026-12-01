@@ -36,3 +36,23 @@ trap 'rm -rf "$tmp"' EXIT
 : >"$tmp/chezmoi.toml"
 out_nodata="$(chezmoi --source "$REPO" --config "$tmp/chezmoi.toml" execute-template <"$tmpl")" || fail "render no data"
 assert_contains "$out_nodata" "Host gw-suita" "fallback without data"
+
+# portfwd: クライアント名を SetEnv と RemoteForward のソケット名に入れる（docs/portfwd-cheatsheet.md）
+render_with_client() {
+	printf '[data]\npersonal = true\nportfwd_client = "%s"\n' "$1" >"$tmp/client.toml"
+	chezmoi --source "$REPO" --config "$tmp/client.toml" execute-template <"$tmpl"
+}
+out_client="$(render_with_client pc-a)" || fail "render portfwd_client=pc-a"
+assert_contains "$out_client" "SetEnv          LC_PORTFWD_HOST=develop-server LC_PORTFWD_CLIENT=pc-a" "SetEnv carries client name on one line"
+assert_contains "$out_client" "RemoteForward   /run/user/1000/portfwd-pc-a.sock 127.0.0.1:55999" "RemoteForward uses per-client socket"
+setenv_lines="$(printf '%s\n' "$out_client" | sed -n '/^Host develop-server$/,/^Host /p' | grep -c '^ *SetEnv ')"
+assert_eq "1" "$setenv_lines" "develop-server has a single SetEnv line"
+out_bad="$(render_with_client 'bad/name')" || fail "render portfwd_client=bad/name"
+assert_not_contains "$out_bad" "LC_PORTFWD_CLIENT" "invalid client name is not emitted"
+assert_contains "$out_bad" "RemoteForward   /run/user/1000/portfwd.sock 127.0.0.1:55999" "invalid client name keeps legacy socket"
+out_host="$(chezmoi --source "$REPO" --config "$tmp/chezmoi.toml" execute-template <"$tmpl")" || fail "render hostname default"
+assert_contains "$out_host" "LC_PORTFWD_CLIENT=" "client name defaults to hostname"
+# chezmoi init で config を作り直しても、手で書いた portfwd_client を引き継ぐ
+printf '[data]\npersonal = true\nportfwd_client = "pc-a"\n' >"$tmp/keep.toml"
+kept="$(chezmoi --config "$tmp/keep.toml" execute-template --init <"$REPO/.chezmoi.toml.tmpl")" || fail "render chezmoi.toml with portfwd_client"
+assert_contains "$kept" 'portfwd_client = "pc-a"' "chezmoi init keeps portfwd_client"

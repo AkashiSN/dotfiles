@@ -37,6 +37,11 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass"]
 
 [data]
 personal = {{ $personal }}
+{{- /* portfwd のクライアント名の上書き（private_dot_ssh/private_config.tmpl）。プロンプトは出さず、
+       手で書いた値を chezmoi init のたびに引き継ぐ */}}
+{{- if hasKey . "portfwd_client" }}
+portfwd_client = {{ .portfwd_client | quote }}
+{{- end }}
 {{ if $workUser }}
 [data.work]
 user = "{{ $workUser }}"
