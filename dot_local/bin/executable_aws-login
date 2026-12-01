@@ -622,7 +622,13 @@ portfwd_channel_available() {
 		fi
 		return 1
 	fi
-	local sock="${PORTFWD_SOCK:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/portfwd.sock}"
+	# 送り先のソケットは portfwd-open と同じ選び方で決める（2 台の PC から入っているときは、
+	# 最後に入力があった ssh 端末の PC のもの）。portfwd-open が無ければ従来のパスを見る。
+	local sock="${PORTFWD_SOCK:-}"
+	if [ -z "$sock" ] && [ -x "$HOME/.local/bin/portfwd-open" ]; then
+		sock="$("$HOME/.local/bin/portfwd-open" --socket 2>/dev/null)" || sock=""
+	fi
+	[ -n "$sock" ] || sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/portfwd.sock"
 	local body why
 	local rc=0
 	if [ ! -S "$sock" ]; then

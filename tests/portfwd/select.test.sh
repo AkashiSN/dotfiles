@@ -199,6 +199,28 @@ test_portfwd_sock_override() {
 	assert_eq "/x/y.sock" "$(run env PORTFWD_SOCK=/x/y.sock)" "PORTFWD_SOCK overrides"
 }
 
+# aws-login の生存確認も portfwd-open --socket が選んだソケットを見ること。
+# ソケットは bind しただけで listen していないので、curl が失敗して理由にパスが出る。
+test_aws_login_uses_selected_socket() {
+	two_clients
+	self_on 9 109 109
+	mkdir -p "$root/home/.local/bin"
+	cp "$PO" "$root/home/.local/bin/portfwd-open"
+	chmod +x "$root/home/.local/bin/portfwd-open"
+	local fn out
+	fn="$(sed -n '/^portfwd_channel_available() {/,/^}/p' "$REPO/dot_local/bin/executable_aws-login")"
+	out="$(
+		export PORTFWD_PROC_ROOT="$root/proc" PORTFWD_DEV_ROOT="$root/dev" PORTFWD_RUN_DIR="$root/run" \
+			PORTFWD_SELF_PID="$SELF" PORTFWD_UID="$ME" HOME="$root/home" LC_PORTFWD_HOST=h
+		unset PORTFWD_SOCK
+		PORTFWD_HEALTH_TIMEOUT=1
+		tty_notice() { printf '%s\n' "$1"; }
+		eval "$fn"
+		portfwd_channel_available
+	)"
+	assert_contains "$out" "$root/run/portfwd-B.sock" "aws-login checks the selected socket"
+}
+
 test_pick_latest_atime
 test_herdr_pty_uses_atime
 test_own_ssh_tty_wins
@@ -212,3 +234,4 @@ test_invalid_client_name
 test_odd_proc_entries
 test_no_proc_fallback
 test_portfwd_sock_override
+test_aws_login_uses_selected_socket
