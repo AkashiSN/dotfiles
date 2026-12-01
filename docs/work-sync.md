@@ -131,7 +131,6 @@ done | sort -rn
 | `.chezmoiscripts/run_after_45-herdr-integration.sh.tmpl` | SessionStart hook の扱い（こちらは `modify_settings.json.tmpl` に焼き込み、work は install に任せる）と aqua の PATH |
 | `.chezmoiscripts/run_once_after_90-final-notice.sh.tmpl` / `run_after_56-portfwd-schtask.ps1.tmpl` | 初回の案内と Windows の Python の入れ方。work の内容は組織固有 |
 | `.chezmoiscripts/run_onchange_after_45-agmsg-reset.sh.tmpl` | **こちらには無い。** 共有ホストの全ユーザで agmsg の状態（チーム登録・履歴・一時 home）を一掃するための管理スクリプト。こちらは単一ユーザで登録も既にリポジトリごとに 1 チームなので持ち込まない（`docs/admin-runbook.md` も同様） |
-| `executable_difit` | 共有側が揃っていない間の fallback（fnm の `aliases/default`）は work では通らない経路だが、揃えるため残してある |
 
 ## 経緯
 
