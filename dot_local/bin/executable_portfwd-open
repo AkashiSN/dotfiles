@@ -11,6 +11,9 @@
 # 占有して、通知が別人の PC へ届きうる（docs/portfwd-cheatsheet.md の
 # 「逆チャネルがユーザごとに分かれる理由」）。TCP へのフォールバックは持たない。
 #
+# portfwd-open --socket は、送り先に選んだ逆チャネルのソケットのパスを出すだけで何も送らない
+# （aws-login の生存確認が同じソケットを見るため）。
+#
 # portfwd-open --vscode [dir] は、URL の代わりにディレクトリ（省略時はカレント）を送り、
 # 手元の PC の VS Code に Remote-SSH でそのディレクトリを開かせる（herdr の prefix+v）。
 #
@@ -18,7 +21,156 @@
 # （例: aws login は --remote フローへ）。
 set -eu
 
-SOCK="${PORTFWD_SOCK:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/portfwd.sock}"
+# 送り先の逆チャネルを選ぶ。2 台の PC から同時に入れるよう、各 PC は ssh config の
+# SetEnv で LC_PORTFWD_CLIENT=<名前> を渡し、逆チャネルを portfwd-<名前>.sock に張る。
+# 選ぶ順:
+#   1. PORTFWD_SOCK（手動の上書き・テスト用）
+#   2. 呼び出し元の制御端末が、sshd が作った端末そのもの（素の ssh シェル）なら、その PC
+#   3. 自分の uid の、sshd が作った端末のうち、atime（最後に入力を読んだ時刻）が最も新しい PC。
+#      herdr のキーや popup はサーバを起動した PC の環境を引き継いでいるので、環境変数では
+#      決めない。herdr のペインの端末は、どの PC から打っても更新されるので候補にしない。
+#   4. 候補が無ければ従来の portfwd.sock（名前を設定していない PC のもの）
+# 2 と 3 では、/proc/net/unix に listen 中として載っているソケットだけを使う。sshd が逆チャネルを
+# 張っている間は載り、切断後に残っただけのファイルは載らない。2 でその PC のソケットが使えなければ 3 へ進む。
+# Linux は端末の atime を、前回の値と 8 秒の区切りが違うときだけ書き換える。2 台で 8 秒以内に
+# 続けて打つと、後に打った側の値が書き換わらず、先に打った側が選ばれることがある。
+# 同じ値になったときは、呼び出し元の環境の LC_PORTFWD_CLIENT と一致する方を選ぶ。
+# 環境変数 PORTFWD_PROC_ROOT / PORTFWD_DEV_ROOT / PORTFWD_RUN_DIR / PORTFWD_SELF_PID /
+# PORTFWD_UID は tests/portfwd/select.test.sh が偽の /proc を読ませるためのもの。
+PROC_ROOT="${PORTFWD_PROC_ROOT:-/proc}"
+DEV_ROOT="${PORTFWD_DEV_ROOT:-/dev}"
+RUN_DIR="${PORTFWD_RUN_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"
+SELF_PID="${PORTFWD_SELF_PID:-$$}"
+MY_UID="${PORTFWD_UID:-$(id -u)}"
+
+# クライアント名はソケットのパスに入るので、daemon の host と同じ文字種に限る。
+valid_name() {
+	case "$1" in
+	"" | *[!A-Za-z0-9._-]*) return 1 ;;
+	esac
+	return 0
+}
+
+# read_stat <pid>: /proc/<pid>/stat から st_ppid / st_sid / st_tty を読む。comm に空白や
+# ")" を含みうるので、最後の ") " より後ろだけを分割する。
+read_stat() {
+	local line rest
+	IFS= read -r line 2>/dev/null <"$PROC_ROOT/$1/stat" || return 1
+	rest=${line##*) }
+	# shellcheck disable=SC2086 # 数値の列を語に分ける
+	set -- $rest
+	[ "$#" -ge 5 ] || return 1
+	# 他ユーザのプロセスの comm に改行があると欄がずれ、comm の中身がここに来る。
+	# 後で算術式に渡すので、数字だけの欄でなければ読まない。
+	case "$2$4$5" in
+	*[!0-9-]* | "") return 1 ;;
+	esac
+	st_ppid=$2
+	st_sid=$4
+	st_tty=$5
+}
+
+# pts_of <tty_nr>: Unix98 pty（major 136〜143）なら番号 N を出す。
+pts_of() {
+	local nr=$1 major minor
+	major=$(((nr >> 8) & 0xfff))
+	minor=$(((nr & 0xff) | ((nr >> 12) & 0xfff00)))
+	[ "$major" -ge 136 ] && [ "$major" -le 143 ] || return 1
+	echo $(((major - 136) * 256 + minor))
+}
+
+uid_of() {
+	local key a _
+	while read -r key a _; do
+		if [ "$key" = "Uid:" ]; then
+			echo "$a"
+			return 0
+		fi
+	done 2>/dev/null <"$PROC_ROOT/$1/status"
+	return 1
+}
+
+# 環境は NUL 区切りのまま読む（値に改行があっても崩れない）。
+client_of() {
+	local kv
+	while IFS= read -r -d '' kv; do
+		case "$kv" in
+		LC_PORTFWD_CLIENT=*)
+			echo "${kv#*=}"
+			return 0
+			;;
+		esac
+	done 2>/dev/null <"$PROC_ROOT/$1/environ"
+	return 0
+}
+
+# listening_paths: listen 中の Unix ソケットのパスを 1 行ずつ出す。/proc/net/unix が読めなければ
+# 何も出さず 1 を返す（そのときはファイルがあるかだけで判断する）。
+listening_paths() {
+	[ -r "$PROC_ROOT/net/unix" ] || return 1
+	awk 'NR > 1 && $6 == "01" && $8 != "" { print $8 }' "$PROC_ROOT/net/unix" 2>/dev/null
+}
+
+atime_of() {
+	stat -c %X "$1" 2>/dev/null || stat -f %a "$1" 2>/dev/null
+}
+
+select_socket() {
+	if [ -n "${PORTFWD_SOCK:-}" ]; then
+		echo "$PORTFWD_SOCK"
+		return 0
+	fi
+	local legacy="$RUN_DIR/portfwd.sock" own="${LC_PORTFWD_CLIENT:-}"
+	local self_tty="" best="" best_t=-1 d pid n pcomm client sock t live="" check_live=0
+	valid_name "$own" || own=""
+	if live=$(listening_paths); then
+		check_live=1
+	fi
+	read_stat "$SELF_PID" && self_tty=$st_tty
+	for d in "$PROC_ROOT"/[0-9]*; do
+		pid=${d##*/}
+		read_stat "$pid" || continue
+		[ "$st_sid" = "$pid" ] || continue
+		n=$(pts_of "$st_tty") || continue
+		[ "$(uid_of "$pid")" = "$MY_UID" ] || continue
+		IFS= read -r pcomm 2>/dev/null <"$PROC_ROOT/$st_ppid/comm" || continue
+		case "$pcomm" in
+		sshd | sshd-session) ;;
+		*) continue ;;
+		esac
+		client=$(client_of "$pid")
+		if valid_name "$client"; then
+			sock="$RUN_DIR/portfwd-$client.sock"
+		else
+			client=""
+			sock=$legacy
+		fi
+		[ -S "$sock" ] || continue
+		if [ "$check_live" = 1 ]; then
+			case $'\n'"$live"$'\n' in
+			*$'\n'"$sock"$'\n'*) ;;
+			*) continue ;;
+			esac
+		fi
+		if [ -n "$self_tty" ] && [ "$st_tty" = "$self_tty" ]; then
+			echo "$sock"
+			return 0
+		fi
+		t=$(atime_of "$DEV_ROOT/pts/$n") || continue
+		if [ "$t" -gt "$best_t" ] || { [ "$t" -eq "$best_t" ] && [ -n "$own" ] && [ "$client" = "$own" ]; }; then
+			best_t=$t
+			best=$sock
+		fi
+	done
+	echo "${best:-$legacy}"
+}
+
+if [ "${1:-}" = "--socket" ]; then
+	select_socket
+	exit 0
+fi
+
+SOCK=$(select_socket)
 HOST="${LC_PORTFWD_HOST:-}"
 KEY=url
 if [ "${1:-}" = "--vscode" ]; then

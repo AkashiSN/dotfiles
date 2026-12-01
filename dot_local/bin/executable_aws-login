@@ -622,7 +622,13 @@ portfwd_channel_available() {
 		fi
 		return 1
 	fi
-	local sock="${PORTFWD_SOCK:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/portfwd.sock}"
+	# 送り先のソケットは portfwd-open と同じ選び方で決める（2 台の PC から入っているときは、
+	# 最後に入力があった ssh 端末の PC のもの）。portfwd-open が無ければ従来のパスを見る。
+	local sock="${PORTFWD_SOCK:-}"
+	if [ -z "$sock" ] && [ -x "$HOME/.local/bin/portfwd-open" ]; then
+		sock="$("$HOME/.local/bin/portfwd-open" --socket 2>/dev/null)" || sock=""
+	fi
+	[ -n "$sock" ] || sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/portfwd.sock"
 	local body why
 	local rc=0
 	if [ ! -S "$sock" ]; then
@@ -637,6 +643,9 @@ portfwd_channel_available() {
 	body=$(curl -sS --unix-socket "$sock" --max-time "$PORTFWD_HEALTH_TIMEOUT" \
 		http://localhost/health 2>/dev/null) || rc=$?
 	if printf '%s' "$body" | grep -q '"service"[[:space:]]*:[[:space:]]*"portfwd"'; then
+		# 確かめたソケットを aws login の portfwd-open へ渡す（PORTFWD_SOCK）。渡さないと、
+		# ブラウザを開く時点で選び直し、その間に別の PC で入力があると確かめていない方へ送る。
+		portfwd_sock=$sock
 		return 0
 	fi
 	# 逆チャネルは使えない。ここで理由を出さないと --remote へ落ちた事実だけが残り、
@@ -845,15 +854,16 @@ fi
 	# （各分岐の詳細はファイル冒頭「SSH 先での挙動」を参照）。
 	# portfwd 逆チャネルの判定は 1 回だけ行いキャッシュする（到達性確認の二重実行を避ける）。
 	portfwd_ok=""
+	portfwd_sock=""
 	if portfwd_channel_available; then portfwd_ok=1; fi
 
 	if [[ -n $portfwd_ok ]]; then
 		# portfwd 逆チャネルあり。$BROWSER=portfwd-open がローカルのブラウザを開き、
 		# localhost コールバックは SOCKS5 リレー経由で SSH 先の loopback へ戻る。
 		if { : >/dev/tty; } 2>/dev/null; then
-			aws login </dev/tty >/dev/tty 2>&1
+			PORTFWD_SOCK="$portfwd_sock" aws login </dev/tty >/dev/tty 2>&1
 		else
-			aws login
+			PORTFWD_SOCK="$portfwd_sock" aws login
 		fi
 	elif [[ -n $BROWSER && $BROWSER != portfwd-open && $BROWSER != */portfwd-open ]]; then
 		# VSCode Remote 等、$BROWSER 経由でローカルのブラウザを開ける環境。

@@ -277,6 +277,58 @@ local : portfwd daemon が受信
 **TCP へのフォールバックは持たない。**黙って別人の PC へ届くより、明示的に壊れて
 `aws login --remote` へ落ちる方が安全なため。
 
+## 2 台の PC から同時に使う
+
+逆チャネルは**PC ごとに別のソケット**にする。各 PC の ssh config（`private_dot_ssh/private_config.tmpl`）が
+クライアント名を渡し、その名前のソケットを張る。
+
+```
+SetEnv          LC_PORTFWD_HOST=<alias> LC_PORTFWD_CLIENT=<クライアント名>
+RemoteForward   /run/user/<uid>/portfwd-<クライアント名>.sock 127.0.0.1:55999
+```
+
+- クライアント名の既定はその PC のホスト名（`.chezmoi.hostname`）。**2 台で同じ名前になると
+  区別できない**ので、そのときは片方の `~/.config/chezmoi/chezmoi.toml` の `[data]` に
+  `portfwd_client = "<名前>"` を書いて `chezmoi apply` する（`chezmoi init` しても引き継がれる）。
+- 使える文字は `A-Za-z0-9._-`。それ以外を含む名前では `LC_PORTFWD_CLIENT` を渡さず、
+  従来の `portfwd.sock` を張る。
+
+サーバ側の `portfwd-open` は、**最後に入力があった ssh 端末の PC** へ送る。2 台から同じ herdr
+セッションにつないでいても、キーを押した PC・コマンドを打った PC で開く。
+
+1. `PORTFWD_SOCK` があればそれ。
+2. 呼び出し元の制御端末が sshd の作った端末そのもの（素の ssh シェル）なら、そのセッションの PC。
+   ただし、その PC のソケットが無い・listen していないときは 3 へ進む（別の PC で開くことがある）。
+3. 自分の uid のプロセスのうち、セッションリーダーで、制御端末が `/dev/pts/N`、親が
+   `sshd-session`（OpenSSH 9.8 以降）か `sshd` のもの（= ssh が作った端末の最初のシェル）を集め、
+   その `/proc/<pid>/environ` の `LC_PORTFWD_CLIENT` と、端末の atime を読む。atime が最も新しい
+   PC のソケットを選ぶ。`LC_PORTFWD_CLIENT` が無い候補は `portfwd.sock` に結びつけて比べる。
+   ソケットが無い候補と、`/proc/net/unix` に listen 中として載っていない候補（切断後に残っただけの
+   ファイル）は除く。`/proc/net/unix` が読めないときは、ファイルがあるかだけで判断する。
+4. 候補が無ければ `portfwd.sock`。
+
+環境変数で決めないのは、herdr のペインやキーのコマンドが**herdr サーバを起動した PC の環境**を
+引き継いでいるため。herdr のペインの端末を候補にしないのは、どちらの PC から打っても更新される
+ため。選んだパスは `portfwd-open --socket` で確かめられる。`aws-login` はこれで選んだソケットの
+`/health` を確かめ、同じソケットを `PORTFWD_SOCK` として `aws login` へ渡す（確かめた後に別の PC で
+入力があっても、確かめた方へ送る）。
+
+制限:
+
+- **8 秒の曖昧さ。** Linux は端末の atime を、前回の値と 8 秒の区切りが違うときだけ書き換える
+  （`drivers/tty/tty_io.c` の `tty_update_time()`。打鍵のタイミングが漏れる CVE-2013-0160 への対策）。
+  2 台で 8 秒以内に続けて打つと、後に打った側の値が書き換わらず、**先に打った PC で開く**ことがある
+  （例: B で 17 秒に打つ → A で 18 秒に打つ → B で 21 秒にキーを押しても、B は 17 のままで A が選ばれる）。
+  値がちょうど同じときは、呼び出し元の環境の `LC_PORTFWD_CLIENT` と一致する方を選ぶ。
+- **展開の順番。** PC 側の ssh config（ソケット名）を先に変えると、サーバの `portfwd-open` が古い版の
+  あいだは `portfwd.sock` しか見ないので、ssh を張り直した PC の逆チャネルが使えない。**サーバ側の
+  `portfwd-open` を先に更新する**（張り直すまでは古いソケットのまま動く）。
+- **`/proc` が `hidepid` のサーバ**では root の sshd の `comm` を読めず候補が残らないので、
+  `portfwd.sock`（後勝ち）になる。
+- **Windows** の OpenSSH は `ControlMaster` を使えない。同じ PC から ssh を何本も張ると、その PC の
+  ソケットは後勝ちになり、後の接続を閉じるとソケットが消える（従来の `portfwd.sock` と同じ）。
+- 古い名前のソケットが残っていても、生きた ssh セッションが無いか listen していなければ選ばれない。
+
 ## 安全策
 
 - daemon がリレーを張るのは **URL から localhost のポートが読み取れたときだけ**
@@ -497,3 +549,7 @@ OpenSSH はこの拒否を SOCKS5 のエラー応答ではなく channel のク�
   デッドロックだった。TCP は生きたままなので keepalive では検知できない。詳細と切り分け手順は
   `docs/herdr-cheatsheet.md` の「herdr が固まり、そのホスト宛の ssh が全部ハングする」節。
   keepalive の短縮自体は本来の目的（死んだ接続の検知・NAT 維持）で有用なので残している。
+- 2026-12-01: 2 台の PC から同時に使えるようにした。それまで逆チャネルはユーザごとに
+  `portfwd.sock` 1 つで、sshd の `StreamLocalBindUnlink yes` により後からつないだ PC が奪い、
+  どちらで操作しても後の PC で開いていた（後の PC が切れると先の PC は張り直すまで使えなかった）。
+  PC ごとのソケットと「最後に入力があった ssh 端末」での選択に変えた（「2 台の PC から同時に使う」）。

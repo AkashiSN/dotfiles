@@ -211,4 +211,6 @@ sshd / `create-slides` / `drawio` スキル / Windows は work 固有なので�
 | こちら → work | aqua の判定ブロック（4 本）、`herdr-difit` の `ps` での pid 確認、`difit` の fallback、`worktree-enter-reminder.sh` の新しい判定、bootstrap の「使用中なら残して消す」掃除（`20`〜`23`、`run_after_21` の symlink 化、`.chezmoitemplates/tenv-link.sh`）、`21` の失敗時の片付け、`22` の git の切り離しと配布物の検証、`31` の置き換え |
 | 両方の書き換え | `herdr-code` は逆チャネルに届かなければこのホストの `code --new-window` で開く（手元の mac で herdr を直接使うとき）。`claude-wrapper` の AWS MCP の認証確認は `aws-mcp-launch` があるときだけ（こちらでは何もしない）。登録場所などを指すコメントを、両方で通る書き方にした |
 
+同日、`portfwd-open` と `aws-login` に「2 台の PC から同時に使う」送り先の選び方を足し、work へも同じものを運んだ（work は `chore/sync-shared-scripts` に続けてコミット）。PC 側の ssh config（クライアント名とソケット）はこちらのテンプレートだけが持つ。work の `tunnel` と Windows のセットアップ案内は従来の `portfwd.sock` のままで、互換で動く。
+
 work の `20` は、こちらの実装をそのまま持ち込むと、ユーザが自分の `aqua.yaml` で指している版を消してしまう（work の admin-runbook が `aqua vacuum` を禁じている理由と同じ）。そこで、参照を全ユーザの `aqua.yaml` との和集合で取る形にした。deploy は `run-all.sh` の後に全ユーザを追従させるので、外れた版はユーザが追従した次の deploy で消える。検証は Amazon Linux 2023 のコンテナ（work サーバと同じ OS）で、各ステップの「残す・消す・失敗時の片付け」を確かめた。

@@ -8,6 +8,12 @@
 {{- if hasKey . "work" }}{{ $work = .work }}{{ end -}}
 {{- /* personal: 個人のホストと鍵（AkashiSN）を使うか。data が無ければ true */ -}}
 {{- $personal := dig "personal" true . -}}
+{{- /* portfwd のクライアント名: 2 台の PC から同じサーバへ入るとき、逆チャネルのソケットを PC ごとに
+       分ける（docs/portfwd-cheatsheet.md）。既定はこの PC のホスト名で、PC ごとに違う名前である必要がある。
+       data の portfwd_client で上書きできる。ソケットのパスに入るので A-Za-z0-9._- 以外を含む名前は使わず、
+       そのときは名前無しの portfwd.sock を張る */ -}}
+{{- $portfwdClient := dig "portfwd_client" .chezmoi.hostname . | toString -}}
+{{- if not (regexMatch "^[A-Za-z0-9._-]+$" $portfwdClient) }}{{ $portfwdClient = "" }}{{ end -}}
 
 Host *
     # 無言のネットワーク断（NAT タイムアウト・Wi-Fi 切替・スリープ）を 90 秒ほどで検知して
@@ -74,9 +80,9 @@ Host develop-server
     DynamicForward  127.0.0.1:55887
     # SetEnv はマッチする最初の 1 行しか効かない（2 行目以降は値ごとにマージされず丸ごと
     # 捨てられる）。このホストへ他の SetEnv を足すときは同じ行にまとめる。
-    SetEnv          LC_PORTFWD_HOST=develop-server
+    SetEnv          LC_PORTFWD_HOST=develop-server{{ if $portfwdClient }} LC_PORTFWD_CLIENT={{ $portfwdClient }}{{ end }}
     # 逆チャネルの listen 端はサーバ上の自分の uid のパス（docs/portfwd-cheatsheet.md）。
-    RemoteForward   /run/user/1000/portfwd.sock 127.0.0.1:55999
+    RemoteForward   /run/user/1000/portfwd{{ if $portfwdClient }}-{{ $portfwdClient }}{{ end }}.sock 127.0.0.1:55999
 {{- if ne .chezmoi.os "windows" }}
     Tag             portfwd
 {{- end }}
@@ -98,10 +104,10 @@ Host cloudsa
     DynamicForward  127.0.0.1:55888
     # SetEnv はマッチする最初の 1 行しか効かない（2 行目以降は値ごとにマージされず丸ごと
     # 捨てられる）。このホストへ他の SetEnv を足すときは同じ行にまとめる。
-    SetEnv          LC_PORTFWD_HOST=cloudsa
+    SetEnv          LC_PORTFWD_HOST=cloudsa{{ if $portfwdClient }} LC_PORTFWD_CLIENT={{ $portfwdClient }}{{ end }}
     # 逆チャネルの listen 端はサーバ上の自分の uid のパス。複数人が使うサーバなので
     # TCP ポートでは別人のトンネルへ相乗りしうる（docs/portfwd-cheatsheet.md）。
-    RemoteForward   /run/user/{{ $work.uid }}/portfwd.sock 127.0.0.1:55999
+    RemoteForward   /run/user/{{ $work.uid }}/portfwd{{ if $portfwdClient }}-{{ $portfwdClient }}{{ end }}.sock 127.0.0.1:55999
 {{- if eq .chezmoi.os "windows" }}
     ProxyCommand    "{{ .chezmoi.homeDir | replace "\\" "/" }}/.ssh/ssm-proxy.bat" %h %p %r {{ $work.profile }}
 {{- else }}
