@@ -30,8 +30,9 @@ set -eu
 #      herdr のキーや popup はサーバを起動した PC の環境を引き継いでいるので、環境変数では
 #      決めない。herdr のペインの端末は、どの PC から打っても更新されるので候補にしない。
 #   4. 候補が無ければ従来の portfwd.sock（名前を設定していない PC のもの）
-# 端末の atime は Linux が 8 秒の区切りでしか更新しないので、2 台で 8 秒以内に続けて打つと
-# 区別できない。同じ時刻なら、呼び出し元の環境の LC_PORTFWD_CLIENT と一致する方を選ぶ。
+# Linux は端末の atime を、前回の値と 8 秒の区切りが違うときだけ書き換える。2 台で 8 秒以内に
+# 続けて打つと、後に打った側の値が書き換わらず、先に打った側が選ばれることがある。
+# 同じ値になったときは、呼び出し元の環境の LC_PORTFWD_CLIENT と一致する方を選ぶ。
 # 環境変数 PORTFWD_PROC_ROOT / PORTFWD_DEV_ROOT / PORTFWD_RUN_DIR / PORTFWD_SELF_PID /
 # PORTFWD_UID は tests/portfwd/select.test.sh が偽の /proc を読ませるためのもの。
 PROC_ROOT="${PORTFWD_PROC_ROOT:-/proc}"
@@ -57,6 +58,11 @@ read_stat() {
 	# shellcheck disable=SC2086 # 数値の列を語に分ける
 	set -- $rest
 	[ "$#" -ge 5 ] || return 1
+	# 他ユーザのプロセスの comm に改行があると欄がずれ、comm の中身がここに来る。
+	# 後で算術式に渡すので、数字だけの欄でなければ読まない。
+	case "$2$4$5" in
+	*[!0-9-]* | "") return 1 ;;
+	esac
 	st_ppid=$2
 	st_sid=$4
 	st_tty=$5

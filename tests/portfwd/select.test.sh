@@ -199,6 +199,25 @@ test_portfwd_sock_override() {
 	assert_eq "/x/y.sock" "$(run env PORTFWD_SOCK=/x/y.sock)" "PORTFWD_SOCK overrides"
 }
 
+# 他ユーザのプロセスの comm（改行入り）で stat の欄がずれても、その値を算術式として評価しない。
+test_stat_fields_not_evaluated() {
+	two_clients
+	local mark="$root/pwned"
+	mkdir -p "$root/proc/300"
+	# 1 行目だけ読むと、comm の中身が state ppid pgrp sid tty_nr の欄に見える
+	# 空白を含まない 1 語のコマンド（PATH 上の pwn）にして、語分割を越えて届く形にする。
+	# 配列名は set -u で止まらないよう、設定済みの変数（PATH）にする
+	mkdir -p "$root/bin"
+	printf '#!/bin/sh\ntouch %s\n' "$mark" >"$root/bin/pwn"
+	chmod +x "$root/bin/pwn"
+	printf '300 (x) S 1 300 300 PATH[$(pwn)]\n) S 1 300 300 0 -1\n' >"$root/proc/300/stat"
+	printf 'Uid:\t%s\n' "$OTHER" >"$root/proc/300/status"
+	self_on 9 109 109
+	assert_eq "$root/run/portfwd-B.sock" "$(run env PATH="$root/bin:$PATH")" "malformed stat is skipped"
+	[ ! -e "$mark" ] || fail "stat field was evaluated as arithmetic"
+	echo "PASS: stat field is not evaluated"
+}
+
 # aws-login の生存確認も portfwd-open --socket が選んだソケットを見ること。
 # ソケットは bind しただけで listen していないので、curl が失敗して理由にパスが出る。
 test_aws_login_uses_selected_socket() {
@@ -221,6 +240,7 @@ test_aws_login_uses_selected_socket() {
 	assert_contains "$out" "$root/run/portfwd-B.sock" "aws-login checks the selected socket"
 }
 
+test_stat_fields_not_evaluated
 test_pick_latest_atime
 test_herdr_pty_uses_atime
 test_own_ssh_tty_wins
