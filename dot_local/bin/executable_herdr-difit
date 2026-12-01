@@ -7,6 +7,7 @@
 #   2. fzf で選ばせる (Tab で 2 つ選ぶとその 2 コミット間の差分、プレビューは git diff/show)
 #   3. difit をバックグラウンドで起動し、返ってきた URL を $BROWSER (= portfwd-open) へ渡す。
 #      手元 PC の portfwd が中継してローカルのブラウザが開く
+#      手元の mac で動かしていて $BROWSER が空なら、open で既定のブラウザを開く
 #
 # base (ベースブランチとの差分) を先頭に置く理由:
 #   レビューしたいのはたいてい「このブランチで足した分」= ベースブランチから分岐した地点と
@@ -66,7 +67,7 @@
 #     手元 PC のブラウザ側で続く。
 #   - エラーと警告は stderr に出し、TTY があれば Enter 待ちで読める時間を作る
 #     (止めないと popup が閉じてしまい理由を読めない)。
-#   - **$BROWSER が空のときは警告する。** popup は herdr サーバ起動時の環境を継承するため、
+#   - **$BROWSER が空のときは警告する (macOS では open で開くので警告しない)。** popup は herdr サーバ起動時の環境を継承するため、
 #     portfwd 非対象のセッションでサーバを起動していると difit は立つのにブラウザが開かない。
 #     一瞬で popup が閉じると原因不明になるので、その場で理由と URL を出す。
 #
@@ -134,6 +135,12 @@ open_url() {
 	local url=$1
 	if [ -n "${BROWSER:-}" ]; then
 		"$BROWSER" "$url" || die "ブラウザへ URL を渡せませんでした (${BROWSER})
+difit 自体は起動しています: ${url}"
+		return 0
+	fi
+	# 手元の mac で herdr を動かしているときは $BROWSER を使わず、OS の既定ブラウザで開く。
+	if [ "$(uname -s)" = Darwin ] && command -v open >/dev/null 2>&1; then
+		open "$url" || die "ブラウザで URL を開けませんでした (open)
 difit 自体は起動しています: ${url}"
 		return 0
 	fi

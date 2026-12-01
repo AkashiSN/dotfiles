@@ -130,7 +130,7 @@ spawn する**契約のため（codex 側にその消費者は無く、PATH 前�
 
 ### SSH セッションでの `$BROWSER` 自動切替（portfwd）
 
-portfwd でオプトインした SSH セッションでは `$BROWSER` が自動で `~/.local/bin/portfwd-open` にセットされ、`aws login` / `gh auth` 等がブラウザを開こうとするとローカルのブラウザが開く（`dot_config/shell/env.sh.tmpl` の `LC_PORTFWD_HOST` チェックによる）。`$BROWSER` が既にセットされている場合（VSCode Remote 等が自前のヘルパを仕込んでいる場合）は上書きしない。詳細は [portfwd-cheatsheet.md](portfwd-cheatsheet.md) を参照。
+portfwd でオプトインした SSH セッションでは `$BROWSER` が自動で `~/.local/bin/portfwd-open` にセットされ、`aws login` / `gh auth` 等がブラウザを開こうとするとローカルのブラウザが開く（`dot_config/shell/env.sh.tmpl` の `LC_PORTFWD_HOST` チェックによる）。`$BROWSER` が既にセットされている場合（VSCode Remote 等が自前のヘルパを仕込んでいる場合）は上書きしない。mac（portfwd の daemon を動かす手元側）ではこの処理自体を展開せず、親プロセスから引き継いだ `LC_PORTFWD_HOST` と、`portfwd-open` を指す `$BROWSER` を消す。以前 mac に `~/.config/portfwd/host` が残っていたとき、mac のシェルでも `$BROWSER` が `portfwd-open` になり、herdr の `<prefix> d` などで手元のブラウザが開かなくなったため。詳細は [portfwd-cheatsheet.md](portfwd-cheatsheet.md) を参照。
 
 ### bedrock 起動で使う AWS プロファイル
 
