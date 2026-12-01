@@ -107,7 +107,9 @@ close_workspace = "prefix+shift+q"  # ← 設定
 # cycle_pane_next = "prefix+tab"
 # cycle_pane_previous = "prefix+shift+tab"
 # last_pane = ""          # optional, unset by default; bind e.g. "prefix+tab" for global back-and-forth
-# split_vertical = "prefix+v"
+# ← 設定: 既定は prefix+v だが、そこは VS Code (下の [[keys.command]]) に譲る。
+# 横分割の prefix+minus (-) と形で対になる \ に置く。
+split_vertical = "prefix+backslash"  # ← 設定
 # split_horizontal = "prefix+minus"
 # close_pane = "prefix+x"
 # zoom = "prefix+z"       # legacy alias: fullscreen
@@ -209,6 +211,16 @@ command = "$HOME/.local/bin/herdr-here glow"
 description = "glow (markdown viewer)"
 width = "90%"
 height = "90%"
+
+# フォーカス中ペインの cwd を VS Code で開く。SSH 先なら portfwd の逆チャネルで手元 PC の daemon へ
+# パスを送り、daemon が vscode:// URI を開いて Remote-SSH で接続する。届かなければこのホストの
+# code コマンドで開く。端末には何も出さないので type = "shell" (裏で実行) にし、失敗は herdr の
+# 通知で知らせる。
+[[keys.command]]
+key = "prefix+v"     # ← 設定: VS Code
+type = "shell"
+command = "$HOME/.local/bin/herdr-here $HOME/.local/bin/herdr-code"
+description = "VS Code (Remote-SSH on local PC)"
 
 # Legacy indexed shortcut config is still parsed for compatibility.
 # Prefer switch_tab, switch_workspace, and focus_agent for new configs.
@@ -316,7 +328,8 @@ height = "90%"
 # terminal = ask the outer terminal to show a desktop notification
 # system = ask the OS notification service directly
 # ← 設定: codex⇄claude の相互レビュー中に片方が停止/要対応になったのを他アプリ作業中でも
-# 気づけるよう、OS(macOS)通知センターへ出す。初回は OS 側で通知許可が必要。
+# 気づけるよう、OS の通知サービスへ出す(macOS は通知センターで、初回は OS 側で通知許可が必要。
+# Linux は notify-send 等で best-effort)。
 delivery = "system"  # ← 設定
 # delay_seconds = 1
 
@@ -369,7 +382,7 @@ pane_history = false
 # even when a CJK IME is active, then restore the previous input source
 # when prefix mode exits. macOS only; best-effort. Default: false.
 # ← 設定: 日本語 IME を有効にしたまま prefix を打っても取りこぼさないよう、prefix モード中だけ
-# ASCII 配列へ一時切替し、抜けたら元の入力ソースへ戻す。
+# ASCII 配列へ一時切替し、抜けたら元の入力ソースへ戻す。macOS 以外では何もしない。
 switch_ascii_input_source_in_prefix = true  # ← 設定
 # Expose the focused pane's cursor to the outer terminal so macOS input
 # methods keep tracking the candidate window when TUIs paint their own

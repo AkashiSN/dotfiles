@@ -16,7 +16,7 @@
 # ペインへ env を届ける手段は無い(spawn.sh の herdr driver は `herdr pane split` に --env を
 # 渡さず、分割元ペインの env も継承しない)ので、本体の解決点であるここで付ける。
 #
-# 本体は PATH 上でこのファイルより後ろにある、シムでない codex(通常 ~/.local/bin/codex)。
+# 本体は PATH 上でこのファイルより後ろにある、シムでない codex(通常は aqua が置く codex)。
 # 一度だけマーカーごと迂回したいときは `CODEX_HOME=~/.codex codex ...`(設定済みなら素通り)。
 #
 # 関連: codex-wrapper / codex-bedrock / codex-spawn / docs/zsh-cheatsheet.md

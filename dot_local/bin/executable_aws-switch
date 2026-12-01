@@ -23,9 +23,9 @@
 #     → 実行中の同一コマンド内ではなく「次のプロンプト以降」で有効になる点に注意。
 #
 # 関連:
-#   - aws-login            : 実際の認証（credential_process 本体）
-#   - aws-logout           : セッションと -signin プロファイルの破棄
-#   - dot_aws/create_config.tmpl: ~/.aws/config の初期テンプレート（初回作成時のみ）
+#   - aws-login             : 実際の認証（credential_process 本体）
+#   - aws-logout            : セッションと -signin プロファイルの破棄
+#   - ~/.aws/config         : ベースプロファイル定義（置き方は docs/aws-cheatsheet.md）
 
 set -e
 
@@ -70,8 +70,8 @@ sed -i -E '/^[[:space:]]*(export[[:space:]]+)?AWS_PROFILE=/d' $HOME/.env
 # 3. いずれもなければユーザー権限モード
 #
 # assume_role_name は AWS CLI 標準ではない独自属性で、値はロール名だけ（ARN ではない）。
-# ~/.aws/config の対象プロファイルに手書きで追加しておくと、このスクリプトが拾って
-# 自動で Assume Role Mode に入る。ブラウザのロール選択画面はロール名で選ぶので、
+# ~/.aws/config の対象プロファイルに書いておく（手書きでも、chezmoi が配る定義でもよい）と、
+# このスクリプトが拾って自動で Assume Role Mode に入る。ブラウザのロール選択画面はロール名で選ぶので、
 # account id を含む ARN を持つ必要が無い。
 # （AWS CLI 標準キーではないので CLI からは無視される。書いても素通しで保持される）
 ASSUME_ROLE_NAME="${2:-}"

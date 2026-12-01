@@ -196,6 +196,16 @@ bridge はその旧スレッドを app-server に resume して配信し、依�
    ```
 3. claude が monitor なら約5秒で、turn なら次ターンで受信。
 
+`codex-review` スキルでは、Claude Code は依頼を送る**前に**取った時刻より後に
+`<reviewer> → <self>` が `history.sh` に現れるのを待つ。`history.sh` は最新 20 件しか出さないので、
+行数の増減では返信を判定できない。
+
+codex 側の `send.sh` で `herdr: 'agent get' ... Operation not permitted` /
+`agmsg: could not name this herdr pane` / aqua の `read-only file system` の WRN が出ても、
+`Sent to ...` が続いていれば送信は済んでいる。codex のコマンドは sandbox
+（`network_access = false`、書き込みは agmsg の db などに限る）の中で動くため、herdr のソケットへ
+繋ぐペインの命名だけが失敗する。
+
 > レビューの発火は手探り運用。まずは agmsg を入れて claude ↔ codex がメッセージを
 > やり取りできる状態を確認することから始める。
 

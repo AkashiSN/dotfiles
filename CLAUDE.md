@@ -39,7 +39,7 @@
 | --- | --- |
 | `dot_config/nvim/**` | `docs/nvim-cheatsheet.md` |
 | `dot_tmux.conf` | `docs/tmux-cheatsheet.md` |
-| `dot_config/herdr/config.toml` / `dot_config/yazi/*` / `dot_local/bin/executable_herdr-edit` / `executable_herdr-here` / `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl`（ペインで動かすエージェント CLI の導入） | `docs/herdr-cheatsheet.md` |
+| `dot_config/herdr/config.toml` / `dot_config/yazi/*` / `dot_local/bin/executable_herdr-edit` / `executable_herdr-here` / `executable_herdr-code`（VS Code で開く。portfwd 側は下の行） / `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl`（ペインで動かすエージェント CLI の導入） | `docs/herdr-cheatsheet.md` |
 | `dot_local/bin/executable_herdr-mo` / `executable_mo` / `executable_mo-port`（markdown プレビュー） | `docs/markdown-preview-cheatsheet.md` |
 | `dot_config/ghostty/config` | `docs/ghostty-cheatsheet.md` |
 | `dot_local/bin/executable_herdr-difit` / `executable_difit` / `executable_difit-port` / `dot_config/gitui/theme.ron` / `dot_config/herdr/config.toml`（`<prefix> d` / `shift+d`） / `bootstrap/23-shared-npm.sh`（`NPM_GLOBALS` の difit） / `.chezmoiscripts/run_after_30-node-default.sh.tmpl` | `docs/git-diff-cheatsheet.md`（difit / gitui。起動キーの使い分けは `docs/herdr-cheatsheet.md` も） |

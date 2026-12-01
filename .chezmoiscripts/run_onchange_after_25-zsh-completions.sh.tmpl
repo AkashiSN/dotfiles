@@ -40,6 +40,8 @@ gen starship starship completions zsh
 gen rg       rg --generate=complete-zsh
 gen fd       fd --gen-completions zsh
 gen tenv     tenv completion zsh
+# gcx は zsh 用サブコマンドを持たないため bash 補完を生成し、bashcompinit 経由で使う。
+gen gcx      gcx completion bash
 
 # Force compinit to rebuild its dump so the new/updated functions are picked up.
 rm -f "$HOME/.zcompdump" "$HOME/.zcompdump.zwc" 2>/dev/null || true

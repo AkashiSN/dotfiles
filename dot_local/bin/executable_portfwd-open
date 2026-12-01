@@ -11,13 +11,27 @@
 # 占有して、通知が別人の PC へ届きうる（docs/portfwd-cheatsheet.md の
 # 「逆チャネルがユーザごとに分かれる理由」）。TCP へのフォールバックは持たない。
 #
+# portfwd-open --vscode [dir] は、URL の代わりにディレクトリ（省略時はカレント）を送り、
+# 手元の PC の VS Code に Remote-SSH でそのディレクトリを開かせる（herdr の prefix+v）。
+#
 # 到達不能／拒否なら非ゼロ終了し、呼び出し側が従来動作へフォールバックできるようにする
 # （例: aws login は --remote フローへ）。
 set -eu
 
 SOCK="${PORTFWD_SOCK:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/portfwd.sock}"
 HOST="${LC_PORTFWD_HOST:-}"
-URL="${1:-}"
+KEY=url
+if [ "${1:-}" = "--vscode" ]; then
+	KEY=vscode
+	DIR="${2:-$PWD}"
+	if [ ! -d "$DIR" ]; then
+		echo "portfwd-open: ディレクトリがありません: ${DIR}" >&2
+		exit 2
+	fi
+	URL=$(cd "$DIR" && pwd -P)
+else
+	URL="${1:-}"
+fi
 
 if [ -z "$URL" ]; then
 	echo "portfwd-open: URL がありません" >&2
@@ -48,7 +62,7 @@ fi
 
 # JSON を組み立てる（host/url は英数記号のみ想定。最低限のエスケープ: " と \ ）。
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-BODY=$(printf '{"host":"%s","url":"%s"}' "$(json_escape "$HOST")" "$(json_escape "$URL")")
+BODY=$(printf '{"host":"%s","%s":"%s"}' "$(json_escape "$HOST")" "$KEY" "$(json_escape "$URL")")
 
 # daemon が reject/error したときの理由（レスポンスボディ）は stderr に出す。
 # -f は使わない（HTTP エラー時にボディを捨ててしまうため）。ステータスは -w で取り、

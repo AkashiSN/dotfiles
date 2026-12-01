@@ -54,15 +54,21 @@ terraform はキャッシュに置いた provider を**自分では削除しな�
 tf-cache-prune                # ドライラン: provider ごとのサイズ・バージョン一覧と削除候補
 tf-cache-prune -y             # 各 provider の最新 1 バージョンだけ残して削除
 tf-cache-prune --keep 2 -y    # 最新 2 バージョンを残す
+tf-cache-prune --unshared -y  # 共有 mirror に無い版をすべて削除
 tf-cache-prune --all -y       # キャッシュを丸ごと空にする
 ```
 
 | オプション | 意味 |
 | --- | --- |
-| `--keep N` | provider ごとに残す最新バージョン数（既定: 1） |
+| `--keep N` | provider ごとに残す最新バージョン数（既定: 1）。共有 mirror の版は数えない |
+| `--unshared` | 共有 mirror（`/opt/terraform/providers`）に無い版をすべて削除する（`--keep 0` と同じ） |
 | `--all` | キャッシュを丸ごと空にする |
 | `-y` / `--yes` | 実際に削除する。**付けない限りドライラン** |
 | `-h` / `--help` | ヘルプ |
+
+共有 mirror（`/opt/terraform/providers`）は work 用 dotfiles の共有サーバにだけある。このリポジトリは
+mirror を作らないので、mirror への symlink の版を数えない・消さない処理は何もせず、`--unshared` は
+`--keep 0` と同じになる（スクリプトは work と同じものを共有している）。
 
 出力例:
 

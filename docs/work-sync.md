@@ -122,21 +122,16 @@ done | sort -rn
 
 | ファイル | 差分の中身 |
 | --- | --- |
-| `executable_difit` / `executable_herdr-difit` | **こちらが新しい（2026-09-16）。** ラッパーが `--host` 未指定時に `--host 127.0.0.1` を足す（difit の既定 `localhost` は `::1` が先に返る Linux で IPv6 loopback にしか bind されず、portfwd の中継が refused になる）。work へ配る側。work 側は同じ症状が出るはずなので、配るときは `docs/git-diff-cheatsheet.md` の落とし穴も一緒に運ぶ |
-| `executable_codex-spawn` | **こちらが新しい（2026-09-16）。** (1) spawn のあと seat（`run/role-session.<team>__<name>`）を自分で書く。agmsg 1.3.0 の codex スキル本文が `codex-record-session.sh` の引数指定を落とし、codex が引数無しで実行して seat が古いまま残り、bridge が前回のスレッドへ配信していた。(2) Bedrock 経路の env 付きペイン＋`--terminal {cmd}` テンプレートをやめ、両経路とも `spawn.sh` の herdr driver に委譲する。1.3.0 の plain driver は `{cmd}` テンプレートの witness に macOS の tty しか受け付けず、Linux の herdr では失敗するため。Bedrock の `CODEX_HOME` は新設の PATH ラッパーが付ける。work へ配る側。`docs/agmsg-cheatsheet.md` の seat の節と `codex-review` スキルも一緒に運ぶ |
-| `dot_local/libexec/codex-dispatch/executable_codex` / `dot_config/shell/env.sh.tmpl` の `_path_add` | **こちらにしか無い（2026-09-16）。** シムと `codex-monitor.sh` が本体として解決する位置に置く PATH ラッパー。マーカーが無ければ `codex-bedrock --print-home` の一時 home を `CODEX_HOME` に載せて本体を exec する。work へ配る側（env.sh の PATH 追加とセット） |
-| `executable_codex-appserver-evict` | **こちらが新しい（2026-09-16）。** app-server の cwd を Linux では `/proc/<pid>/cwd` で読む（`lsof` の無いホストで 127 になり、Bedrock 経路の `codex-spawn` が evict で止まっていた）。mac は従来どおり `lsof`。work へ配る側 |
-| `executable_herdr-difit` | state file の pid が difit か確かめる実装。work は `/proc/<pid>/cmdline`、こちらは `ps -p <pid> -o args=`（mac で同じ判定になる携帯実装） |
+| `dot_local/bin` / `dot_local/libexec/codex-dispatch` / `private_dot_claude/hooks` / `private_dot_claude/skills/codex-review` / `dot_config/herdr/config.toml` / `.chezmoitemplates/{aqua-shared-env,tenv-link.sh}` | **2026-12-01 に byte 単位で揃えた**（片側にしか無いスクリプトを除く）。登録場所やドキュメントの置き場が違うものは、コメントを「policy 層かユーザ層。どちらかはリポジトリの CLAUDE.md の対応表」のような両方で通る書き方にしてある。次に差が出たら、それは取り込み漏れ |
+| `executable_claude-bedrock` | **こちらにだけ**、SSH 接続先の引数なし起動に `--remote-control` を足す 3 行がある。work の zsh の `claude` 関数にはこの規則が無く、Bedrock 既定の共有サーバで常に付くことになるので持ち込まない |
+| `bootstrap/lib.sh` / `run-all.sh` / `20`〜`25` / `31` | 起動の仕方が違う（work は deploy のたびに `run-all.sh` を流す初期構築、こちらは apply のたびの `--check` とキー・state・ロック）。**古い版を使用中なら残して消す仕組み（`running_*`）は 2026-12-01 に work へ入れた**。違いは、work の `gc_defer` が「次の deploy で再確認」と知らせるだけ（`pending/NN` が無い）こと、work の `20` が参照を**全ユーザの `~/.config/aquaproj-aqua/aqua.yaml` との和集合**で取ること（ユーザが自分で別の版を指せる共有サーバのため）。uv（`24`）と Rust（`25`）は組の形が違うので揃えない。`NPM_GLOBALS` / `UV_TOOLS` の中身は環境ごと（こちらの `NPM_GLOBALS` は `difit` と `cline` だけ） |
+| `bootstrap/tenv-versions.txt` | 見出しのコメントは揃えた。版の行（とその根拠のコメント）は環境ごと |
+| `.chezmoiscripts/run_after_21-tenv-verify.sh.tmpl` | 共有側が使えるかの判定だけ違う（こちらはキー `/opt/dotfiles-shared/keys/21` も見る。work にはキーが無いので `/opt/tenv/Terraform` の有無だけ） |
+| `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl` | 共有側が無い間の fallback・macOS の Kiro・`once_step` のマーカー（こちら）と、work だけの登録。`DOTFILES_SKIP_AI_INSTALL` は 2026-12-01 に取り込んだ。`once_step` を work へ配るのは未着手 |
+| `.chezmoiscripts/run_after_45-herdr-integration.sh.tmpl` | SessionStart hook の扱い（こちらは `modify_settings.json.tmpl` に焼き込み、work は install に任せる）と aqua の PATH |
+| `.chezmoiscripts/run_once_after_90-final-notice.sh.tmpl` / `run_after_56-portfwd-schtask.ps1.tmpl` | 初回の案内と Windows の Python の入れ方。work の内容は組織固有 |
 | `.chezmoiscripts/run_onchange_after_45-agmsg-reset.sh.tmpl` | **こちらには無い。** 共有ホストの全ユーザで agmsg の状態（チーム登録・履歴・一時 home）を一掃するための管理スクリプト。こちらは単一ユーザで登録も既にリポジトリごとに 1 チームなので持ち込まない（`docs/admin-runbook.md` も同様） |
-| `executable_aws-switch` / `executable_aws-logout` | 関連ドキュメントの参照先（work は `aws-add-profile.md` と `.chezmoitemplates/aws-config-managed.ini`、こちらは `dot_aws/create_config.tmpl`）。work 側にだけ後続行の無いコメントが残っている |
-| `executable_aws-auth-ensure` / `executable_claude-bedrock` | `awsAuthRefresh` の設定の置き場を指すコメント（上の「揃えると決めたこと」） |
-| `private_dot_claude/hooks/executable_pr-refresh-check.sh` | hook の登録場所を指すコメント（work は policy 層、こちらは `modify_settings.json.tmpl`） |
-| `private_dot_claude/hooks/executable_worktree-enter-reminder.sh` | **こちらが新しい（2026-11-12）。** 解いたパスが `git worktree list` に載る worktree と一致したときだけ示し、引用符・`cd`・`||` などで確実に解けない入力は一覧確認へ回す（work 側は、引用符付きのパスや `cd other && git worktree add wt`、`printf` の中の記述で、実在する別のディレクトリへの EnterWorktree を指示する）。work へ配る側。ほかに登録場所を指すコメントの差分がある。こちらの「worktree を作ったらセッションごと移る」の指示は policy の `CLAUDE.md` ではなく `private_dot_claude/modify_CLAUDE.md` に置いた |
-| `executable_difit` | 共有側の実体 `/opt/npm-global/current/bin/difit` を使うところは work と同じ。こちらは印のキー `/opt/dotfiles-shared/keys/23` も在るときだけ共有側を使う（`env.sh` と同じ条件）。こちらは共有側が揃っていない間（ユーザ単位の fallback）のため、無いときは fnm の `aliases/default` の下を見る。work へ配るときはこの fallback を外してよい |
-| `bootstrap/23-shared-npm.sh` | **こちらが新しい（2026-11-10）。** (1) `mv -T` を `swap_symlink` に置き換え（macOS は BSD の `ln -sfhn`）。(2) `readlink -f` を使わず、npm の bin の実体は `pwd -P` で解決する（macOS の `/var` -> `/private/var` を含む）。(3) 組は `$SHARED_ROOT/npm-global/<key>` の中で完成させ、失敗したらその組を消して `current` とキーに触れない。(4) npm のキャッシュは一時ディレクトリで、終わったら消す。(5) 古い組の掃除は 1 つ前を残し、それ以前は `running_from_any` / `running_matching` / `running_exact`（`current/bin/<コマンド>` のリンクのパス）/ `ps` の引数で動作中を見て、動いていれば次回に回す。(6) key は node のピン（`aqua.yaml` の `nodejs/node@...`）と `NPM_GLOBALS` から決める（`--check` で見られる）。(7) node/npm は呼び出しユーザの `AQUA_BIN` で共有 aqua の設定から引く。`NPM_GLOBALS` は **こちらは `difit` と `cline` だけ**。work の `@drawio/mcp`（こちらの drawio は Claude Code のプラグイン経由で npm の CLI は使わない）、`@mermaid-js/mermaid-cli`（使わない）、`agent-browser`（こちらは `aqua.yaml` の `vercel-labs/agent-browser` で入れる）は持ち込まない |
-| `.chezmoiscripts/run_after_30-node-default.sh.tmpl` | **こちらが新しい（2026-11-10）。** 共有側が揃っている間は fnm の既定の Node（`default` / `lts-latest` の指す版とその alias）を一度だけ消す（動いていれば次回。macOS の `ps` が出すリンクのパス `fnm_multishells/` / `aliases/` も見る。他の版はプロジェクト用に残す）。揃っていない間は work と違い、従来どおり fnm の LTS と `NPM_GLOBALS` をユーザ単位で入れる（`~/.cache/dotfiles/node-user.key` のマーカーを成功時だけ進める）。work は共有側が常にある前提 |
-| `executable_claude-bedrock` / `executable_codex-bedrock` / `executable_codex-wrapper` / `dot_local/libexec/codex-dispatch/executable_codex` の `AQUA_GLOBAL_CONFIG` | **こちらが新しい（2026-11-10）。** どちらも共有 aqua ストアの claude / codex を aqua-proxy 経由で起動するので `AQUA_GLOBAL_CONFIG` を export する点は揃った。こちらは共有側が揃っていない間（sudo を使えなかったときのホーム aqua）も動くよう、`.chezmoitemplates/aqua-shared-env` と同じ判定（共有ストアが揃い、ホームの pkgs が共有側への symlink のときだけ共有側の設定、それ以外はホームの設定）を 4 本に同じブロックで持ち、`AQUA_ROOT_DIR` / `AQUA_POLICY_CONFIG` も渡す。work は共有側が常にある前提の 1 行（ホームの設定を既定にする）。work へ配るときはこのブロックに置き換えてよい |
-| `executable_claude-bedrock` | **こちらが正しい（2026-11-09）。** work の Haiku の既定が `global.anthropic.claude-haiku-5-5[1m}`（`]` が `}`）になっている。work へ配る側 |
+| `executable_difit` | 共有側が揃っていない間の fallback（fnm の `aliases/default`）は work では通らない経路だが、揃えるため残してある |
 
 ## 経緯
 
@@ -207,3 +202,13 @@ sshd / `create-slides` / `drawio` スキル / Windows は work 固有なので�
 | 自己更新 | Claude Code / Codex / CodeGraph / Kiro の自己更新を止め、版は Renovate が上げる |
 
 通しの検証は `tests/docker/run.sh`（Ubuntu 24.04 で 2 ユーザ。[shared-store-cheatsheet.md](shared-store-cheatsheet.md#2-ユーザでの通し検証docker)）。その中で次を直した: 初回の apply で `~/.local/bin/aqua` が PATH に無く共有側が作られない、arm64 の Linux で amd64 の aqua を取得する、`aqua-checksums.json` に arm64 Linux の rustup-init が無い、root の npm が `/dev/null` を user / global の両方の設定にして止まる、使用中で残した古い版がピンが変わるまで消えない、Linux arm64 で Chrome for Testing の取得が apply を止める、`fnm env` が作る空のディレクトリを apply のたびに「削除」する。macOS の 2 ユーザでの確認は手で行う。
+
+2026-12-01 に、残っていた差分のうち揃えられるものを両方向に揃えた（work は `chore/sync-shared-scripts` の 2 コミット）。
+
+| 向き | 中身 |
+| --- | --- |
+| work → こちら | codex-review の返信待ち（`since` 以降の `<reviewer> → <self>` を待つ）、`portfwd` / `portfwd-open` の `--vscode`（手元の daemon がこの版でないと work の `<prefix> v` が拒否される）、`herdr-code` と `<prefix> v`（縦分割は `<prefix> \`）、`tf-cache-prune --unshared`、`run_after_40` の `DOTFILES_SKIP_AI_INSTALL`、zsh 補完の gcx の行（gcx が無ければ何もしない） |
+| こちら → work | aqua の判定ブロック（4 本）、`herdr-difit` の `ps` での pid 確認、`difit` の fallback、`worktree-enter-reminder.sh` の新しい判定、bootstrap の「使用中なら残して消す」掃除（`20`〜`23`、`run_after_21` の symlink 化、`.chezmoitemplates/tenv-link.sh`）、`21` の失敗時の片付け、`22` の git の切り離しと配布物の検証、`31` の置き換え |
+| 両方の書き換え | `herdr-code` は逆チャネルに届かなければこのホストの `code --new-window` で開く（手元の mac で herdr を直接使うとき）。`claude-wrapper` の AWS MCP の認証確認は `aws-mcp-launch` があるときだけ（こちらでは何もしない）。登録場所などを指すコメントを、両方で通る書き方にした |
+
+work の `20` は、こちらの実装をそのまま持ち込むと、ユーザが自分の `aqua.yaml` で指している版を消してしまう（work の admin-runbook が `aqua vacuum` を禁じている理由と同じ）。そこで、参照を全ユーザの `aqua.yaml` との和集合で取る形にした。deploy は `run-all.sh` の後に全ユーザを追従させるので、外れた版はユーザが追従した次の deploy で消える。検証は Amazon Linux 2023 のコンテナ（work サーバと同じ OS）で、各ステップの「残す・消す・失敗時の片付け」を確かめた。

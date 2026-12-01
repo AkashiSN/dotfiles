@@ -5,12 +5,15 @@
 # 実際に行うこと:
 #   1. plugin cache 配下を <host>/<namespace>/<name>/<version> 単位で走査する
 #   2. provider ごとに新しい方から --keep 個を残し、それより古いものを削除候補にする
-#   3. 既定はドライラン。-y を付けたときだけ実際に削除する
+#      (--unshared なら共有 mirror に無い版をすべて削除候補にする)
+#   3. 共有 mirror (/opt/terraform/providers) への symlink になっている版は数えず、消さない
+#   4. 既定はドライラン。-y を付けたときだけ実際に削除する
 #
 # 使用方法:
 #   tf-cache-prune                # ドライラン: 一覧と削除候補を表示
 #   tf-cache-prune -y             # 各 provider の最新 1 バージョンだけ残して削除
 #   tf-cache-prune --keep 2 -y    # 最新 2 バージョンを残す
+#   tf-cache-prune --unshared -y  # 共有 mirror に無い版をすべて削除
 #   tf-cache-prune --all -y       # キャッシュを丸ごと空にする
 #
 # 前提:
@@ -27,6 +30,7 @@
 set -euo pipefail
 
 CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/terraform/plugin-cache}"
+MIRROR=/opt/terraform/providers
 
 KEEP=1
 ASSUME_YES=0
@@ -34,9 +38,10 @@ PRUNE_ALL=0
 
 usage() {
 	cat <<'EOS'
-使用方法: tf-cache-prune [--keep N] [--all] [-y]
+使用方法: tf-cache-prune [--keep N | --unshared] [--all] [-y]
 
-  --keep N   provider ごとに残す最新バージョン数（既定: 1）
+  --keep N   provider ごとに残す最新バージョン数（既定: 1）。共有 mirror の版は数えない
+  --unshared 共有 mirror (/opt/terraform/providers) に無い版をすべて削除する（--keep 0 と同じ）
   --all      キャッシュを丸ごと空にする
   -y, --yes  実際に削除する（付けない限りドライラン）
   -h, --help このヘルプ
@@ -61,6 +66,9 @@ while [ $# -gt 0 ]; do
 		;;
 	--keep=*)
 		KEEP=${1#*=}
+		;;
+	--unshared)
+		KEEP=0
 		;;
 	-h | --help)
 		usage
@@ -91,6 +99,20 @@ human() {
 		fmt = (kb >= 10 || i == 1) ? "%.0f%s\n" : "%.1f%s\n"
 		printf fmt, kb, unit[i]
 	}'
+}
+
+# 版のディレクトリの中身が共有 mirror への symlink なら 0。
+is_shared() { # is_shared <version_dir>
+	local entry target found=1
+	for entry in "$1"/*; do
+		[ -L "$entry" ] || return 1
+		target=$(readlink "$entry")
+		case "$target" in
+		"$MIRROR"/*) found=0 ;;
+		*) return 1 ;;
+		esac
+	done
+	return "$found"
 }
 
 # 削除後の案内。キャッシュは symlink 元なので、消すと参照側が壊れる。
@@ -133,7 +155,17 @@ while IFS= read -r provider_dir; do
 	found=1
 	printf '\n%s\n' "${provider_dir#"$CACHE_DIR"/}"
 
-	versions=$(find "$provider_dir" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -V)
+	versions=""
+	while IFS= read -r version; do
+		[ -n "$version" ] || continue
+		if is_shared "$provider_dir/$version"; then
+			printf '  shared  %-18s %8s\n' "$version" "mirror"
+		else
+			versions="$versions$version"$'\n'
+		fi
+	done <<EOF
+$(find "$provider_dir" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -V)
+EOF
 	n=$(printf '%s\n' "$versions" | sed '/^$/d' | wc -l | tr -d ' ')
 	drop=$((n - KEEP))
 	if [ "$drop" -lt 0 ]; then
@@ -151,7 +183,7 @@ while IFS= read -r provider_dir; do
 			del_kb=$((del_kb + version_kb))
 			del_n=$((del_n + 1))
 			if [ "$ASSUME_YES" -eq 1 ]; then
-				rm -rf "$provider_dir/$version"
+				rm -rf "${provider_dir:?}/${version:?}"
 			fi
 		else
 			printf '  keep    %-18s %8s\n' "$version" "$(human "$version_kb")"

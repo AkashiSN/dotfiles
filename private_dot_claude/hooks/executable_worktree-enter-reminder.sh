@@ -16,9 +16,9 @@
 #   パスを確実に解けない、または worktree が作られていない）推測したパスは出さず、
 #   git worktree list で確かめるよう促すだけにする。
 #
-# 登録はユーザ層(private_dot_claude/modify_settings.json.tmpl)で行う。
-# policy 層(managed-settings.json)には書かないこと(hooks は全ソースがマージされるため
-# 両方に書くと二重に走る)。
+# 登録は Claude Code 設定の PostToolUse で、policy 層かユーザ層のどちらか 1 か所だけに書く
+# (どちらに置くかはリポジトリの CLAUDE.md の対応表を見る)。hooks は全設定ソースがマージされる
+# ため、両方に書くと二重に走る。
 set -uo pipefail
 
 command -v jq >/dev/null 2>&1 || exit 0

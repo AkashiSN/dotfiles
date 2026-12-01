@@ -165,6 +165,7 @@ difit の既定は 4966 で、`mo` の帯（6275..6774）と重ならない 4966
 `herdr-difit` は `--no-open` で difit を起動し、返ってきた JSON の `url` を自分で
 `$BROWSER` へ渡す。portfwd 対象セッションでは `$BROWSER=~/.local/bin/portfwd-open` になっている
 ため、URL がそのまま手元 PC へ渡る（[portfwd チートシート](portfwd-cheatsheet.md)）。
+手元の mac で herdr を動かしているとき（`$BROWSER` が空）は、`open` で既定のブラウザを開く。
 
 ```
 herdr-difit（<prefix> d）
@@ -185,9 +186,12 @@ difit 自身に開かせず `--no-open` にしているのは、**実際に list
 - **popup で difit を直に動かすとペインが触れなくなる**。difit は前面に留まってサーバを持つので、
   herdr のセッションモーダルな popup を占有してしまう。`herdr-difit` が `--background` で
   切り離しているのはこのため。
-- **portfwd 非対象のセッションでは開かない**。`LC_PORTFWD_HOST` が来ていないと `$BROWSER` が
+- **portfwd 非対象のセッションでは開かない**（macOS を除く）。`LC_PORTFWD_HOST` が来ていないと `$BROWSER` が
   設定されず、difit は立つのに手元 PC へ URL が渡らない。`herdr-difit` はこのとき警告と URL を
-  出して `[Enter]` で止まる。
+  出して `[Enter]` で止まる。macOS では `open` で開く。
+- **mac のシェルで `$BROWSER` が `portfwd-open` になっていると、逆チャネルのソケットが無いと言って失敗する**。
+  以前、mac に `~/.config/portfwd/host` が残っていて起きた。いまは mac の `env.sh` がこの値を消すが、
+  修正前から動いている herdr サーバは古い環境を持ったままなので、`herdr server stop` → `herdr` で起動し直す。
 - **popup は herdr サーバ起動時の環境を継承する**。portfwd 非対象のセッションで herdr を
   起動していると `$BROWSER` が渡らないので、portfwd 対象のセッションで `herdr server stop` →
   `herdr` と起動し直す（`herdr server reload-config` では環境は入れ替わらない）。

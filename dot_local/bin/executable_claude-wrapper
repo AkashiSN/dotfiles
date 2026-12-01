@@ -9,6 +9,10 @@
 # 分岐だけ。対話 zsh の `claude` 関数も VS Code 拡張もこのスクリプトを通るので、マーカー
 # 1 つで両方が一緒に切り替わる。
 #
+# 素で起動するときは、AWS MCP が使うプロファイル (環境の AWS_PROFILE) が認証済みかだけ
+# 確かめる。未認証でも MCP がエラーを返すだけなので、確認に失敗しても起動は続ける。
+# AWS MCP の launcher (aws-mcp-launch) が無い環境では確かめる相手が居ないので飛ばす。
+#
 # 第 1 引数に実行ファイルを取るのは VS Code 拡張 (anthropic.claude-code) の
 # claudeCode.claudeProcessWrapper の契約。拡張はシェルを介さず
 #   <wrapper> <拡張が同梱する claude> <claude への引数...>
@@ -34,6 +38,12 @@ shift
 [ -x "$CLAUDE" ] || die "claude 実行ファイルが無いか実行できません: $CLAUDE"
 
 if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/no-claude-bedrock" ]; then
+	AUTH_ENSURE="$HOME/.local/bin/aws-auth-ensure"
+	if [ -n "${AWS_PROFILE:-}" ] && [ -x "$AUTH_ENSURE" ] && [ -x "$HOME/.local/bin/aws-mcp-launch" ]; then
+		"$AUTH_ENSURE" "$AWS_PROFILE" "AWS MCP" || true
+	fi
+	# 子プロセス (MCP サーバ等) に画面の中でログイン URL を描かせない。
+	export AWS_LOGIN_NO_INTERACTIVE=1
 	exec "$CLAUDE" "$@"
 fi
 
