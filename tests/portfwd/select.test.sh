@@ -53,7 +53,15 @@ mkpts() {
 }
 
 # mksock <name>: run dir に Unix ソケットを作る（-S で判定されるため本物が要る）。
+# /proc/net/unix にも listen 中として載せる（sshd が張っている生きた逆チャネルの形）。
+# mkdeadsock は同じソケットを作るが /proc/net/unix に載せない（残っただけのファイル）。
 mksock() {
+	mkdeadsock "$1"
+	[ -f "$root/proc/net/unix" ] || printf 'Num       RefCount Protocol Flags    Type St Inode Path\n' >"$root/proc/net/unix"
+	printf '0000000000000000: 00000002 00000000 00010000 0001 01 4242 %s\n' "$root/run/$1" >>"$root/proc/net/unix"
+}
+mkdeadsock() {
+	mkdir -p "$root/proc/net"
 	python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$root/run/$1"
 }
 
@@ -199,6 +207,49 @@ test_portfwd_sock_override() {
 	assert_eq "/x/y.sock" "$(run env PORTFWD_SOCK=/x/y.sock)" "PORTFWD_SOCK overrides"
 }
 
+# 残っただけのソケット（listen していない）は選ばない。
+test_dead_socket_skipped() {
+	two_clients
+	grep -v 'portfwd-B.sock$' "$root/proc/net/unix" >"$root/proc/net/unix.new"
+	mv "$root/proc/net/unix.new" "$root/proc/net/unix"
+	self_on 9 109 109
+	assert_eq "$root/run/portfwd-A.sock" "$(run env)" "socket not listening is skipped"
+}
+
+# /proc/net/unix が読めない環境では、ソケットのファイルがあれば候補にする。
+test_no_net_unix_keeps_sockets() {
+	two_clients
+	rm -f "$root/proc/net/unix"
+	self_on 9 109 109
+	assert_eq "$root/run/portfwd-B.sock" "$(run env)" "without /proc/net/unix, existing sockets count"
+}
+
+# aws-login は確かめたソケットを覚え、aws login へ PORTFWD_SOCK として渡す。
+test_aws_login_remembers_checked_socket() {
+	two_clients
+	self_on 9 109 109
+	mkdir -p "$root/home/.local/bin" "$root/bin"
+	cp "$PO" "$root/home/.local/bin/portfwd-open"
+	chmod +x "$root/home/.local/bin/portfwd-open"
+	printf '#!/bin/sh\necho %s\n' "'{\"service\":\"portfwd\"}'" >"$root/bin/curl"
+	chmod +x "$root/bin/curl"
+	local fn out
+	fn="$(sed -n '/^portfwd_channel_available() {/,/^}/p' "$REPO/dot_local/bin/executable_aws-login")"
+	out="$(
+		export PORTFWD_PROC_ROOT="$root/proc" PORTFWD_DEV_ROOT="$root/dev" PORTFWD_RUN_DIR="$root/run" \
+			PORTFWD_SELF_PID="$SELF" PORTFWD_UID="$ME" HOME="$root/home" LC_PORTFWD_HOST=h PATH="$root/bin:$PATH"
+		unset PORTFWD_SOCK
+		PORTFWD_HEALTH_TIMEOUT=1
+		tty_notice() { :; }
+		eval "$fn"
+		portfwd_channel_available && printf '%s\n' "$portfwd_sock"
+	)"
+	assert_eq "$root/run/portfwd-B.sock" "$out" "aws-login remembers the checked socket"
+	local calls
+	calls="$(grep -c 'PORTFWD_SOCK="$portfwd_sock" aws login' "$REPO/dot_local/bin/executable_aws-login")"
+	assert_eq "2" "$calls" "aws login gets the checked socket in both tty branches"
+}
+
 # 他ユーザのプロセスの comm（改行入り）で stat の欄がずれても、その値を算術式として評価しない。
 test_stat_fields_not_evaluated() {
 	two_clients
@@ -240,6 +291,9 @@ test_aws_login_uses_selected_socket() {
 	assert_contains "$out" "$root/run/portfwd-B.sock" "aws-login checks the selected socket"
 }
 
+test_dead_socket_skipped
+test_no_net_unix_keeps_sockets
+test_aws_login_remembers_checked_socket
 test_stat_fields_not_evaluated
 test_pick_latest_atime
 test_herdr_pty_uses_atime

@@ -30,6 +30,8 @@ set -eu
 #      herdr のキーや popup はサーバを起動した PC の環境を引き継いでいるので、環境変数では
 #      決めない。herdr のペインの端末は、どの PC から打っても更新されるので候補にしない。
 #   4. 候補が無ければ従来の portfwd.sock（名前を設定していない PC のもの）
+# 2 と 3 では、/proc/net/unix に listen 中として載っているソケットだけを使う。sshd が逆チャネルを
+# 張っている間は載り、切断後に残っただけのファイルは載らない。2 でその PC のソケットが使えなければ 3 へ進む。
 # Linux は端末の atime を、前回の値と 8 秒の区切りが違うときだけ書き換える。2 台で 8 秒以内に
 # 続けて打つと、後に打った側の値が書き換わらず、先に打った側が選ばれることがある。
 # 同じ値になったときは、呼び出し元の環境の LC_PORTFWD_CLIENT と一致する方を選ぶ。
@@ -102,6 +104,13 @@ client_of() {
 	return 0
 }
 
+# listening_paths: listen 中の Unix ソケットのパスを 1 行ずつ出す。/proc/net/unix が読めなければ
+# 何も出さず 1 を返す（そのときはファイルがあるかだけで判断する）。
+listening_paths() {
+	[ -r "$PROC_ROOT/net/unix" ] || return 1
+	awk 'NR > 1 && $6 == "01" && $8 != "" { print $8 }' "$PROC_ROOT/net/unix" 2>/dev/null
+}
+
 atime_of() {
 	stat -c %X "$1" 2>/dev/null || stat -f %a "$1" 2>/dev/null
 }
@@ -112,8 +121,11 @@ select_socket() {
 		return 0
 	fi
 	local legacy="$RUN_DIR/portfwd.sock" own="${LC_PORTFWD_CLIENT:-}"
-	local self_tty="" best="" best_t=-1 d pid n pcomm client sock t
+	local self_tty="" best="" best_t=-1 d pid n pcomm client sock t live="" check_live=0
 	valid_name "$own" || own=""
+	if live=$(listening_paths); then
+		check_live=1
+	fi
 	read_stat "$SELF_PID" && self_tty=$st_tty
 	for d in "$PROC_ROOT"/[0-9]*; do
 		pid=${d##*/}
@@ -134,6 +146,12 @@ select_socket() {
 			sock=$legacy
 		fi
 		[ -S "$sock" ] || continue
+		if [ "$check_live" = 1 ]; then
+			case $'\n'"$live"$'\n' in
+			*$'\n'"$sock"$'\n'*) ;;
+			*) continue ;;
+			esac
+		fi
 		if [ -n "$self_tty" ] && [ "$st_tty" = "$self_tty" ]; then
 			echo "$sock"
 			return 0

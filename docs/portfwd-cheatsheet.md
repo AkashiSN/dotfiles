@@ -298,16 +298,20 @@ RemoteForward   /run/user/<uid>/portfwd-<クライアント名>.sock 127.0.0.1:5
 
 1. `PORTFWD_SOCK` があればそれ。
 2. 呼び出し元の制御端末が sshd の作った端末そのもの（素の ssh シェル）なら、そのセッションの PC。
+   ただし、その PC のソケットが無い・listen していないときは 3 へ進む（別の PC で開くことがある）。
 3. 自分の uid のプロセスのうち、セッションリーダーで、制御端末が `/dev/pts/N`、親が
    `sshd-session`（OpenSSH 9.8 以降）か `sshd` のもの（= ssh が作った端末の最初のシェル）を集め、
    その `/proc/<pid>/environ` の `LC_PORTFWD_CLIENT` と、端末の atime を読む。atime が最も新しい
    PC のソケットを選ぶ。`LC_PORTFWD_CLIENT` が無い候補は `portfwd.sock` に結びつけて比べる。
-   ソケットが無い候補は除く。
+   ソケットが無い候補と、`/proc/net/unix` に listen 中として載っていない候補（切断後に残っただけの
+   ファイル）は除く。`/proc/net/unix` が読めないときは、ファイルがあるかだけで判断する。
 4. 候補が無ければ `portfwd.sock`。
 
 環境変数で決めないのは、herdr のペインやキーのコマンドが**herdr サーバを起動した PC の環境**を
 引き継いでいるため。herdr のペインの端末を候補にしないのは、どちらの PC から打っても更新される
-ため。選んだパスは `portfwd-open --socket` で確かめられる（`aws-login` の生存確認もこれを使う）。
+ため。選んだパスは `portfwd-open --socket` で確かめられる。`aws-login` はこれで選んだソケットの
+`/health` を確かめ、同じソケットを `PORTFWD_SOCK` として `aws login` へ渡す（確かめた後に別の PC で
+入力があっても、確かめた方へ送る）。
 
 制限:
 
@@ -323,7 +327,7 @@ RemoteForward   /run/user/<uid>/portfwd-<クライアント名>.sock 127.0.0.1:5
   `portfwd.sock`（後勝ち）になる。
 - **Windows** の OpenSSH は `ControlMaster` を使えない。同じ PC から ssh を何本も張ると、その PC の
   ソケットは後勝ちになり、後の接続を閉じるとソケットが消える（従来の `portfwd.sock` と同じ）。
-- 古い名前のソケットが残っていても、生きた ssh セッションが無ければ選ばれない。
+- 古い名前のソケットが残っていても、生きた ssh セッションが無いか listen していなければ選ばれない。
 
 ## 安全策
 
