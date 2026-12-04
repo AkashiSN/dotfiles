@@ -11,8 +11,9 @@
 # 切り替えていると要求する版を満たせないので、<key>/bin には共有の node を絶対パスで指定する
 # ラッパーを置く。
 #
-# 版は下の NPM_GLOBALS で固定する（Renovate が上げる）。名前（key）は node のピンと一覧から決まり、
-# どちらかが変わると新しい key へ入れ直して current を向け直す。変わらなければ取得しない。
+# 版は bootstrap/npm/package.json と package-lock.json で推移的な依存まで固定する（Renovate が上げる）。
+# 名前（key）は node のピンと lockfile から決まり、どちらかが変わると新しい key へ npm ci で入れ直して
+# current を向け直す。変わらなければ取得しない。
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,19 +25,14 @@ DOTFILES_SRC="${DOTFILES_SRC:-$(dirname "$here")}"
 ROOT="$SHARED_ROOT/npm-global"
 KEYFILE="$SHARED_ROOT/dotfiles-shared/keys/23"
 AQUA_STORE="$SHARED_ROOT/aquaproj-aqua"
+# 入れるパッケージの一覧（package.json）と lockfile。各パッケージの用途は README.md。
+NPM_DIR="$DOTFILES_SRC/bootstrap/npm"
 
-# 1 行 1 パッケージで <pkg>@<version> を書く（Renovate の regex manager がこの形を読む）。
-NPM_GLOBALS=""
-# ブラウザで差分を読む diff ビューア（herdr の <prefix> d から herdr-difit 経由で起動）。
-NPM_GLOBALS="$NPM_GLOBALS difit@5.0.12"
-# Cline CLI。VS Code 拡張と同じエージェントを端末で動かす。公式の配布は npm だけ。
-NPM_GLOBALS="$NPM_GLOBALS cline@3.0.76"
-
-# キーは node のピン（aqua.yaml の nodejs/node@... の行）と NPM_GLOBALS から決める。
+# キーは node のピン（aqua.yaml の nodejs/node@... の行）と lockfile から決める。
 src_key() {
 	local node_pin
 	node_pin="$(grep -E '^[[:space:]]*-[[:space:]]*name:[[:space:]]*nodejs/node@' "$DOTFILES_SRC/dot_config/aquaproj-aqua/aqua.yaml" | head -1 || true)"
-	pins_key <(printf '%s\n%s\n' "$node_pin" "$NPM_GLOBALS")
+	pins_key <(printf '%s\n' "$node_pin") "$NPM_DIR/package-lock.json"
 }
 
 if [ "${1:-}" = "--check" ]; then
@@ -97,18 +93,6 @@ bin_names() {
 	done
 }
 
-# npm の bin（相対 symlink）の指す実体の絶対パス。
-link_target() {
-	local link="$1" t d
-	t="$(readlink "$link")"
-	case "$t" in
-	/*) ;;
-	*) t="$(dirname "$link")/$t" ;;
-	esac
-	d="$(cd "$(dirname "$t")" && pwd -P)"
-	printf '%s/%s\n' "$d" "$(basename "$t")"
-}
-
 # write_wrapper <出力先> <JS の実体>: 共有の node を絶対パスで呼ぶラッパーを書く。
 write_wrapper() {
 	cat >"$1" <<WRAP || return 1
@@ -118,63 +102,62 @@ WRAP
 	chmod 755 "$1"
 }
 
+# $DEST を消して非 0 を返す。
+abort_set() {
+	rm -rf "$DEST"
+	return 1
+}
+
 # $DEST に入れる。途中で失敗したら $DEST を消して非 0 を返す（current とキーには触れない）。
 install_set() {
-	local cache link name target rel real spec rc=0
+	local cache name rel n=0 rc=0
 	cache="$(mktemp -d)" || return 1
 	rm -rf "$DEST"
-	mkdir -p "$DEST" || return 1
-	# --ignore-scripts: 一覧のどれも install script を走らせなくてよい（cline のは失敗しても無視される後処理）。
+	mkdir -p "$DEST/prefix" "$DEST/bin" || {
+		rm -rf "$cache"
+		abort_set
+		return 1
+	}
+	cp "$NPM_DIR/package.json" "$NPM_DIR/package-lock.json" "$DEST/prefix/" || {
+		rm -rf "$cache"
+		abort_set
+		return 1
+	}
+	# lockfile どおりに入れる（推移的な依存まで lockfile の版と integrity）。
+	# --ignore-scripts: どのパッケージも install script を走らせなくてよい（cline のは失敗しても無視される後処理）。
+	# --registry: lockfile の resolved は npmjs の URL（bootstrap/npm/.npmrc）。取得元も npmjs に固定する。
 	# npm のキャッシュは一時ディレクトリに置き、終わったら消す（root が誰かのキャッシュに書かない）。
 	# 呼び出したユーザや root の .npmrc は読まない。user / global の設定は別々の空ファイルにする
 	# （npm は同じファイルを両方に指定すると double-loading config で止まる）。
-	: >"$cache/npmrc.user" && : >"$cache/npmrc.global" || return 1
-	# shellcheck disable=SC2086
-	npm_config_cache="$cache" npm_config_userconfig="$cache/npmrc.user" npm_config_globalconfig="$cache/npmrc.global" PATH="$NODE_DIR:$PATH" "$NPM" install -g --prefix "$DEST/prefix" \
-		--ignore-scripts --no-fund --no-audit --no-update-notifier $NPM_GLOBALS || rc=$?
-	rm -rf "$cache"
-	if [ "$rc" -ne 0 ]; then
-		rm -rf "$DEST"
-		return "$rc"
+	: >"$cache/npmrc.user" && : >"$cache/npmrc.global" || rc=1
+	[ "$rc" -ne 0 ] || npm_config_cache="$cache" npm_config_userconfig="$cache/npmrc.user" npm_config_globalconfig="$cache/npmrc.global" PATH="$NODE_DIR:$PATH" "$NPM" ci --prefix "$DEST/prefix" \
+		--ignore-scripts --no-fund --no-audit --no-update-notifier --registry=https://registry.npmjs.org/ || rc=$?
+	if [ "$rc" -eq 0 ]; then
+		# ラッパーを作るのは package.json の dependencies に書いたパッケージの bin だけ（bins.js）。
+		"$NODE" "$NPM_DIR/bins.js" "$DEST/prefix" >"$cache/bins.tsv" || rc=$?
 	fi
-
-	# errexit は if の条件内で効かないため、大事なコマンドごとに失敗を返す。
-	mkdir -p "$DEST/bin" || {
-		rm -rf "$DEST"
-		return 1
-	}
-	# link_target は pwd -P で実体のパスにする（macOS の /var -> /private/var など）ので、$DEST も実体で揃えて剥がす。
-	real="$(cd "$DEST" && pwd -P)" || {
-		rm -rf "$DEST"
-		return 1
-	}
-	for link in "$DEST/prefix/bin/"*; do
-		[ -L "$link" ] || continue
-		name="$(basename "$link")"
-		target="$(link_target "$link")" || {
-			rm -rf "$DEST"
-			return 1
-		}
-		rel="${target#"$real"/}"
-		if ! write_wrapper "$DEST/bin/$name" "$DEST/$rel"; then
-			rm -rf "$DEST"
+	if [ "$rc" -ne 0 ]; then
+		rm -rf "$cache"
+		abort_set || return "$rc"
+	fi
+	while IFS=$'\t' read -r name rel; do
+		[ -n "$name" ] || continue
+		# 実体が在ることを確かめてからラッパーを書く。
+		if [ ! -f "$DEST/prefix/$rel" ] || ! write_wrapper "$DEST/bin/$name" "$DEST/prefix/$rel"; then
+			echo "$name の実体 ($DEST/prefix/$rel) が無いか、ラッパーを書けません" >&2
+			rm -rf "$cache"
+			abort_set
 			return 1
 		fi
-	done
-	# NPM_GLOBALS の各パッケージの bin（パッケージ名の末尾と同名）が実行できることを確かめてから完了にする。
-	for spec in $NPM_GLOBALS; do
-		name="${spec%@*}"
-		name="${name##*/}"
-		if [ ! -x "$DEST/bin/$name" ]; then
-			echo "$name の実行ファイルが $DEST/bin にありません" >&2
-			rm -rf "$DEST"
-			return 1
-		fi
-	done
-	touch "$DEST/.complete" || {
-		rm -rf "$DEST"
+		n=$((n + 1))
+	done <"$cache/bins.tsv"
+	rm -rf "$cache"
+	if [ "$n" -eq 0 ]; then
+		echo "package.json の dependencies に bin を持つパッケージがありません" >&2
+		abort_set
 		return 1
-	}
+	fi
+	touch "$DEST/.complete" || abort_set
 }
 
 if [ -f "$DEST/.complete" ]; then

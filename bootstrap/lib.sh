@@ -245,3 +245,25 @@ pins_key() {
 	fi
 	printf '%s\n' "${hash:0:12}"
 }
+
+# npm_pin_specs <package.json>: dependencies の各パッケージを 1 行 1 つ <pkg>@<version> で出す。
+# bootstrap/npm/package.json（1 行 1 パッケージで書く）を、node の無いところでも読むための小道具。
+npm_pin_specs() {
+	awk '
+		/"dependencies"[[:space:]]*:/ { d = 1; next }
+		d && /}/ { exit }
+		d {
+			gsub(/[[:space:]",]/, "")
+			if (split($0, a, ":") == 2) print a[1] "@" a[2]
+		}
+	' "$1"
+}
+
+# uv_pin_specs <bootstrap/uv>: 各ツールの requirements.in のトップレベルの行（extras と版込み）を 1 行 1 つ出す。
+uv_pin_specs() {
+	local f
+	for f in "$1"/*/requirements.in; do
+		[ -f "$f" ] || continue
+		sed -e 's/#.*//' -e 's/[[:space:]]//g' "$f" | grep -m1 . || true
+	done
+}

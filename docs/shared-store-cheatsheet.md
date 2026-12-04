@@ -137,18 +137,19 @@ difit / cline のように npm で配られる CLI を、共有 aqua の Node �
 
 | パス | 内容 |
 | --- | --- |
-| `bootstrap/23-shared-npm.sh` | ステップ。一覧と版は `NPM_GLOBALS="$NPM_GLOBALS <pkg>@<ver>"` の行（Renovate が上げる） |
-| `/opt/npm-global/<key>/` | 1 組。`prefix/`（`npm install -g --prefix` の結果）、`bin/`（共有の node を絶対パスで呼ぶラッパー）、`.complete` |
+| `bootstrap/23-shared-npm.sh` | ステップ |
+| `bootstrap/npm/` | 一覧と版。`package.json` に完全一致で書き、推移的な依存まで `package-lock.json` で固定する（どちらも Renovate が上げる）。`bins.js` はラッパーを作るコマンドの一覧を出す。用途は `README.md` |
+| `/opt/npm-global/<key>/` | 1 組。`prefix/`（`package.json` と lockfile を写して `npm ci --prefix` した結果）、`bin/`（共有の node を絶対パスで呼ぶラッパー）、`.complete` |
 | `/opt/npm-global/current` | 使う組を指す symlink（`<key>` への相対リンク）。`swap_symlink` で原子的に付け替える |
-| `/opt/dotfiles-shared/keys/23` | key（node のピンと `NPM_GLOBALS` のハッシュ 12 桁）。ディレクトリ名と同じ |
+| `/opt/dotfiles-shared/keys/23` | key（node のピンと `package-lock.json` のハッシュ 12 桁）。ディレクトリ名と同じ |
 
-- **key**: `aqua.yaml` の `nodejs/node@<版>` の行と `NPM_GLOBALS` の行から決まる。どちらかを変えると `--check` が 1 を返し、次の apply で新しい key の組を作る。変わらなければ取得しない。
-- **導入**: root が共有 aqua の node / npm（呼び出したユーザの `AQUA_BIN` を、`AQUA_ROOT_DIR` / `AQUA_GLOBAL_CONFIG` / `AQUA_POLICY_CONFIG` を共有側へ向けて引く）で `<key>` の中へ完成させ、成功したときだけ `current` を付け替えてキーを書く。失敗したらその組を消し、`current` とキーはそのまま非 0 で終わる（他のステップは続く）。共有 aqua がこのソースのピンと揃っていない（`config/aqua.yaml` が無い、または `20-shared-aqua.sh --check` が通らない。20 が失敗した回など）、または node が無いときは、明確なメッセージで失敗する。npm のキャッシュは一時ディレクトリで、終わったら消す。
+- **key**: `aqua.yaml` の `nodejs/node@<版>` の行と `bootstrap/npm/package-lock.json` から決まる。どちらかを変えると `--check` が 1 を返し、次の apply で新しい key の組を作る。変わらなければ取得しない。
+- **導入**: root が共有 aqua の node / npm（呼び出したユーザの `AQUA_BIN` を、`AQUA_ROOT_DIR` / `AQUA_GLOBAL_CONFIG` / `AQUA_POLICY_CONFIG` を共有側へ向けて引く）で `<key>` の中へ `npm ci`（lockfile どおり。`--ignore-scripts`、取得元は `--registry` で npmjs に固定、呼び出したユーザや root の `.npmrc` は読まない）で完成させる。ラッパーは `package.json` の `dependencies` に書いたパッケージの bin だけに作り（依存が持つ bin は出さない）、1 つも無ければ失敗にする。成功したときだけ `current` を付け替えてキーを書く。失敗したらその組を消し、`current` とキーはそのまま非 0 で終わる（他のステップは続く）。共有 aqua がこのソースのピンと揃っていない（`config/aqua.yaml` が無い、または `20-shared-aqua.sh --check` が通らない。20 が失敗した回など）、または node が無いときは、明確なメッセージで失敗する。npm のキャッシュは一時ディレクトリで、終わったら消す。
 - **GC**: 新しい組を入れたあと、1 つ前の組は残し、それ以前を消す。動いているプロセスがあるもの（実行ファイルが組の下、パスに `/npm-global/<key>/` を含む、`current/bin/<コマンド>` のリンクのパスと完全一致、`ps` の引数に組のパスを含む）は消さず、次回に回す。
 - **PATH**: `env.sh` が、`/opt/npm-global/current/bin` と `keys/23` の両方が在るときだけ `~/.local/bin` の後ろに足す。
 - **ユーザ側**（`run_after_30-node-default.sh.tmpl`、毎回実行）:
   - 揃っている間は、ホームの fnm の既定の Node だけを消す。対象は `aliases/default` と `aliases/lts-latest` が指す版（ユーザ単位の導入の `fnm install --lts` / `fnm alias default lts-latest` が作るもの）と、その版を指す alias（`default` / `lts-latest` / `lts-<名前>` など）。それ以外の版と alias、fnm 本体と他のディレクトリはプロジェクトの `.nvmrc` 用に残す。動いている node（実行ファイルが消す版の下、または macOS の `ps` が出す `fnm_multishells/` や `aliases/` のリンクのパス）があれば次の apply に回す。`default` / `lts-latest` が無い・版を指していないなら何もしない。消した版を指していた alias（`lts-latest` -> `aliases/default` のような alias を指す alias も含む）は、解決できなくなったものだけを消す。どの alias も指していない古い LTS の版（ユーザ単位の導入で過去に入ったもの）は残るので、要らなければ `fnm uninstall <版>` で消す。掃除を終えたら `~/.cache/dotfiles/node-home.cleaned` を置き、以後は自分で `fnm default` を付け直しても消さない（ユーザ単位の導入をした回にこの印を外す）。
-  - 揃っていない間（`current/bin` か `keys/23` が無い）は fnm の LTS と `NPM_GLOBALS`（`bootstrap/23-shared-npm.sh` の行）をユーザ単位で入れる。`~/.cache/dotfiles/node-user.key` のマーカーは成功したときだけ進める。fnm の Node は消さない。`~/.local/bin/difit` は共有側の実体が在ればそちらを使う。
+  - 揃っていない間（`current/bin` か `keys/23` が無い）は fnm の LTS と、`bootstrap/npm/package.json` の `dependencies` の各パッケージ（`npm install -g <pkg>@<版>`。推移的な依存は lockfile ではなく npm の解決に任せる）をユーザ単位で入れる。`~/.cache/dotfiles/node-user.key` のマーカーは成功したときだけ進める。fnm の Node は消さない。`~/.local/bin/difit` は共有側の実体が在ればそちらを使う。
 - **入れるもの**: `difit` と `cline` だけ。work の `@drawio/mcp` / `@mermaid-js/mermaid-cli` / `agent-browser` は、こちらでは使っていない（agent-browser は `aqua.yaml`）ので入れない（[work-sync.md](work-sync.md)）。
 
 手で掃除する・やり直す:
@@ -164,37 +165,39 @@ sudo rm -rf /opt/npm-global/<key>
 rm ~/.cache/dotfiles/node-user.key
 ```
 
-経緯: 以前は `run_onchange_after_30-node-default.sh.tmpl` が各ユーザの fnm の node に difit を `npm install -g` で入れ、cline は `run_after_40` が別に入れていた。共有ストア導入で、版の固定を `NPM_GLOBALS` にまとめ、root が 1 組だけ置く形へ移した。
+経緯: 以前は `run_onchange_after_30-node-default.sh.tmpl` が各ユーザの fnm の node に difit を `npm install -g` で入れ、cline は `run_after_40` が別に入れていた。共有ストア導入で、版の固定を `NPM_GLOBALS` にまとめ、root が 1 組だけ置く形へ移した。2026-12-04 に、推移的な依存までリポジトリで固定するため、`NPM_GLOBALS`（`npm install -g`）をやめて `bootstrap/npm/` の lockfile を `npm ci` で入れる形にした（work から取り込み。[work-sync.md](work-sync.md)）。
 
 ## uv の Python と CLI（`bootstrap/24-shared-uv.sh`）
 
-既定の Python と、`uv tool` で配る CLI（ansible / graphify）を、共有 aqua の uv で入れて `/opt/uv` に置く。
+既定の Python と、uv で入れる CLI（ansible / graphify）を、共有 aqua の uv で入れて `/opt/uv` に置く。
 
 | パス | 内容 |
 | --- | --- |
-| `bootstrap/24-shared-uv.sh` | ステップ。一覧と版は `UV_TOOLS="$UV_TOOLS <pkg>[extra,...]==<ver>"` の行（Renovate が上げる）。Python の版は `dot_config/uv/dot_python-version` |
+| `bootstrap/24-shared-uv.sh` | ステップ。Python の版は `dot_config/uv/dot_python-version` |
+| `bootstrap/uv/<tool>/` | ツールごとの一覧と版。`requirements.in` にトップレベルのパッケージ（extras と版込み）、`requirements.txt` に推移的な依存までハッシュ付きで固定した lockfile（どちらも Renovate が上げる）。`lib.py` は共有の bin へ出すコマンドの一覧を出す。手で作り直す手順は `bootstrap/uv/README.md` |
 | `/opt/uv/python/` | uv の Python の置き場（`UV_PYTHON_INSTALL_DIR`）。`cpython-<版>-...` が版ごとに入る。組の外の固定の場所で、ツールの版を上げても動かない |
-| `/opt/uv/<key>/{tools,bin}` | 1 組。`tools` はツールの venv、`bin` は `python` / `python3` / `python3.N` と各ツールのコマンド。`.complete` |
+| `/opt/uv/<key>/{tools,bin}` | 1 組。`tools/<tool>` はツールごとの venv、`bin` は `python` / `python3` / `python3.N` と各ツールのコマンド（venv の中へのリンク）。`.complete` |
 | `/opt/uv/current` | 使う組を指す symlink（`<key>` への相対リンク）。`swap_symlink` で原子的に付け替える |
 | `/opt/uv/{tools,bin}` | `current/{tools,bin}` への固定の symlink（付け替えても変わらない入口） |
-| `/opt/dotfiles-shared/keys/24` | key（Python の版と `UV_TOOLS` のハッシュ 12 桁）。ディレクトリ名と同じ |
+| `/opt/dotfiles-shared/keys/24` | key（Python の版と、各ツールの名前と `requirements.txt` のハッシュ 12 桁）。ディレクトリ名と同じ |
 
-- **組の中へ直接入れる**: uv は venv のシェバンやコマンドの symlink に入れ先の絶対パスを書くので、入れてから動かさない。`<key>` の中へ `UV_TOOL_DIR` / `UV_PYTHON_BIN_DIR` / `UV_TOOL_BIN_DIR` を向けて入れる。
+- **組の中へ直接入れる**: venv のスクリプトはシェバンに venv の絶対パスを持つので、入れてから動かさない。ツールごとに `<key>/tools/<tool>` へ `uv venv` し、`uv pip sync --require-hashes` で lockfile どおりに入れる（推移的な依存まで版とハッシュを照合する）。`<key>/bin` へリンクを出すのは `requirements.in` のトップレベルのパッケージの console_scripts だけ（`lib.py`。依存が持つ `f2py` などは出さない）。`python` / `python3` は `UV_PYTHON_BIN_DIR` を `<key>/bin` に向けて置く。
 - **Python は組の外**: 各ユーザのプロジェクトの venv（`uv venv` / `uv sync`）も共有の Python のパスを記録する。Python を組の中に置くとツールの版を上げるたびに動いて古い組の GC で壊れるので、`/opt/uv/python/` に固定し、`UV_PYTHON_INSTALL_DIR` を向ける。`dot_python-version` の版を上げると新しい版が増える。古い版は、動いておらず、残る組のどの venv / bin のリンクも使っていないときだけ消す。**消えた版で作ったプロジェクトの venv は壊れる**（`uv sync` / `uv venv` で作り直す）。
-- **導入**: root が共有 aqua の uv（`AQUA_BIN` と共有側の `AQUA_*`）で、ルートへ移り、一時の `UV_CACHE_DIR`・`UV_NO_CONFIG=1`・`UV_PYTHON_PREFERENCE=only-managed` で入れる。`UV_TOOLS` の各ツールのコマンドが `<key>/bin` に在り実行できると確かめてから完了にし、成功したときだけ `current` を付け替えてキーを書く。失敗したらその組を消し、`current` とキーはそのまま非 0 で終わる。共有 aqua がこのソースのピンと揃っていない（`config/aqua.yaml` が無い、または `20-shared-aqua.sh --check` が通らない。20 が失敗した回など）、または uv が無いときは明確なメッセージで失敗する。
+- **導入**: root が共有 aqua の uv（`AQUA_BIN` と共有側の `AQUA_*`）で、ルートへ移り、一時の `UV_CACHE_DIR`・`UV_NO_CONFIG=1`・`UV_PYTHON_PREFERENCE=only-managed` で入れる。各ツールのコマンドが 1 つ以上あり、`<key>/bin` から実行できると確かめてから完了にし、成功したときだけ `current` を付け替えてキーを書く。失敗したらその組を消し、`current` とキーはそのまま非 0 で終わる。共有 aqua がこのソースのピンと揃っていない（`config/aqua.yaml` が無い、または `20-shared-aqua.sh --check` が通らない。20 が失敗した回など）、または uv が無いときは明確なメッセージで失敗する。
 - **GC**: 1 つ前の組は残し、それ以前を消す。動いているプロセスがあるもの（実行ファイルが組の下、パスに `/uv/<key>/` を含む、`/opt/uv/bin/<コマンド>` や組の `bin/<コマンド>` のリンクのパスと完全一致、`ps` の引数に組のパスを含む。Python のスクリプトは macOS の `ps` で comm がインタプリタ、スクリプトのパスは引数に出る）は消さず、次回に回す。macOS の `ps` はプロジェクトの venv のリンク（`.venv/bin/python`）を出すので、`bootstrap/lib.sh` の `running_*` は comm / 引数の第 1 語が symlink なら実体まで解決して照合する。
 - **PATH**: `env.sh` が、`/opt/uv/bin` と `keys/24` の両方が在るときだけ `~/.local/bin` の後ろに足す。`codex-bedrock` は PATH 上の `python3`（3.11+）を探すので、この `python3` で動く。
 - **ユーザ側**（`run_after_35-uv-tools.sh.tmpl`、毎回実行）:
   - 揃っている間は、ホームの uv の掃除（`.chezmoitemplates/uv-cleanup.sh`）。共有へ移したツールの実体と `~/.local/bin` の symlink を消し、ユーザが自分で入れたツールは残す。残るツールが無ければホームの Python と `python3` などの symlink も消す（既定の版のほか、`~/.local/bin` の `python` / `python3` が指す前の既定の版と、どのリンクからも指されていない版。ユーザが `python3.14` などで出した版は残す）。動いているもの（実行ファイルが `~/.local/share/uv` の下、macOS の `ps` が出すリンクのパス、引数にスクリプトのパス）があれば何も消さず次の apply に回す。
-  - 揃っていない間（`bin` か `keys/24` が無い）は `uv python install --default` と `UV_TOOLS` をユーザ単位で入れる。`~/.cache/dotfiles/uv-user.key` のマーカーは成功したときだけ進める。ホームのものは消さない。
-- **graphify の登録**: `graphify install`（ユーザ単位）は `run_after_40` が行う。実体は上の `UV_TOOLS`。
+  - 揃っていない間（`bin` か `keys/24` が無い）は `uv python install --default` と、各ツールの `requirements.in` のトップレベルの行（`uv tool install <pkg>[extra]==<版>`。推移的な依存は lockfile ではなく uv の解決に任せる）をユーザ単位で入れる。`~/.cache/dotfiles/uv-user.key` のマーカーは成功したときだけ進める。ホームのものは消さない。
+- **graphify の登録**: `graphify install`（ユーザ単位）は `run_after_40` が行う。実体は上の `bootstrap/uv/graphifyy/`。
 
 手で確かめる・やり直す:
 
 ```sh
 command -v python3 graphify          # /opt/uv/bin/...（ansible パッケージのコマンドは ansible-community）
 readlink /opt/uv/current; cat /opt/dotfiles-shared/keys/24
-UV_TOOL_DIR=/opt/uv/tools uv tool list
+ls /opt/uv/tools                     # ツールごとの venv
+uv pip list --python /opt/uv/tools/graphifyy/bin/python
 # 共有側を作り直す（root）。次の apply で食い違いとして検出され、揃え直される
 sudo rm -f /opt/dotfiles-shared/keys/24
 # 古い組を手で消す（使用中でないことを確かめてから）
@@ -204,7 +207,7 @@ rm ~/.cache/dotfiles/uv-user.key
 ```
 
 初めて共有側が揃った apply のあとは、新しいシェルを開く（`env.sh` が PATH に `/opt/uv/bin` を足すのは新しいシェルから。開いたままのシェルは `hash -r` では足りず、`exec $SHELL -l` でもよい）。
-経緯: 以前は `run_onchange_after_35-uv-tools.sh.tmpl` が各ユーザのホームへ Python と ansible を、`run_after_40` が graphify を別に入れていた。共有ストア導入で、版の固定を `UV_TOOLS` にまとめ、root が 1 組だけ置く形へ移した。
+経緯: 以前は `run_onchange_after_35-uv-tools.sh.tmpl` が各ユーザのホームへ Python と ansible を、`run_after_40` が graphify を別に入れていた。共有ストア導入で、版の固定を `UV_TOOLS` にまとめ、root が 1 組だけ置く形へ移した。2026-12-04 に、推移的な依存までリポジトリで固定するため、`UV_TOOLS`（`uv tool install`）をやめて `bootstrap/uv/<tool>/` のハッシュ付き lockfile を venv へ `uv pip sync --require-hashes` で入れる形にした（work から取り込み。組の形と Python の置き場はこちらのまま）。
 
 ## Rust の toolchain（`bootstrap/25-shared-rust.sh`）
 

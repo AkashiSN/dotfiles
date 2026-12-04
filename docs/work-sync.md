@@ -124,7 +124,7 @@ done | sort -rn
 | --- | --- |
 | `dot_local/bin` / `dot_local/libexec/codex-dispatch` / `private_dot_claude/hooks` / `private_dot_claude/skills/codex-review` / `dot_config/herdr/config.toml` / `.chezmoitemplates/{aqua-shared-env,tenv-link.sh}` | **2026-12-01 に byte 単位で揃えた**（片側にしか無いスクリプトを除く）。登録場所やドキュメントの置き場が違うものは、コメントを「policy 層かユーザ層。どちらかはリポジトリの CLAUDE.md の対応表」のような両方で通る書き方にしてある。次に差が出たら、それは取り込み漏れ |
 | `executable_claude-bedrock` | **こちらにだけ**、SSH 接続先の引数なし起動に `--remote-control` を足す 3 行がある。work の zsh の `claude` 関数にはこの規則が無く、Bedrock 既定の共有サーバで常に付くことになるので持ち込まない |
-| `bootstrap/lib.sh` / `run-all.sh` / `20`〜`25` / `31` | 起動の仕方が違う（work は deploy のたびに `run-all.sh` を流す初期構築、こちらは apply のたびの `--check` とキー・state・ロック）。**古い版を使用中なら残して消す仕組み（`running_*`）は 2026-12-01 に work へ入れた**。違いは、work の `gc_defer` が「次の deploy で再確認」と知らせるだけ（`pending/NN` が無い）こと、work の `20` が参照を**全ユーザの `~/.config/aquaproj-aqua/aqua.yaml` との和集合**で取ること（ユーザが自分で別の版を指せる共有サーバのため）。uv（`24`）と Rust（`25`）は組の形が違うので揃えない。`NPM_GLOBALS` / `UV_TOOLS` の中身は環境ごと（こちらの `NPM_GLOBALS` は `difit` と `cline` だけ） |
+| `bootstrap/lib.sh` / `run-all.sh` / `20`〜`25` / `31` | 起動の仕方が違う（work は deploy のたびに `run-all.sh` を流す初期構築、こちらは apply のたびの `--check` とキー・state・ロック）。**古い版を使用中なら残して消す仕組み（`running_*`）は 2026-12-01 に work へ入れた**。違いは、work の `gc_defer` が「次の deploy で再確認」と知らせるだけ（`pending/NN` が無い）こと、work の `20` が参照を**全ユーザの `~/.config/aquaproj-aqua/aqua.yaml` との和集合**で取ること（ユーザが自分で別の版を指せる共有サーバのため）。uv（`24`）と Rust（`25`）は組の形が違うので揃えない（2026-12-04 に lockfile から入れる形は両方で揃えた。uv の venv の並べ方は違う）。`bootstrap/npm/package.json` と `bootstrap/uv/<tool>/` の中身は環境ごと（こちらは npm が `difit` と `cline`、uv が `ansible` と `graphifyy` だけ） |
 | `bootstrap/tenv-versions.txt` | 見出しのコメントは揃えた。版の行（とその根拠のコメント）は環境ごと |
 | `.chezmoiscripts/run_after_21-tenv-verify.sh.tmpl` | 共有側が使えるかの判定だけ違う（こちらはキー `/opt/dotfiles-shared/keys/21` も見る。work にはキーが無いので `/opt/tenv/Terraform` の有無だけ） |
 | `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl` | 共有側が無い間の fallback・macOS の Kiro・`once_step` のマーカー（こちら）と、work だけの登録。`DOTFILES_SKIP_AI_INSTALL` は 2026-12-01 に取り込んだ。`once_step` を work へ配るのは未着手 |
@@ -213,3 +213,16 @@ sshd / `create-slides` / `drawio` スキル / Windows は work 固有なので�
 同日、`portfwd-open` と `aws-login` に「2 台の PC から同時に使う」送り先の選び方を足し、work へも同じものを運んだ（work は `chore/sync-shared-scripts` に続けてコミット）。PC 側の ssh config（クライアント名とソケット）はこちらのテンプレートだけが持つ。work の `tunnel` と Windows のセットアップ案内は従来の `portfwd.sock` のままで、互換で動く。
 
 work の `20` は、こちらの実装をそのまま持ち込むと、ユーザが自分の `aqua.yaml` で指している版を消してしまう（work の admin-runbook が `aqua vacuum` を禁じている理由と同じ）。そこで、参照を全ユーザの `aqua.yaml` との和集合で取る形にした。deploy は `run-all.sh` の後に全ユーザを追従させるので、外れた版はユーザが追従した次の deploy で消える。検証は Amazon Linux 2023 のコンテナ（work サーバと同じ OS）で、各ステップの「残す・消す・失敗時の片付け」を確かめた。
+
+2026-12-04 に、2026-12-01 以降の work 側（e507a8a..d59d3df）を取り込んだ。
+
+| 取り込んだもの | 中身 |
+| --- | --- |
+| `aws-login`（e761099） | 呼び出し元の `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_CREDENTIAL_EXPIRATION` を捨てる。更新のたびに STS のアカウントを `-signin` の `login_session` のアカウントと照合し、違えばキャッシュへ書かずに失敗する（`account-mismatch`）。byte 単位で同じ |
+| npm の CLI の lockfile 化（6a8022e / 99663ff） | `bootstrap/npm/`（`package.json` / `package-lock.json` / `.npmrc` / `bins.js`）を足し、`23-shared-npm.sh` を `npm ci` に替えた。ラッパーは `dependencies` の bin だけ。こちらは組（`<key>`）・`--check` とキー・空の `.npmrc`・失敗時に組を消す形のまま、key を node のピンと lockfile から取る |
+| uv の CLI の lockfile 化（6d8ff56 / b86c116） | `bootstrap/uv/<tool>/`（`requirements.in` / ハッシュ付き `requirements.txt`）と `lib.py` を足し、`24-shared-uv.sh` を `uv venv` + `uv pip sync --require-hashes` に替えた。work はツールごとに `venvs/<tool>/<組>` と `current` を持つが、こちらは 1 組の中に `tools/<tool>` の venv を並べる形のまま（全ツールを作り終えてから `current` を切り替える点は元から同じ）。lockfile は mac と Linux の両方で使うので `--universal` を付け、`--python-version` は `dot_python-version` の 3.13 |
+| Renovate（36dcc32） | regex manager をやめ、npm manager（`rangeStrategy: pin`）と pip-compile manager、週 1 回の lockFileMaintenance。こちらは Mend の hosted app なので、work の workflow（aqua で uv を用意する手順）は要らない |
+
+ユーザ単位の fallback（`run_after_30` / `run_after_35`）は、版を `package.json` の `dependencies` と各 `requirements.in` のトップレベルの行から読む（`bootstrap/lib.sh` の `npm_pin_specs` / `uv_pin_specs`）。fallback なので推移的な依存は lockfile に従わない。
+
+取り込まなかったもの: `aws-exec` の更新（a6a5251 / 03775b8 / 237d164。こちらに `aws-exec` が無い）、Session Manager Plugin の dnf（1132d1d）、Windows のセットアップと `tunnel`（2c74f36）、deps-smoke / deps-review の CI（83cdcc7 / 99663ff / cf85e0a の CI 部分）、Renovate workflow のトークン（d074fb1）。どれも work 固有。

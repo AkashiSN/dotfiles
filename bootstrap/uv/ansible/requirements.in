@@ -1,0 +1,2 @@
+# Ansible。コマンドはこのパッケージの console_scripts（ansible-community）だけを共有の bin に出す。
+ansible==15.0.0

@@ -11,9 +11,9 @@ git の差分を読む・レビューする・コミットまで持っていく�
 > **よく使う方（ブラウザ）を打ちやすい `d` に置いている**（`m` = mo / `shift+m` = glow と同じ並べ方）。
 > herdr 既定では `shift+d` が「ワークスペースを閉じる」なので、そちらは `shift+q` へ退避させている。
 
-- **difit の導入**: npm の CLI として共有ストアに置く（`bootstrap/23-shared-npm.sh` の `NPM_GLOBALS`。
+- **difit の導入**: npm の CLI として共有ストアに置く（`bootstrap/23-shared-npm.sh`。版は `bootstrap/npm/package.json` と lockfile。
   実体は `/opt/npm-global/current/bin/difit`、Node は共有 aqua の `nodejs/node`）。aqua に無いため npm 配布を使う。
-  `chezmoi apply` が sudo で置く（difit は node 21 以上を要求する）。版は `NPM_GLOBALS` に固定してあり、Renovate が更新 PR を出す
+  `chezmoi apply` が sudo で置く（difit は node 21 以上を要求する）。版は `bootstrap/npm/` に固定してあり、Renovate が更新 PR を出す
   （[Renovate チートシート](renovate-cheatsheet.md)）。共有側が揃っていない間（sudo を使えなかったなど）は
   `run_after_30-node-default.sh.tmpl` が fnm の LTS へユーザ単位で入れる。`~/.local/bin/difit`（ラッパー）は
   共有ストアが揃っている前提で、常に共有の実体 `/opt/npm-global/current/bin/difit` を呼ぶ。詳細は

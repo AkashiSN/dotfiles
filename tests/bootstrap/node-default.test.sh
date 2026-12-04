@@ -70,12 +70,13 @@ assert_default_only_removed() {
 }
 mkfnm
 
-# ---- 共有側が無い: fnm で LTS を用意して NPM_GLOBALS を入れ、fnm の Node は消さない ----
+# ---- 共有側が無い: fnm で LTS を用意して bootstrap/npm/package.json の CLI を入れ、fnm の Node は消さない ----
 out="$(run30)" || fail "共有側なしで失敗" "$out"
 assert_contains "$out" "ユーザ単位" "共有側なし: 案内を出す"
 c="$(cat "$CALLS")"
 assert_contains "$c" "fnm install --lts" "共有側なし: fnm install --lts"
-assert_contains "$c" "npm install -g difit@" "共有側なし: difit を入れる"
+assert_contains "$c" "npm install -g " "共有側なし: npm install -g で入れる"
+assert_contains "$c" "difit@" "共有側なし: difit を入れる"
 assert_contains "$c" "cline@" "共有側なし: cline も入れる"
 [ -d "$home/.local/share/fnm/node-versions/v24" ] || fail "共有側なしなのに fnm の Node を消した"
 [ -f "$home/.cache/dotfiles/node-user.key" ] || fail "成功したのにマーカーを書かなかった"

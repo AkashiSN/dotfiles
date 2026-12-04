@@ -8,9 +8,9 @@ Python パッケージ / CLI ツール管理（**uv**、aqua 管理パッケー�
 
 ## 共有の Python と CLI ツール
 
-既定の Python と、`uv tool` で配る CLI（ansible / graphify）は、root が `/opt/uv` に 1 組だけ置く
+既定の Python と、uv で入れる CLI（ansible / graphify）は、root が `/opt/uv` に 1 組だけ置く
 （`bootstrap/24-shared-uv.sh`。構成と手動操作は [shared-store-cheatsheet.md](shared-store-cheatsheet.md#uv-の-python-と-cli)）。
-一覧と版は同スクリプトの `UV_TOOLS="$UV_TOOLS <pkg>[extra,...]==<ver>"` の行で固定し（Renovate が上げる）、
+一覧と版は `bootstrap/uv/<tool>/requirements.in` に書き、推移的な依存までハッシュ付きの `requirements.txt` で固定し（Renovate が上げる）、
 Python の版は `dot_config/uv/dot_python-version` の 1 か所。PATH は `~/.config/shell/env.sh` が、
 `/opt/uv/bin` と `/opt/dotfiles-shared/keys/24` が在るときだけ `~/.local/bin` の後ろに足す。
 **初めて共有側が揃った apply のあとは、新しいシェルを開く**（PATH は新しいシェルから変わる）。
@@ -22,7 +22,7 @@ Python の版は `dot_config/uv/dot_python-version` の 1 か所。PATH は `~/.
 `run_after_35-uv-tools.sh.tmpl`（毎回実行）の役目はユーザ側だけ。
 
 - **共有側が揃っている間**: 取得せず、ホームの uv の掃除だけ行う（`.chezmoitemplates/uv-cleanup.sh`）。
-  共有へ移したツール（`UV_TOOLS` の名前）の実体と `~/.local/bin` の symlink を消し、ユーザが自分で
+  共有へ移したツール（`bootstrap/uv/` の各ツールの名前）の実体と `~/.local/bin` の symlink を消し、ユーザが自分で
   `uv tool install` したツールとその symlink は残す。残るツールが無ければ、ホームの uv の既定の版の Python
   （`dot_python-version` の版。移したツールが使っていたもの）と、それを指す `python3` などの symlink も消す。
   ほかの版は、`~/.local/bin` の `python` / `python3` が指す版（`dot_python-version` を上げる前の既定の版。
@@ -30,17 +30,17 @@ Python の版は `dot_config/uv/dot_python-version` の 1 か所。PATH は `~/.
   指されていない版（移したツールの依存などで入ったもの。プロジェクトが求めれば uv が取り直す）を消す。
   自分で `~/.local/bin` へ出した版（例: `python3.14` が指す 3.14）は残す。ホームの uv の Python やツールが動いている間（実行ファイルが
   `~/.local/share/uv` の下、macOS の `ps` が出すリンクのパス、引数にスクリプトのパス）は何も消さず次の apply へ回す。
-- **揃っていない間**（sudo を使えなかったなど）: 従来どおり `uv python install --default` と `UV_TOOLS` の各行を
-  `uv tool install` でユーザ単位に入れる。`~/.cache/dotfiles/uv-user.key` のマーカーは成功したときだけ進める。ホームのものは消さない。
+- **揃っていない間**（sudo を使えなかったなど）: 従来どおり `uv python install --default` と、各ツールの
+  `requirements.in` のトップレベルの行を `uv tool install` でユーザ単位に入れる（推移的な依存は lockfile ではなく uv の解決に任せる）。`~/.cache/dotfiles/uv-user.key` のマーカーは成功したときだけ進める。ホームのものは消さない。
 
 | コマンド | 役割 |
 | --- | --- |
-| `uv tool list` | 導入済みツールの一覧（共有のものは `UV_TOOL_DIR=/opt/uv/tools uv tool list`） |
-| `uv tool install <pkg>` | 自分用のツールを追加（ホームへ入る。共有へ足すなら `UV_TOOLS` に行を足す） |
+| `uv tool list` | 自分で入れたツールの一覧（共有のものは `ls /opt/uv/tools`、中身は `uv pip list --python /opt/uv/tools/<tool>/bin/python`） |
+| `uv tool install <pkg>` | 自分用のツールを追加（ホームへ入る。共有へ足すなら `bootstrap/uv/<tool>/` を足す。手順は `bootstrap/uv/README.md`） |
 | `uv tool uninstall <pkg>` | 自分で入れたツールを削除 |
 
 > uv 本体は aqua（`dot_config/aquaproj-aqua/aqua.yaml`）で管理。共有のツールを `uv tool upgrade` で
-> 手更新しない（共有側は root だけが書く）。版を上げるときは `UV_TOOLS` の行を書き換える。
+> 手更新しない（共有側は root だけが書く）。版を上げるときは `requirements.in` を書き換えて lockfile を作り直す（`bootstrap/uv/README.md`）。
 > `ansible` パッケージが出すコマンドは `ansible-community` だけ（`ansible` / `ansible-playbook` は
 > `ansible-core` のもので PATH に出ない）。
 
@@ -70,7 +70,7 @@ uv python install 3.13 --default --preview-features python-install-default
 同じ `python3` を引かせるため。** `/usr/bin/python3` は消さないので、shebang に絶対パスを
 書いているものは影響を受けない。`#!/usr/bin/env python3` のスクリプトは uv の版で動く。
 
-版の宣言は `dot_config/uv/dot_python-version` の 1 か所だけ。共有側は key（Python の版と `UV_TOOLS` のハッシュ）が
+版の宣言は `dot_config/uv/dot_python-version` の 1 か所だけ。共有側は key（Python の版と各ツールの lockfile のハッシュ）が
 変わると新しい組を作り、ユーザ単位の fallback はテンプレート展開で版を埋め込む。
 `--default` は uv でまだ experimental なため preview feature を明示している。
 
@@ -160,3 +160,4 @@ uv cache: /Users/you/.cache/uv (合計 467M)
 `uv tool install ansible` を実行していた。graphify は `run_after_40-ai-assistants.sh.tmpl` が
 `uv tool install --upgrade graphifyy[sql,terraform]`（版は latest）で別に入れていた。共有ストア導入で、
 版の固定を `UV_TOOLS` にまとめ、root が `/opt/uv` に 1 組だけ置く形へ移した。
+2026-12-04 に、`UV_TOOLS` をやめて `bootstrap/uv/<tool>/` のハッシュ付き lockfile を venv へ入れる形にした。
