@@ -142,6 +142,23 @@ Bedrock 用に `AWS_REGION=us-east-1` を export しており、その配下の 
 `-signin` プロファイルの `region` で signin へ行く。呼び出し元の STS / Bedrock の呼び出し先には
 影響しない（捨てるのは `aws-login` プロセスの中だけ）。
 
+### 呼び出し元の認証情報を持ち込まない
+
+aws CLI は **`AWS_PROFILE` より環境変数の認証情報**（`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
+`AWS_SESSION_TOKEN`）を優先する。別アカウントの認証情報を環境に持つプロセスの配下から
+`credential_process` として呼ばれると、`export-credentials` はプロファイルではなくその値を返し、
+それがこのプロファイルの creds キャッシュへ書かれて、以後このプロファイルを使う全員が別アカウントで
+動いてしまう。
+
+そこで `aws-login` は先頭で `AWS_REGION` と同じくこれらと `AWS_CREDENTIAL_EXPIRATION` を捨てる。
+さらに更新のたびに、`sts get-caller-identity` のアカウントが `-signin` の `login_session`（ログインした
+主体の ARN）のアカウントと一致するかを確かめ、違えばキャッシュへ書かずに失敗する
+（`account-mismatch`。ログインし直しても直らないのでブラウザへは進まない）。
+
+```sh
+grep 'event=account-mismatch' ~/.aws/.aws-login.log
+```
+
 ### 更新が弾かれたら短く試し直す
 
 上の取り違えを除いても、更新が一瞬だけ弾かれて数秒後に通ることはありうる。1 回目の失敗で
