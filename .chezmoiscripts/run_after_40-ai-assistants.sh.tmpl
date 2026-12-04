@@ -84,12 +84,12 @@ if command -v kiro-cli >/dev/null 2>&1; then
 fi
 
 # --- Cline CLI ---
-# 実体は npm の CLI として共有側が置く（bootstrap/23-shared-npm.sh の NPM_GLOBALS）。共有側が揃っていない間は
+# 実体は npm の CLI として共有側が置く（bootstrap/23-shared-npm.sh。版は bootstrap/npm/ の lockfile）。共有側が揃っていない間は
 # run_after_30-node-default がユーザ単位で入れる。ここでは取得しない。
 # プロバイダ認証は非対話にできないため自動化しない。導入後に端末で一度だけ実行する:
 #   cline auth                                     # 対話ウィザード
 #   cline auth --provider anthropic --apikey sk-... --modelid <model>
-# 更新は NPM_GLOBALS の版を上げる（本体の `cline update` は共有側の実体を書き換えられない）。
+# 更新は bootstrap/npm/package.json の版を上げる（本体の `cline update` は共有側の実体を書き換えられない）。
 
 # --- agmsg (github.com/fujibee/agmsg) ---
 # claude と codex が同一プロジェクト内でメッセージをやり取りし相互レビューできるようにするツール。
@@ -175,8 +175,8 @@ once_step codegraph "$cg_key" register_codegraph
 # 取り込む知識グラフ生成ツール。CodeGraph が呼び出し関係の精密な追跡を担うのに対し、
 # graphify はプロジェクト全体の概念マップを作るので併用する(docs/knowledge-graph-cheatsheet.md)。
 # PyPI 上のパッケージ名は graphifyy、コマンド名は graphify。
-# 実体は uv tool で入る: 共有側が揃っていれば root が /opt/uv に置き（bootstrap/24-shared-uv.sh の UV_TOOLS。
-# extra の sql / terraform と版もそこで固定）、揃っていなければ run_after_35 がユーザ単位で入れる。
+# 実体は uv で入る: 共有側が揃っていれば root が /opt/uv に置き（bootstrap/24-shared-uv.sh。extra の sql /
+# terraform と版は bootstrap/uv/graphifyy/requirements.in で固定）、揃っていなければ run_after_35 がユーザ単位で入れる。
 # ここでは取得せず、ユーザ単位の登録だけを行う。
 # `graphify install`(グローバル)は ~/.claude/skills/graphify/SKILL.md を置き、
 # ~/.claude/CLAUDE.md に登録行を追記する(プロンプトなし)。登録行は
@@ -197,8 +197,7 @@ register_graphify() {
 	fi
 	graphify install
 }
-# キーは再登録マーカーと、UV_TOOLS の graphifyy のピン（版が上がったら登録し直す）。
-# shellcheck disable=SC2016  # sed の正規表現の $ は展開させない
-gf_pin="$(sed -n 's/^UV_TOOLS="\$UV_TOOLS \(graphifyy[^ "]*\)"$/\1/p' "$DOTFILES_SRC/bootstrap/24-shared-uv.sh" 2>/dev/null || true)"
+# キーは再登録マーカーと、requirements.in の graphifyy のピン（版が上がったら登録し直す）。
+gf_pin="$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$DOTFILES_SRC/bootstrap/uv/graphifyy/requirements.in" 2>/dev/null | grep -m1 . || true)"
 once_step graphify "register-1 $gf_pin" register_graphify
 {{- end }}

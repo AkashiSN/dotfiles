@@ -11,9 +11,13 @@ trap 'rm -rf "$tmp"' EXIT
 export SHARED_ROOT="$tmp/opt" BOOTSTRAP_ALLOW_NONROOT=1
 export DOTFILES_SRC="$tmp/src"
 unset GITHUB_TOKEN DOTFILES_SHARED_FORCE DOTFILES_STATE_COMMIT FAKE_NPM_FAIL
-# 本体はリポの bootstrap/ から相対で lib.sh を読むので、コピーを作って NPM_GLOBALS の行を書き換えられるようにする。
-mkdir -p "$tmp/src/bootstrap" "$tmp/src/dot_config/aquaproj-aqua"
+# 本体はリポの bootstrap/ から相対で lib.sh を読むので、コピーを作って lockfile を書き換えられるようにする。
+mkdir -p "$tmp/src/bootstrap/npm" "$tmp/src/dot_config/aquaproj-aqua"
 cp "$REPO/bootstrap/lib.sh" "$REPO/bootstrap/23-shared-npm.sh" "$tmp/src/bootstrap/"
+cp "$REPO/bootstrap/npm/bins.js" "$tmp/src/bootstrap/npm/"
+LOCK="$tmp/src/bootstrap/npm/package-lock.json"
+printf '{\n  "dependencies": {\n    "difit": "1.0.0",\n    "cline": "1.0.0"\n  }\n}\n' >"$tmp/src/bootstrap/npm/package.json"
+echo 'lock v1' >"$LOCK"
 fake_shared_aqua_step "$tmp/src/bootstrap"
 STEP="$tmp/src/bootstrap/23-shared-npm.sh"
 AQUA_YAML="$tmp/src/dot_config/aquaproj-aqua/aqua.yaml"
@@ -25,32 +29,47 @@ root="$SHARED_ROOT/npm-global"
 # ---- 偽の aqua / node / npm ----
 fakebin="$tmp/fakenode"
 mkdir -p "$fakebin"
-printf '#!/bin/sh\necho v1.0.0\n' >"$fakebin/node"
+# bins.js は偽の node が真似る: <prefix>/package.json の dependencies ごとに「名前<TAB>node_modules/<名前>/bin/<名前>.js」を出す
+# （下の偽の npm が作る形。dep-only のような依存だけのパッケージは出さない）。bins.js 自体は bins.test.js で確かめる。
+cat >"$fakebin/node" <<'FAKE'
+#!/bin/sh
+case "${1:-}" in
+*/bins.js)
+	for n in $(sed -n 's/^ *"\([^"]*\)": "[0-9.]*",*$/\1/p' "$2/package.json"); do
+		[ -f "$2/node_modules/$n/package.json" ] || {
+			echo "$n が無い" >&2
+			exit 1
+		}
+		printf '%s\tnode_modules/%s/bin/%s.js\n' "${n##*/}" "$n" "${n##*/}"
+	done
+	exit 0
+	;;
+esac
+echo v1.0.0
+FAKE
 cat >"$fakebin/npm" <<'FAKE'
 #!/usr/bin/env bash
-# install -g --prefix P ... <pkg>... を真似て P/bin/<名前> -> ../lib/node_modules/<pkg>/bin/<名前>.js を作る。
+# ci --prefix P ... を真似て、P/package.json の dependencies を P/node_modules/<pkg> に置く
+# （bin は bin/<名前>.js）。依存だけが持つ bin（dep-only）も置く。
 echo "npm $* | cwd=$PWD cache=${npm_config_cache:-} PATH0=${PATH%%:*} userconfig=${npm_config_userconfig:-} globalconfig=${npm_config_globalconfig:-}" >>"$FAKE_LOG"
 [ -n "${npm_config_cache:-}" ] && : >"$npm_config_cache/cachefile"
 prefix=""
-pkgs=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--prefix) prefix="$2"; shift ;;
-	install | -g | --*) ;;
-	*) pkgs+=("$1") ;;
 	esac
 	shift
 done
 [ -n "$prefix" ] || exit 2
+[ -f "$prefix/package.json" ] && [ -f "$prefix/package-lock.json" ] || exit 3
 [ "${FAKE_NPM_NOBIN:-}" = 1 ] && exit 0
-for p in "${pkgs[@]}"; do
-	n="${p%@*}"
+for n in $(sed -n 's/^ *"\([^"]*\)": "[0-9.]*",*$/\1/p' "$prefix/package.json") dep-only; do
 	b="${n##*/}"
-	mkdir -p "$prefix/lib/node_modules/$n/bin" "$prefix/bin"
-	echo "// $p" >"$prefix/lib/node_modules/$n/bin/$b.js"
+	mkdir -p "$prefix/node_modules/$n/bin"
+	printf '{"name":"%s","bin":{"%s":"bin/%s.js"}}\n' "$n" "$b" "$b" >"$prefix/node_modules/$n/package.json"
+	echo "// $n" >"$prefix/node_modules/$n/bin/$b.js"
 	# npm のパッケージには誰でも書ける権限のファイルが入っていることがある
-	chmod 666 "$prefix/lib/node_modules/$n/bin/$b.js"
-	ln -s "../lib/node_modules/$n/bin/$b.js" "$prefix/bin/$b"
+	chmod 666 "$prefix/node_modules/$n/bin/$b.js"
 done
 [ "${FAKE_NPM_FAIL:-}" = 1 ] && exit 1
 exit 0
@@ -101,19 +120,18 @@ cur() { readlink "$root/current"; }
 
 out="$(run)" || fail "通常の実行が失敗" "$out"
 k1="$(cat "$keyfile")"
-assert_no_group_other_write "npm の組" "$root/$k1/prefix/lib/node_modules/difit/bin/difit.js"
+assert_no_group_other_write "npm の組" "$root/$k1/prefix/node_modules/difit/bin/difit.js"
 assert_eq "$k1" "$(cur)" "current が新しい key を指し、key は keys/23 と同じ"
 rc=0
 bash "$STEP" --check || rc=$?
 assert_eq "0" "$rc" "--check: 実行後は 0"
 
-# NPM_GLOBALS の行を変えると 1
-cp "$STEP" "$tmp/step.orig"
-sed -i.bak 's|difit@[0-9.]*|difit@0.0.1|' "$STEP" && rm "$STEP.bak"
+# lockfile を変えると 1
+echo 'lock v2' >"$LOCK"
 rc=0
 bash "$STEP" --check || rc=$?
-assert_eq "1" "$rc" "--check: NPM_GLOBALS の行を変えれば 1"
-cp "$tmp/step.orig" "$STEP"
+assert_eq "1" "$rc" "--check: lockfile を変えれば 1"
+echo 'lock v1' >"$LOCK"
 # node の版（aqua.yaml）を変えると 1
 set_node v2.0.0
 rc=0
@@ -127,23 +145,25 @@ assert_eq "0" "$rc" "--check: 戻せば 0"
 # ---- 配置の中身 ----
 l="$(cat "$FAKE_LOG")"
 assert_contains "$l" "ROOT=$SHARED_ROOT/aquaproj-aqua GLOBAL=$SHARED_ROOT/aquaproj-aqua/config/aqua.yaml POLICY=$SHARED_ROOT/aquaproj-aqua/config/aqua-policy.yaml" "共有 aqua の設定で node を解決する"
-assert_contains "$l" "install -g --prefix $root/$k1/prefix" "key のディレクトリの中へ npm install する"
-assert_contains "$l" "difit@" "NPM_GLOBALS の difit を入れる"
-assert_contains "$l" "cline@" "NPM_GLOBALS の cline を入れる"
+assert_contains "$l" "ci --prefix $root/$k1/prefix" "key のディレクトリの中へ npm ci で入れる"
+assert_contains "$l" "--registry=https://registry.npmjs.org/" "取得元は npmjs に固定する"
+assert_eq "lock v1" "$(cat "$root/$k1/prefix/package-lock.json")" "lockfile を key のディレクトリへ写してから入れる"
 assert_contains "$l" "cwd=/" "ルートへ移ってから npm を流す"
 cachedir="$(sed -n 's/.*cache=\([^ ]*\) PATH0.*/\1/p' "$FAKE_LOG" | head -1)"
 case "$cachedir" in "$root"/* | "$HOME"/* | "") fail "npm のキャッシュが共有側かホームを指す: $cachedir" ;; esac
 [ ! -e "$cachedir" ] || fail "npm の一時キャッシュを消していない"
 echo "PASS: npm のキャッシュは一時ディレクトリで、終わったら消す"
 [ -x "$root/$k1/bin/difit" ] && [ -x "$root/$k1/bin/cline" ] || fail "ラッパーが無い"
+[ ! -e "$root/$k1/bin/dep-only" ] || fail "bins.js が出していない bin のラッパーを作った"
+echo "PASS: ラッパーは bins.js が出した bin だけ"
 w="$(cat "$root/current/bin/difit")"
 assert_contains "$w" "$fakebin/node" "ラッパーは共有 aqua の node を絶対パスで呼ぶ"
-assert_contains "$w" "\"$root/$k1/prefix/lib/node_modules/difit/bin/difit.js\"" "ラッパーは key 配下の実体を指す（パスを二重にしない）"
+assert_contains "$w" "\"$root/$k1/prefix/node_modules/difit/bin/difit.js\"" "ラッパーは key 配下の実体を指す（パスを二重にしない）"
 
 # 2 回目は取得しない
-n1="$(grep -c 'install -g' "$FAKE_LOG")"
+n1="$(grep -c 'npm ci' "$FAKE_LOG")"
 run >/dev/null || fail "2 回目が失敗"
-assert_eq "$n1" "$(grep -c 'install -g' "$FAKE_LOG")" "配置済みなら npm install を流し直さない"
+assert_eq "$n1" "$(grep -c 'npm ci' "$FAKE_LOG")" "配置済みなら npm ci を流し直さない"
 
 # ---- 組の入れ替え: current は新しい key、1 つ前の組は残り、2 つ前は消える ----
 set_node v2.0.0

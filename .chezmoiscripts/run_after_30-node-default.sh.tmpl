@@ -9,7 +9,7 @@
 #   掃除を終えたら ~/.cache/dotfiles/node-home.cleaned を置き、以後はユーザが自分で fnm default を
 #   付け直しても消さない。ユーザ単位の導入をしたときにこの印を外す。
 # - 共有側が揃っていない間（sudo を使えなかったなど）: fnm で LTS の Node をユーザ単位で用意し、
-#   同じ NPM_GLOBALS（bootstrap/23-shared-npm.sh の一覧）を npm でユーザ単位に入れる。fnm の Node は消さない。
+#   同じパッケージと版（bootstrap/npm/package.json の dependencies）を npm でユーザ単位に入れる。fnm の Node は消さない。
 #   一覧か手順が変わったときだけ流す（~/.cache/dotfiles/node-user.key。成功したときだけ進める）。
 # run_after: chezmoi apply のたびに実行する。
 set -eu
@@ -50,12 +50,12 @@ if ! command -v fnm >/dev/null 2>&1; then
 	exit 0
 fi
 
-# npm の CLI の一覧と版は bootstrap/23-shared-npm.sh の NPM_GLOBALS の行（1 行 1 パッケージ）から読む。
-# shellcheck disable=SC2016  # sed の正規表現の $ は展開させない
-specs="$(sed -n 's/^NPM_GLOBALS="\$NPM_GLOBALS \(.*\)"$/\1/p' "$DOTFILES_SRC/bootstrap/23-shared-npm.sh" | tr '\n' ' ')"
+# npm の CLI の一覧と版は bootstrap/npm/package.json の dependencies から読む。
+# ユーザ単位の導入は fallback なので、推移的な依存は lockfile ではなく npm の解決に任せる。
+specs="$(npm_pin_specs "$DOTFILES_SRC/bootstrap/npm/package.json" | tr '\n' ' ')"
 specs="${specs% }"
 if [ -z "$specs" ]; then
-	warn "bootstrap/23-shared-npm.sh から NPM_GLOBALS を読めません。ユーザ単位の npm の CLI は入れません"
+	warn "bootstrap/npm/package.json から npm の CLI の一覧を読めません。ユーザ単位の npm の CLI は入れません"
 	exit 0
 fi
 

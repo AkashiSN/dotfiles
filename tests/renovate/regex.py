@@ -1,4 +1,5 @@
 """renovate.json の customManagers の matchStrings を対象ファイルへ当て、拾われる依存を確かめる。
+npm / pip-compile manager は対象のファイルと、lockfile のヘッダが Renovate の読める形かを確かめる。
 
 Renovate の正規表現は JS 風なので、Python の re へ渡す前に名前付きグループを
 `(?<name>...)` から `(?P<name>...)` へ直す（`(?<=` / `(?<!` の後読みはそのまま）。
@@ -63,31 +64,54 @@ def check(name, got, want):
         print(f"  expected (subset): {sorted(want, key=str)}\n  actual: {sorted(got, key=str)}")
 
 
-npm = scan("npm の CLI")
-check(
-    "NPM_GLOBALS: difit / cline",
-    npm,
-    {
-        ("difit", read_pin("bootstrap/23-shared-npm.sh", r"difit@([^\s\"]+)"), None),
-        ("cline", read_pin("bootstrap/23-shared-npm.sh", r"cline@([^\s\"]+)"), None),
-    },
-)
-# NPM_GLOBALS="" の初期化行や版の無い行は拾わない
-if {d for d, _, _ in npm} != {"difit", "cline"}:
-    failed += 1
-    print(f"FAIL: NPM_GLOBALS が余分な依存を拾った: {sorted(npm, key=str)}")
-else:
-    print("PASS: NPM_GLOBALS: 初期化行を拾わない")
+def files_matching(patterns):
+    out = set()
+    for f in sorted(repo.rglob("*")):
+        rel = f.relative_to(repo).as_posix()
+        if not f.is_file() or rel.startswith((".git/", ".superpowers/")):
+            continue
+        if any(re.search(js_to_py(p.strip("/")), rel) for p in patterns):
+            out.add(rel)
+    return out
 
-uv = scan("uv の CLI")
+
+# npm / pip-compile manager は共有ストアの lockfile だけを対象にする
 check(
-    "UV_TOOLS: ansible / graphifyy（extra は depName に入らない）",
-    uv,
-    {
-        ("ansible", read_pin("bootstrap/24-shared-uv.sh", r"ansible==([^\s\"]+)"), None),
-        ("graphifyy", read_pin("bootstrap/24-shared-uv.sh", r"graphifyy\[[^\]]*\]==([^\s\"]+)"), None),
-    },
+    "npm manager: bootstrap/npm/package.json",
+    files_matching(conf["npm"]["managerFilePatterns"]),
+    {"bootstrap/npm/package.json"},
 )
+uv_locks = {p.relative_to(repo).as_posix() for p in (repo / "bootstrap/uv").glob("*/requirements.txt")}
+check("pip-compile manager: bootstrap/uv/<tool>/requirements.txt", files_matching(conf["pip-compile"]["managerFilePatterns"]), uv_locks)
+if files_matching(conf["pip-compile"]["managerFilePatterns"]) != uv_locks:
+    failed += 1
+    print("FAIL: pip-compile manager が lockfile 以外を拾う")
+
+# lockfile のヘッダは Renovate が読み直せる形にする（値は --<名前>=<値>、Renovate が知っているオプションだけ）
+UV_FLAGS = {"--universal", "--generate-hashes", "--no-strip-extras", "--all-extras", "--emit-index-url"}
+UV_WITH_VALUE = {"--python-version", "--exclude-newer", "--output-file"}
+for lock in sorted(uv_locks):
+    lines = (repo / lock).read_text().splitlines()
+    cmd = lines[1].lstrip("#").split() if len(lines) > 1 else []
+    bad = []
+    if cmd[:3] != ["uv", "pip", "compile"] or "requirements.in" not in cmd:
+        bad.append("uv pip compile ... requirements.in の形でない")
+    for a in cmd[3:]:
+        if a == "requirements.in":
+            continue
+        name = a.split("=", 1)[0]
+        if name in UV_FLAGS and "=" not in a:
+            continue
+        if name in UV_WITH_VALUE and "=" in a:
+            continue
+        bad.append(a)
+    if "--output-file=requirements.txt" not in cmd or "--generate-hashes" not in cmd:
+        bad.append("--output-file=requirements.txt と --generate-hashes が要る")
+    py = (repo / "dot_config/uv/dot_python-version").read_text().strip()
+    if f"--python-version={py}" not in cmd:
+        bad.append(f"--python-version={py}（dot_python-version）と揃っていない")
+    print(("FAIL" if bad else "PASS") + f": {lock} のヘッダ" + (f": {bad}" if bad else ""))
+    failed += bool(bad)
 
 check(
     "RUST_VERSION",

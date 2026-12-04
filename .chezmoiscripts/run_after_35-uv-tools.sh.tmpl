@@ -2,11 +2,11 @@
 #!/usr/bin/env bash
 # 既定の Python と uv で入れる CLI（ansible / graphify）を、このユーザで使える状態にする。
 # - 共有側が揃っている間: 実体は root が /opt/uv に置く（bootstrap/24-shared-uv.sh。Python の版は
-#   dot_config/uv/dot_python-version、ツールの版は UV_TOOLS で固定）。PATH は ~/.config/shell/env.sh が通す。
+#   dot_config/uv/dot_python-version、ツールの版は bootstrap/uv/<tool>/ の lockfile で固定）。PATH は ~/.config/shell/env.sh が通す。
 #   ここでは取得せず、ホームに残った uv の Python と、共有へ移したツールを消すだけを行う
 #   （.chezmoitemplates/uv-cleanup.sh）。ユーザが自分で入れたツールは残す。
-# - 共有側が揃っていない間（sudo を使えなかったなど）: uv の Python と同じ UV_TOOLS
-#   （bootstrap/24-shared-uv.sh の一覧）をユーザ単位で入れる。ホームのものは消さない。
+# - 共有側が揃っていない間（sudo を使えなかったなど）: uv の Python と同じツール
+#   （bootstrap/uv/<tool>/requirements.in のトップレベルの行）をユーザ単位で入れる。ホームのものは消さない。
 #   一覧か Python の版が変わったときだけ流す（~/.cache/dotfiles/uv-user.key。成功したときだけ進める）。
 # run_after: chezmoi apply のたびに実行する。
 set -eu
@@ -26,9 +26,9 @@ SHARED_UV_KEY=/opt/dotfiles-shared/keys/24
 # Python の版の宣言は dot_config/uv/dot_python-version 1 か所だけにして、展開時に埋め込む。
 py_version={{ include "dot_config/uv/dot_python-version" | trim | quote }}
 
-# UV_TOOLS の行（1 行 1 パッケージ）を bootstrap/24-shared-uv.sh から読む。
-# shellcheck disable=SC2016  # sed の正規表現の $ は展開させない
-specs="$(sed -n 's/^UV_TOOLS="\$UV_TOOLS \(.*\)"$/\1/p' "$DOTFILES_SRC/bootstrap/24-shared-uv.sh" | tr '\n' ' ')"
+# 各ツールの requirements.in のトップレベルの行（extras と版込み）を読む。ユーザ単位の導入は fallback
+# なので、推移的な依存は lockfile ではなく uv tool install の解決に任せる。
+specs="$(uv_pin_specs "$DOTFILES_SRC/bootstrap/uv" | tr '\n' ' ')"
 specs="${specs% }"
 
 # 共有の uv が使えるのは、bin が在り、揃え終えた印のキーも在るときだけ。
@@ -59,7 +59,7 @@ if ! command -v uv >/dev/null 2>&1; then
 	exit 0
 fi
 if [ -z "$specs" ]; then
-	warn "bootstrap/24-shared-uv.sh から UV_TOOLS を読めません。ユーザ単位の uv の CLI は入れません"
+	warn "bootstrap/uv/ から uv の CLI の一覧を読めません。ユーザ単位の uv の CLI は入れません"
 	exit 0
 fi
 

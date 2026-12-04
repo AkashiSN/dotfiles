@@ -11,8 +11,18 @@ trap 'rm -rf "$tmp"' EXIT
 export SHARED_ROOT="$tmp/opt" BOOTSTRAP_ALLOW_NONROOT=1
 export DOTFILES_SRC="$tmp/src"
 unset GITHUB_TOKEN DOTFILES_SHARED_FORCE DOTFILES_STATE_COMMIT FAKE_UV_FAIL FAKE_UV_NOCMD
-mkdir -p "$tmp/src/bootstrap" "$tmp/src/dot_config/uv"
+mkdir -p "$tmp/src/bootstrap/uv/ansible" "$tmp/src/bootstrap/uv/graphifyy" "$tmp/src/dot_config/uv"
 cp "$REPO/bootstrap/lib.sh" "$tmp/src/bootstrap/"
+cp "$REPO/bootstrap/uv/lib.py" "$tmp/src/bootstrap/uv/"
+UVSRC="$tmp/src/bootstrap/uv"
+printf '# ansible\nansible==1.0.0\n' >"$UVSRC/ansible/requirements.in"
+echo 'ansible lock v1' >"$UVSRC/ansible/requirements.txt"
+printf 'graphifyy[sql,terraform]==1.0.0\n' >"$UVSRC/graphifyy/requirements.in"
+echo 'graphifyy lock v1' >"$UVSRC/graphifyy/requirements.txt"
+# lib.py（venv の console_scripts を読む）だけは本物の python3 で動かす。
+realpy="$(python3 -I -c 'import sys; sys.stdout.write(sys.executable)' 2>/dev/null || true)"
+[ -n "$realpy" ] || fail "python3 が無い（lib.py を動かすのに要る）"
+export REALPY="$realpy"
 fake_shared_aqua_step "$tmp/src/bootstrap"
 STEP="$tmp/src/bootstrap/24-shared-uv.sh"
 PYVER="$tmp/src/dot_config/uv/dot_python-version"
@@ -25,12 +35,12 @@ fakebin="$tmp/fakeuv"
 mkdir -p "$fakebin"
 cat >"$fakebin/uv" <<'FAKE'
 #!/usr/bin/env bash
-echo "uv $* | cwd=$PWD cache=${UV_CACHE_DIR:-} noconfig=${UV_NO_CONFIG:-} pydir=${UV_PYTHON_INSTALL_DIR:-} tooldir=${UV_TOOL_DIR:-}" >>"$FAKE_LOG"
+echo "uv $* | cwd=$PWD cache=${UV_CACHE_DIR:-} noconfig=${UV_NO_CONFIG:-} pydir=${UV_PYTHON_INSTALL_DIR:-}" >>"$FAKE_LOG"
 case "$1 ${2:-}" in
 "python install")
 	py="$UV_PYTHON_INSTALL_DIR/cpython-$3.0-fake/bin"
 	mkdir -p "$py" "$UV_PYTHON_BIN_DIR"
-	printf '#!/bin/sh\n' >"$py/python3"
+	printf '#!/bin/sh\nexec "%s" "$@"\n' "$REALPY" >"$py/python3"
 	# 展開したアーカイブには誰でも書ける権限のファイルが入っていることがある
 	chmod 777 "$py/python3"
 	for n in python python3 "python$3"; do
@@ -38,26 +48,27 @@ case "$1 ${2:-}" in
 	done
 	[ -z "${UV_CACHE_DIR:-}" ] || : >"$UV_CACHE_DIR/cachefile"
 	;;
-"tool install")
+"venv --quiet")
+	# venv --quiet --python <版> <dir>
+	mkdir -p "$5/bin"
+	printf 'home = %s/cpython-%s.0-fake/bin\n' "$UV_PYTHON_INSTALL_DIR" "$4" >"$5/pyvenv.cfg"
+	: >"$5/bin/python"
+	;;
+"pip sync")
+	# pip sync --quiet --require-hashes --python <venv>/bin/python <requirements.txt>
 	[ "${FAKE_UV_FAIL:-}" = 1 ] && exit 1
-	spec="${*: -1}"
-	name="${spec%%[[=]*}"
+	venv="$(dirname "$(dirname "$6")")"
+	req="$7"
+	name="$(sed -e 's/#.*//' "$(dirname "$req")/requirements.in" | grep -m1 . | cut -d'[' -f1 | cut -d= -f1)"
 	cmd="$name"
 	[ "$name" = graphifyy ] && cmd=graphify
-	mkdir -p "$UV_TOOL_DIR/$name/bin" "$UV_TOOL_BIN_DIR"
-	printf 'home = %s/cpython-%s.0-fake/bin\n' "$UV_PYTHON_INSTALL_DIR" "$4" >"$UV_TOOL_DIR/$name/pyvenv.cfg"
 	[ "${FAKE_UV_NOCMD:-}" = 1 ] && exit 0
-	printf '#!/bin/sh\n' >"$UV_TOOL_DIR/$name/bin/$cmd"
-	chmod +x "$UV_TOOL_DIR/$name/bin/$cmd"
-	ln -sf "$UV_TOOL_DIR/$name/bin/$cmd" "$UV_TOOL_BIN_DIR/$cmd"
-	;;
-"tool list")
-	for d in "$UV_TOOL_DIR"/*/; do
-		[ -d "$d" ] || continue
-		n="$(basename "$d")"
-		echo "$n v1.0"
-		for c in "$d"bin/*; do [ -e "$c" ] && echo "- $(basename "$c")"; done
-	done
+	site="$venv/lib/python3.99/site-packages/$name-1.0.dist-info"
+	mkdir -p "$site"
+	printf 'Metadata-Version: 2.1\nName: %s\nVersion: 1.0\n' "$name" >"$site/METADATA"
+	printf '[console_scripts]\n%s = %s.cli:main\n' "$cmd" "$name" >"$site/entry_points.txt"
+	printf '#!/bin/sh\n' >"$venv/bin/$cmd"
+	chmod +x "$venv/bin/$cmd"
 	;;
 esac
 exit 0
@@ -115,18 +126,17 @@ rc=0
 bash "$STEP" --check || rc=$?
 assert_eq "0" "$rc" "--check: 実行後は 0"
 
-# キーは UV_TOOLS と dot_python-version から決まる
+# キーは各ツールの lockfile と dot_python-version から決まる
 echo 3.14 >"$PYVER"
 rc=0
 bash "$STEP" --check || rc=$?
 assert_eq "1" "$rc" "--check: Python の版を変えれば 1"
 echo 3.13 >"$PYVER"
-cp "$STEP" "$tmp/step.orig"
-sed -i.bak 's|ansible==[0-9.]*|ansible==0.0.1|' "$STEP" && rm "$STEP.bak"
+echo 'ansible lock v2' >"$UVSRC/ansible/requirements.txt"
 rc=0
 bash "$STEP" --check || rc=$?
-assert_eq "1" "$rc" "--check: UV_TOOLS の行を変えれば 1"
-cp "$tmp/step.orig" "$STEP"
+assert_eq "1" "$rc" "--check: lockfile を変えれば 1"
+echo 'ansible lock v1' >"$UVSRC/ansible/requirements.txt"
 rc=0
 bash "$STEP" --check || rc=$?
 assert_eq "0" "$rc" "--check: 戻せば 0"
@@ -135,21 +145,23 @@ assert_eq "0" "$rc" "--check: 戻せば 0"
 l="$(cat "$FAKE_LOG")"
 assert_contains "$l" "aqua which uv ROOT=$SHARED_ROOT/aquaproj-aqua GLOBAL=$SHARED_ROOT/aquaproj-aqua/config/aqua.yaml" "共有 aqua の設定で uv を解決する"
 assert_contains "$l" "uv python install 3.13 --default" "dot_python-version の版を --default で入れる"
-assert_contains "$l" "uv tool install --python 3.13 ansible==" "ansible を版指定で入れる"
-assert_contains "$l" "graphifyy[sql,terraform]==" "graphifyy を extra と版指定で入れる"
+assert_contains "$l" "uv venv --quiet --python 3.13 $root/$k1/tools/ansible " "ツールごとの venv を key のディレクトリの中へ作る"
+assert_contains "$l" "uv pip sync --quiet --require-hashes --python $root/$k1/tools/ansible/bin/python $UVSRC/ansible/requirements.txt" "ansible を lockfile どおりにハッシュ照合で入れる"
+assert_contains "$l" "--python $root/$k1/tools/graphifyy/bin/python $UVSRC/graphifyy/requirements.txt" "graphifyy も lockfile から入れる"
+assert_eq "$root/$k1/tools/graphifyy/bin/graphify" "$(readlink "$root/$k1/bin/graphify")" "共有の bin のコマンドは venv の中を指す"
 assert_contains "$l" "cwd=/" "ルートへ移ってから uv を流す"
 assert_contains "$l" "noconfig=1" "UV_NO_CONFIG=1"
-assert_contains "$l" "pydir=$root/python " "Python は key の外の固定の場所へ入れる"
-assert_contains "$l" "tooldir=$root/$k1/tools" "ツールは key のディレクトリの中へ入れる"
+assert_contains "$l" "pydir=$root/python
+" "Python は key の外の固定の場所へ入れる"
 cachedir="$(sed -n 's/.*cache=\([^ ]*\) noconfig.*/\1/p' "$FAKE_LOG" | head -1)"
 case "$cachedir" in "$root"/* | "$HOME"/* | "") fail "uv のキャッシュが共有側かホームを指す: $cachedir" ;; esac
 [ ! -e "$cachedir" ] || fail "uv の一時キャッシュを消していない"
 echo "PASS: uv のキャッシュは一時ディレクトリで、終わったら消す"
 
 # 2 回目は取得しない
-n1="$(grep -c 'uv tool install' "$FAKE_LOG")"
+n1="$(grep -c 'uv pip sync' "$FAKE_LOG")"
 run >/dev/null || fail "2 回目が失敗"
-assert_eq "$n1" "$(grep -c 'uv tool install' "$FAKE_LOG")" "配置済みなら uv tool install を流し直さない"
+assert_eq "$n1" "$(grep -c 'uv pip sync' "$FAKE_LOG")" "配置済みなら uv pip sync を流し直さない"
 
 # ---- 組の入れ替え: 1 つ前は残り、2 つ前は消える ----
 echo 3.14 >"$PYVER"
@@ -251,14 +263,14 @@ fi
 
 # ---- ツールの版を上げても Python の場所は動かない ----
 pyl="$(readlink "$root/bin/python3")"
-sed -i.bak 's|ansible==[0-9.]*|ansible==8.7.1|' "$STEP" && rm "$STEP.bak"
+echo 'ansible lock v3' >"$UVSRC/ansible/requirements.txt"
 run >/dev/null || fail "ツールの版を上げた実行が失敗"
 kb="$(cat "$keyfile")"
 assert_eq "$pyl" "$(readlink "$root/bin/python3")" "ツールの版を上げても python3 の向け先（Python の場所）は同じ"
 case "$pyl" in "$root/python/"*) ;; *) fail "python3 が $root/python の外を指す: $pyl" ;; esac
 [ -d "$root/python/cpython-$(cat "$PYVER").0-fake" ] || fail "ツールの版を上げて Python が消えた"
 grep -q "$root/python/" "$root/$kb/tools/ansible/pyvenv.cfg" || fail "ツールの venv が固定の Python を指さない"
-cp "$tmp/step.orig" "$STEP"
+echo 'ansible lock v1' >"$UVSRC/ansible/requirements.txt"
 echo "PASS: ツールの版を上げても Python の場所は変わらない"
 
 # ---- env.sh: 揃っているときだけ ~/.local/bin の後ろに足す ----

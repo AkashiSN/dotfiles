@@ -382,12 +382,12 @@ claude / codex / codegraph / kiro（Linux）の実体は **aqua** が入れる�
 
 | 項目 | 内容 |
 | --- | --- |
-| 導入 | 共有ストアの npm の CLI として root が置く（`bootstrap/23-shared-npm.sh` の `NPM_GLOBALS` の `cline@<版>`。実体は `/opt/npm-global/current/bin/cline`）。共有側が揃っていない間は `run_after_30-node-default.sh.tmpl` が fnm の node でユーザ単位に入れる |
+| 導入 | 共有ストアの npm の CLI として root が置く（`bootstrap/23-shared-npm.sh`。版は `bootstrap/npm/package.json` の `cline` と lockfile。実体は `/opt/npm-global/current/bin/cline`）。共有側が揃っていない間は `run_after_30-node-default.sh.tmpl` が fnm の node でユーザ単位に入れる |
 | Node | 共有側のラッパーが、共有 aqua の `nodejs/node` で cline を起動する（Node は実行時にも使う）。プラットフォーム別バイナリは optional dependencies で解決する。導入のときも共有 aqua の npm を使う |
 | 認証 | 自動化しない。導入後に端末で一度 `cline auth`（対話ウィザード）か `cline auth --provider <name> --apikey <key> --modelid <model>` |
-| 更新 | `NPM_GLOBALS` の版を上げる（Renovate が PR を出す）。共有側の実体は一般ユーザが書き換えられないため、本体の `cline update` は使わない |
+| 更新 | `bootstrap/npm/package.json` の版を上げて lockfile を作り直す（Renovate が PR を出す）。共有側の実体は一般ユーザが書き換えられないため、本体の `cline update` は使わない |
 
-経緯: 以前は `run_after_40-ai-assistants.sh.tmpl` が `npm install -g "cline@$CLINE_VERSION"`（既定 `latest`）で各ユーザの fnm の node に入れていた。fnm の node の LTS メジャーが上がると PATH から失われる弱点もあった。共有ストア導入で `NPM_GLOBALS` の固定版へ移した。
+経緯: 以前は `run_after_40-ai-assistants.sh.tmpl` が `npm install -g "cline@$CLINE_VERSION"`（既定 `latest`）で各ユーザの fnm の node に入れていた。fnm の node の LTS メジャーが上がると PATH から失われる弱点もあった。共有ストア導入で `NPM_GLOBALS` の固定版へ移し、2026-12-04 に `bootstrap/npm/` の lockfile へ移した。
 
 IME 候補ウィンドウの追従（`cjk_ime_agents`）には `cline` を含めてある（上の「設定挙動」）。
 エージェント状態 integration のフック（`herdr integration install`）は claude / codex のみ入れている。

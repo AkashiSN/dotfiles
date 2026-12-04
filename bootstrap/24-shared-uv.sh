@@ -7,11 +7,11 @@
 # 配置:
 #   $SHARED_ROOT/uv/python/                    uv の Python の置き場（UV_PYTHON_INSTALL_DIR）。Python の版ごとの
 #                                              ディレクトリで、ツールの版が変わっても動かない。
-#   $SHARED_ROOT/uv/<key>/{tools,bin}          1 組。tools は UV_TOOLS の venv、bin は python / python3 /
-#                                              python3.N と各ツールのコマンド。
+#   $SHARED_ROOT/uv/<key>/{tools,bin}          1 組。tools/<tool> はツールごとの venv、bin は python / python3 /
+#                                              python3.N と各ツールのコマンド（venv の中へのリンク）。
 #   $SHARED_ROOT/uv/current -> <key>           向け先だけを原子的に切り替える。
 #   $SHARED_ROOT/uv/{tools,bin} -> current/{tools,bin}   固定の symlink。
-# uv は venv のシェバンやコマンドの symlink に入れ先の絶対パスを書くので、組は <key> の中へ直接入れる。
+# venv のスクリプトは venv の絶対パスをシェバンに持つので、組は <key> の中へ直接入れる。
 # プロジェクトの venv も uv の Python のパスを記録するため、Python を組の外の固定の場所に置き、
 # ツールの版を上げても各自の venv が壊れないようにする。Python の版（dot_python-version）を上げたときだけ
 # 新しい Python が増え、古い Python は、動いておらず、残る組のどれも使っていないときに消す。
@@ -20,8 +20,10 @@
 # python3.N も見つけるので、各ユーザの uv run / uv venv も、版が合えばここの Python を使う。
 #
 # uv 本体は共有 aqua ストア（aqua.yaml のピン）から引く。Python の版は dot_config/uv/dot_python-version の
-# 1 か所、ツールの版は下の UV_TOOLS で固定する（Renovate が上げる）。名前（key）はこの 2 つから決まり、
-# どちらかが変わると新しい key へ入れ直して current を向け直す。変わらなければ取得しない。
+# 1 か所、ツールの版は bootstrap/uv/<tool>/requirements.in に書き、推移的な依存までハッシュ付きの
+# requirements.txt で固定する（Renovate が上げる）。名前（key）は Python の版と lockfile から決まり、
+# どちらかが変わると新しい key へ uv pip sync --require-hashes で入れ直して current を向け直す。
+# 変わらなければ取得しない。
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,21 +37,31 @@ PYDIR="$ROOT/python"
 KEYFILE="$SHARED_ROOT/dotfiles-shared/keys/24"
 AQUA_STORE="$SHARED_ROOT/aquaproj-aqua"
 
-# 1 行 1 パッケージで <pkg>==<version> を書く（Renovate の regex manager がこの形を読む）。
-# extra は <pkg>[extra,...]==<version>。
-UV_TOOLS=""
-# Ansible。
-UV_TOOLS="$UV_TOOLS ansible==15.0.0"
-# graphify（PyPI 上のパッケージ名は graphifyy、コマンド名は graphify）。SQL / HCL のパーサーは
-# 必須依存ではなく extra なので明示する（terraform extra が tree-sitter-hcl を連れてくる）。
-# 各ユーザの claude への登録（graphify install）は run_after_40-ai-assistants が行う。
-UV_TOOLS="$UV_TOOLS graphifyy[sql,terraform]==0.9.123"
+# ツールごとのディレクトリ（requirements.in と requirements.txt）。用途は各 requirements.in のコメント。
+UV_DIR="$DOTFILES_SRC/bootstrap/uv"
 
 py_version() { tr -d '[:space:]' <"$DOTFILES_SRC/dot_config/uv/dot_python-version"; }
 
-# キーは Python の版と UV_TOOLS から決める。
+# requirements.txt を持つツールのディレクトリ名を並べる。
+tool_names() {
+	local d
+	for d in "$UV_DIR"/*/; do
+		d="${d%/}"
+		[ -f "$d/requirements.txt" ] || continue
+		basename "$d"
+	done
+}
+
+# キーは Python の版と、各ツールの名前と lockfile から決める。
 src_key() {
-	pins_key <(printf '%s\n%s\n' "$(py_version)" "$UV_TOOLS")
+	local t
+	pins_key <(
+		py_version
+		for t in $(tool_names); do
+			printf '\n%s\n' "$t"
+			cat "$UV_DIR/$t/requirements.txt"
+		done
+	)
 }
 
 if [ "${1:-}" = "--check" ]; then
@@ -112,9 +124,6 @@ bin_names() {
 	done
 }
 
-# uv tool list の正規化名（小文字、. と _ は -）。
-norm_name() { printf '%s' "$1" | tr '[:upper:]._' '[:lower:]--'; }
-
 # $DEST を消して非 0 を返す。
 abort_set() {
 	rm -rf "$DEST"
@@ -123,7 +132,7 @@ abort_set() {
 
 # $DEST に入れる。途中で失敗したら $DEST を消して非 0 を返す（current とキーには触れない）。
 install_set() {
-	local cache spec name cmds c rc=0
+	local cache tool venv cmds c rc=0
 	cache="$(mktemp -d)" || return 1
 	rm -rf "$DEST"
 	mkdir -p "$DEST/tools" "$DEST/bin" || {
@@ -134,50 +143,52 @@ install_set() {
 	# uv のキャッシュは一時ディレクトリに置き、終わったら消す（root が誰かのキャッシュに書かない）。
 	export UV_CACHE_DIR="$cache" UV_NO_CONFIG=1 UV_PYTHON_PREFERENCE=only-managed
 	export UV_PYTHON_INSTALL_DIR="$PYDIR" UV_PYTHON_BIN_DIR="$DEST/bin"
-	export UV_TOOL_DIR="$DEST/tools" UV_TOOL_BIN_DIR="$DEST/bin"
 
 	# --default で python / python3 も置く。--default は experimental なので preview を明示する。
 	"$UV" python install "$PY_VERSION" --default --preview-features python-install-default || rc=$?
+	if [ "$rc" -eq 0 ] && [ ! -x "$DEST/bin/python3" ]; then
+		echo "python3 が $DEST/bin にありません" >&2
+		rc=1
+	fi
+	# ツールごとに venv を作り、lockfile どおりに入れる（推移的な依存まで版とハッシュを照合する）。
+	# 共有の bin へ出すのは requirements.in のトップレベルのパッケージのコマンドだけ（lib.py）。
 	if [ "$rc" -eq 0 ]; then
-		for spec in $UV_TOOLS; do
-			"$UV" tool install --python "$PY_VERSION" "$spec" || {
+		for tool in $(tool_names); do
+			venv="$DEST/tools/$tool"
+			"$UV" venv --quiet --python "$PY_VERSION" "$venv" || {
 				rc=$?
 				break
 			}
+			"$UV" pip sync --quiet --require-hashes --python "$venv/bin/python" "$UV_DIR/$tool/requirements.txt" || {
+				rc=$?
+				break
+			}
+			cmds="$("$DEST/bin/python3" -I "$UV_DIR/lib.py" console-scripts "$venv" "$UV_DIR/$tool/requirements.in")" || {
+				rc=$?
+				break
+			}
+			if [ -z "$cmds" ]; then
+				echo "$tool のコマンドが見つかりません" >&2
+				rc=1
+				break
+			fi
+			for c in $cmds; do
+				if [ ! -x "$venv/bin/$c" ]; then
+					echo "$c の実行ファイルが $venv/bin にありません" >&2
+					rc=1
+					break 2
+				fi
+				ln -sfn "$venv/bin/$c" "$DEST/bin/$c" || {
+					rc=$?
+					break 2
+				}
+			done
 		done
 	fi
+	rm -rf "$cache"
 	if [ "$rc" -ne 0 ]; then
-		rm -rf "$cache"
 		abort_set || return "$rc"
 	fi
-
-	# 宣言した各ツールのコマンドが 1 つ以上あり、$DEST/bin で実行できることを確かめてから完了にする。
-	[ -x "$DEST/bin/python3" ] || {
-		echo "python3 が $DEST/bin にありません" >&2
-		rm -rf "$cache"
-		abort_set
-		return 1
-	}
-	for spec in $UV_TOOLS; do
-		name="${spec%%==*}"
-		name="$(norm_name "${name%%\[*}")"
-		cmds="$("$UV" tool list 2>/dev/null | awk -v n="$name" '$1 != "-" {cur = $1} $1 == "-" && cur == n {print $2}')" || cmds=""
-		if [ -z "$cmds" ]; then
-			echo "$name のコマンドが見つかりません" >&2
-			rm -rf "$cache"
-			abort_set
-			return 1
-		fi
-		for c in $cmds; do
-			if [ ! -x "$DEST/bin/$c" ]; then
-				echo "$c の実行ファイルが $DEST/bin にありません" >&2
-				rm -rf "$cache"
-				abort_set
-				return 1
-			fi
-		done
-	done
-	rm -rf "$cache"
 	touch "$DEST/.complete" || abort_set
 }
 

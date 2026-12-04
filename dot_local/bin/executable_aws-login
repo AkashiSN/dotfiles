@@ -14,6 +14,7 @@
 #      （credential_process は 1 署名につき複数回呼ばれうるため。理由は下の CREDS_CACHE を参照）
 #   1. キャッシュから認証情報を取り出し、aws sts get-caller-identity で「実際に通るか」を検証
 #      （クレデンシャルが設定されているか、ではなく、いま有効か で判定する）
+#      取れた認証情報のアカウントが -signin の login_session と違えば、書かずに失敗する
 #   2. 期限切れ／未ログインならブラウザでログインを実行
 #   3. STS が到達不能（ネットワーク断等）の一時エラーなら、ログインせずキャッシュで続行
 #   4. flockで排他制御し、複数プロセスの同時ログインを防止。待たされるときは理由と相手を
@@ -86,6 +87,12 @@ export AWS_PROFILE="$1-signin"
 # AWS_REGION=us-east-1 を持つ Claude Code の配下から credential_process として呼ばれると、
 # 更新が毎回 INVALID_REQUEST で弾かれる。ここで捨てて、どこから呼ばれても同じ場所へ行かせる。
 unset AWS_REGION AWS_DEFAULT_REGION
+
+# 呼び出し元が持ち込んだ認証情報も捨てる。aws CLI は AWS_PROFILE より環境変数の認証情報を
+# 優先するので、別アカウントの認証情報を環境に持つプロセス（例: aws-exec の配下）から
+# credential_process として呼ばれると、export-credentials がその値を返し、それがこの
+# プロファイルの creds キャッシュへ書かれてしまう。
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CREDENTIAL_EXPIRATION
 
 # EC2インスタンスのメタデータサービスを無効化
 # ローカル環境でEC2の認証情報が誤って使用されるのを防ぐ
@@ -300,6 +307,24 @@ if ! aws configure list-profiles | grep "$AWS_PROFILE" >/dev/null 2>&1; then
 	aws configure set region ap-northeast-1
 fi
 
+# STS が返したアカウントが、-signin プロファイルの login_session（ログインした主体の ARN）の
+# アカウントと一致するか。一致しなければ記録と通知をして 1 を返す。
+# 一致しないのは、プロファイル以外の経路の認証情報を拾ったときである。それを creds キャッシュへ
+# 書くと、このプロファイルを使う全員が別アカウントで動くことになるため、書かずに止める。
+# login_session が読めないときは比べようがないので通す。
+account_matches_session() {
+	local actual="$1" session expected
+	session=$(aws configure get login_session 2>/dev/null) || session=""
+	expected=$(printf '%s' "$session" | cut -d: -f5)
+	case "$expected" in
+	'' | *[!0-9]*) return 0 ;;
+	esac
+	[ "$actual" = "$expected" ] && return 0
+	log_event account-mismatch "expected=${expected} actual=${actual}"
+	notify_error "${AWS_PROFILE} の認証情報がアカウント ${actual} を指しています（ログインしたのは ${expected}）。キャッシュへは書かずに中止します。"
+	return 1
+}
+
 # キャッシュ済み認証情報が「実際に有効か」を STS で検証するヘルパー。
 #   - export-credentials で creds を取り出す。ログインセッションのアクセストークンは寿命が
 #     短く、切れていればここで refresh token を使った更新が走る（ネットワークを使う）。
@@ -316,8 +341,10 @@ fi
 #   2 : STS が到達不能（ネットワーク断等）で検証できず。期限内の可能性が高いのでキャッシュ
 #       creds を出力済み（ログインはしない）
 #   1 : 未ログイン or 認証切れ。creds 未出力（呼び出し側はログインへ進む）
+#   3 : 取れた認証情報のアカウントがログインセッションのものと違う。creds 未出力
+#       （ログインしても直らないので、呼び出し側は失敗で終える）
 emit_creds_if_valid() {
-	local creds refresh_err sts_err attempt=0
+	local creds refresh_err sts_err sts_account attempt=0
 	# export-credentials の stderr は捨てずに拾う。ここは「ローカルキャッシュを読むだけ」では
 	# なく、アクセストークンが切れていればネットワーク越しの更新を含む。失敗の理由を残さないと、
 	# 更新の競合・一時エラー・セッション満了のどれなのかが後から分からなくなる。
@@ -351,10 +378,12 @@ emit_creds_if_valid() {
 		emit_creds "$creds"
 		return 0
 	fi
-	if sts_err=$(aws sts get-caller-identity 2>&1 >/dev/null); then
+	if sts_account=$(aws sts get-caller-identity --query Account --output text 2>"$REFRESH_ERR_FILE"); then
+		account_matches_session "$sts_account" || return 3
 		emit_creds "$creds"
 		return 0
 	fi
+	sts_err=$(cat "$REFRESH_ERR_FILE" 2>/dev/null) || sts_err=""
 	# STS 失敗。到達不能などの一時エラーならログインせずキャッシュで続行する。
 	if printf '%s' "$sts_err" | grep -qiE 'could not connect|connect timeout|endpointconnectionerror|failed to establish|name resolution|getaddrinfo|name or service not known|network is unreachable|read timeout|connection (reset|aborted|refused)|temporarily unavailable|service unavailable|timed out'; then
 		printf >&2 '%s\n' "aws-login: STS 検証をスキップ（${AWS_PROFILE}: ネットワーク到達不可）。キャッシュ済み認証情報で続行します。"
@@ -670,6 +699,10 @@ if [ "$rc" -eq 0 ]; then
 	clear_expired
 	exit 0
 fi
+# rc=3 はアカウント不一致。ログインし直しても直らないので失敗で終える。
+if [ "$rc" -eq 3 ]; then
+	exit 1
+fi
 # rc=2 は STS 到達不能。有効かどうか確かめられていないので marker は触らない。
 if [ "$rc" -ne 1 ]; then
 	exit 0
@@ -843,6 +876,8 @@ fi
 	# ここでは抑制し、判定結果（多重ログイン回避）だけを使う。
 	rc=0
 	emit_creds_if_valid >/dev/null 2>&1 || rc=$?
+	# アカウント不一致はログインしても直らない。
+	[ "$rc" -ne 3 ] || exit 1
 	if [ "$rc" -ne 1 ]; then
 		# 待っている間に別プロセスがログインを済ませていた。
 		log_event login-skipped "rc=$rc"

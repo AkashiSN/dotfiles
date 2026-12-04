@@ -7,6 +7,19 @@
   "ignorePresets": ["group:monorepos"],
   "timezone": "Asia/Tokyo",
   "schedule": ["* 0-8 * * 1"],
+  "npm": {
+    "description": "共有ストアへ入れる npm の CLI。bootstrap/npm/package.json の版を上げ、package-lock.json も作り直す",
+    "managerFilePatterns": ["/^bootstrap/npm/package\\.json$/"]
+  },
+  "pip-compile": {
+    "description": "共有ストアへ入れる uv の CLI。lockfile（bootstrap/uv/<tool>/requirements.txt）のヘッダのコマンドを uv で実行し直し、requirements.in の版も上げる",
+    "managerFilePatterns": ["/^bootstrap/uv/[^/]+/requirements\\.txt$/"]
+  },
+  "lockFileMaintenance": {
+    "description": "npm と uv の lockfile の推移的な依存も、新しい PR と同じ時間帯に週 1 回上げる",
+    "enabled": true,
+    "schedule": ["* 0-8 * * 1"]
+  },
   "customDatasources": {
     "kiro": {
       "defaultRegistryUrlTemplate": "https://prod.download.cli.kiro.dev/stable/latest/manifest.json",
@@ -44,24 +57,6 @@
       "autoReplaceStringTemplate": "AGMSG_VERSION=\"{{{newValue}}}\"\nAGMSG_COMMIT=\"{{{newDigest}}}\""
     },
     {
-      "description": "共有ストアへ入れる npm の CLI（NPM_GLOBALS=\"$NPM_GLOBALS <pkg>@<ver>\"）",
-      "customType": "regex",
-      "managerFilePatterns": ["/^bootstrap/23-shared-npm\\.sh$/"],
-      "matchStrings": [
-        "NPM_GLOBALS=\"\\$NPM_GLOBALS (?<depName>(?:@[^/\\s\"]+/)?[^@\\s\"]+)@(?<currentValue>[^\\s\"]+)\""
-      ],
-      "datasourceTemplate": "npm"
-    },
-    {
-      "description": "共有ストアへ入れる uv の CLI（UV_TOOLS=\"$UV_TOOLS <pkg>[extra,...]==<ver>\"）。depName は extra を除いたパッケージ名",
-      "customType": "regex",
-      "managerFilePatterns": ["/^bootstrap/24-shared-uv\\.sh$/"],
-      "matchStrings": [
-        "UV_TOOLS=\"\\$UV_TOOLS (?<depName>[^\\[=\\s\"]+)(?:\\[[^\\]\\s\"]*\\])?==(?<currentValue>[^\\s\"]+)\""
-      ],
-      "datasourceTemplate": "pypi"
-    },
-    {
       "description": "共有ストアへ入れる Rust の toolchain（RUST_VERSION=\"<ver>\"）",
       "customType": "regex",
       "managerFilePatterns": ["/^bootstrap/25-shared-rust\\.sh$/"],
@@ -72,6 +67,11 @@
     }
   ],
   "packageRules": [
+    {
+      "description": "bootstrap/npm/package.json の版は完全一致のまま上げる（範囲にしない）",
+      "matchManagers": ["npm"],
+      "rangeStrategy": "pin"
+    },
     {
       "description": "minor / patch は種別（aqua / npm / フォント / GitHub Actions）を問わず 1 本の PR にまとめる。新しい PR を作るのは月曜 0〜8 時台だけ（既存 PR の rebase は毎回の実行で行う）",
       "matchUpdateTypes": ["minor", "patch"],
