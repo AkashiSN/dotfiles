@@ -1,0 +1,529 @@
+#!/bin/bash
+# immich-export — Immich の写真・動画を、Immich のホストに挿した外付けディスクの
+# immich/ フォルダへ原本のままコピーする
+#
+# 使い方:
+#   immich-export [オプション] <アルバムID>...
+#   immich-export [オプション] --user <ユーザ> [--user <ユーザ>]...
+#   immich-export [オプション] --all
+#   例) immich-export --label MYSSD 01234567-89ab-cdef-0123-456789abcdef
+#   例) immich-export --label MYSSD --user alice 01234567-89ab-cdef-0123-456789abcdef
+#   例) immich-export --label MYSSD --all --dry-run
+#
+#   アルバム・--user・--all は組み合わせられ、そのどれかに入るものをすべてコピーする。
+#
+# 何をコピーするか:
+#   <アルバムID>     そのアルバムに入っている写真・動画（Immich のアルバムの URL の末尾の UUID）
+#   --user <ユーザ>  そのユーザの写真・動画すべて。ユーザは保存用ラベル（storage label）・名前・
+#                    メールアドレスのどれかで指定する。複数のユーザに一致する指定は受け付けない
+#   --all            全ユーザの写真・動画すべて
+#   どの場合も、ゴミ箱に入っているものは除く。--user と --all ではロックフォルダの中
+#   （アルバムにはロックフォルダの写真を入れられない）と、削除済みユーザのものも除く。
+#   iPhone の Live Photo の動き部分（.mov）は
+#   写真と一緒にコピーする。Android のモーションフォトから Immich が取り出した動画
+#   （encoded-video/ 下）はコピーしない。元の写真ファイルに埋め込まれたまま残っているため。
+#
+# オプション:
+#   --host <ssh先>   Immich が動いているホスト（既定: $IMMICH_EXPORT_HOST、無ければ truenas）
+#   --label <名前>   コピー先ディスクのファイルシステムのラベル（既定: $IMMICH_EXPORT_LABEL）
+#   --dir <名前>     コピー先のフォルダ（ディスクのルートからの相対パス。既定: $IMMICH_EXPORT_DIR、
+#                    無ければ immich）。ディスクの中で触るのは、このフォルダの中と、ルートの
+#                    .Spotlight-V100 / .fseventsd / .metadata_never_index だけ
+#   --dry-run        コピーする件数と容量を表示するだけで、ディスクに書き込まない
+#   -y, --yes        コピー・削除の前の確認（[y/N]）を省く
+#   --prune          今回の対象に無いファイルを --dir のフォルダから消す（指定したときだけ）。
+#                    残したいものは、すべて同じ実行で指定する
+#   --checksum       最後の照合をサイズだけでなく中身（cmp）でも行う。全ファイルを読むので遅い
+#
+# 何をするか:
+#   手元では ssh でホストへ自分自身を送り、ホスト上で root として次を行う。
+#   1. Immich の DB（postgres コンテナ）から、対象の原本パスを取り出す
+#   2. ラベルでディスクを探して一時ディレクトリにマウントする
+#   3. 必要な容量（クラスタ単位で切り上げ）と空きを比べ、足りなければ何も書かずに止まる。
+#      足りれば件数と容量を表示して、実行するか [y/N] で確かめる（--yes で省く）。
+#      コピー・削除・片付けなど、ディスクを変えるものが 1 つも無ければ確かめない
+#   4. --prune なら対象に無いファイルを先に消す。そのあと、ディスクに無いもの・サイズが違う
+#      ものだけを rsync でコピーする。原本は Immich の
+#      ストレージ（サーバコンテナの /data にマウントされているホストのディレクトリ）から
+#      直接読み、--dir のフォルダの下に library/ 以下の構成（<ユーザ>/<年>/<日付>/<ファイル>）の
+#      まま置く
+#   5. Mac が作るファイルを消す。--dir のフォルダの中の ._* / .DS_Store と、ディスクのルートの
+#      .Spotlight-V100 / .fseventsd（索引と変更履歴。作り直せる）が対象。ルートに
+#      .metadata_never_index を置く。--dir の外で触るのはこの 3 つだけ
+#   6. 対象の全ファイルがディスクにあり、サイズ（--checksum なら中身も）が一致するか照合する
+#   7. アンマウントする（途中で失敗しても必ずアンマウントする）
+#
+#   コピー先のディスクはあらかじめ初期化しておく（手順は docs/immich-export-cheatsheet.md）。
+#
+# 環境変数（ホスト上の検出を上書きする）:
+#   IMMICH_SERVER_CONTAINER  サーバのコンテナ名（既定: イメージ名 immich-server で検出）
+#   IMMICH_DB_CONTAINER      postgres のコンテナ名（既定: イメージ名 immich-app/postgres で検出）
+
+set -euo pipefail
+
+usage() {
+	cat >&2 <<EOF
+使い方: $(basename "$0") [--host <ssh先>] [--label <ラベル>] [--dir <フォルダ>]
+          [--dry-run] [--yes] [--prune] [--checksum]
+          [--all] [--user <ユーザ>]... [<アルバムID>...]
+EOF
+	exit 1
+}
+
+HOST="${IMMICH_EXPORT_HOST:-truenas}"
+LABEL="${IMMICH_EXPORT_LABEL:-}"
+DIR="${IMMICH_EXPORT_DIR:-immich}"
+DRY_RUN=0
+YES=0
+PRUNE=0
+CHECKSUM=0
+ALL=0
+ON_HOST=0
+ALBUMS=()
+USERS=()
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--host | --label | --dir | --user)
+		[[ $# -ge 2 && -n "$2" ]] || usage
+		case "$1" in
+		--host) HOST="$2" ;;
+		--label) LABEL="$2" ;;
+		--dir) DIR="$2" ;;
+		--user) USERS+=("$2") ;;
+		esac
+		shift 2
+		;;
+	--all) ALL=1 && shift ;;
+	--dry-run) DRY_RUN=1 && shift ;;
+	-y | --yes) YES=1 && shift ;;
+	--prune) PRUNE=1 && shift ;;
+	--checksum) CHECKSUM=1 && shift ;;
+	--on-host) ON_HOST=1 && shift ;; # ホスト側で動いていることを示す内部用の印
+	-h | --help) usage ;;
+	-*) usage ;;
+	*)
+		if [[ ! "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+			echo "エラー: アルバムID は UUID で指定してください（Immich のアルバムの URL の末尾）: $1" >&2
+			exit 1
+		fi
+		ALBUMS+=("$1")
+		shift
+		;;
+	esac
+done
+[[ -n "$LABEL" && -n "$HOST" ]] || usage
+# ssh・sudo・リモートのシェルを通して渡すので、制御文字（改行・タブなど）を含む値は受け付けない
+for v in "$HOST" "$LABEL" "$DIR" ${USERS[@]+"${USERS[@]}"}; do
+	if [[ "$v" == *[[:cntrl:]]* ]]; then
+		echo "エラー: 制御文字（改行・タブなど）を含む値は指定できません" >&2
+		exit 1
+	fi
+done
+if [[ "$HOST" == -* ]]; then
+	echo "エラー: --host が - で始まっています: $HOST" >&2
+	exit 1
+fi
+if [[ "$ALL" -eq 0 && ${#ALBUMS[@]} -eq 0 && ${#USERS[@]} -eq 0 ]]; then
+	echo "エラー: コピーするもの（アルバムID / --user / --all）を指定してください" >&2
+	usage
+fi
+DIR="${DIR%/}"
+case "/$DIR/" in
+// | /./* | */../* | //*)
+	echo "エラー: --dir にはディスクのルートからの相対パス（.. を含まない）を指定してください: $DIR" >&2
+	exit 1
+	;;
+esac
+
+# ---------- 手元: ホストへ自分自身を送って root で動かす ----------
+# スクリプトは先にホストの一時ファイルへ送る（sudo は長い引数を受け付けないことがあるため、
+# コマンドラインには載せない）。実行は ssh -t で端末を割り当てるので、sudo がパスワードを
+# 聞いても答えられ、Ctrl-C もホスト側へ届く。
+if [[ "$ON_HOST" -eq 0 ]]; then
+	args=(--on-host --label "$LABEL" --dir "$DIR")
+	[[ "$DRY_RUN" -eq 1 ]] && args+=(--dry-run)
+	[[ "$YES" -eq 1 ]] && args+=(--yes)
+	[[ "$PRUNE" -eq 1 ]] && args+=(--prune)
+	[[ "$CHECKSUM" -eq 1 ]] && args+=(--checksum)
+	[[ "$ALL" -eq 1 ]] && args+=(--all)
+	for u in ${USERS[@]+"${USERS[@]}"}; do
+		args+=(--user "$u")
+	done
+	args+=(${ALBUMS[@]+"${ALBUMS[@]}"})
+	envs=()
+	[[ -n "${IMMICH_SERVER_CONTAINER:-}" ]] && envs+=("IMMICH_SERVER_CONTAINER=$IMMICH_SERVER_CONTAINER")
+	[[ -n "${IMMICH_DB_CONTAINER:-}" ]] && envs+=("IMMICH_DB_CONTAINER=$IMMICH_DB_CONTAINER")
+	tmp="$(ssh "$HOST" 'f=$(mktemp /tmp/immich-export-script.XXXXXX) && cat >"$f" && echo "$f"' <"$0")"
+	[[ "$tmp" =~ ^/tmp/immich-export-script\.[A-Za-z0-9]+$ ]] || {
+		echo "エラー: $HOST へスクリプトを送れませんでした" >&2
+		exit 1
+	}
+	exec ssh -t "$HOST" "sudo env ${envs[*]+$(printf '%q ' "${envs[@]}")}bash $tmp $(printf '%q ' "${args[@]}"); rc=\$?; rm -f $tmp; exit \$rc"
+fi
+
+# ---------- ここからホスト上（root） ----------
+if [[ $EUID -ne 0 ]]; then
+	echo "エラー: ホスト上では root で動かす必要があります" >&2
+	exit 1
+fi
+for c in docker rsync mount umount findmnt blkid; do
+	command -v "$c" >/dev/null 2>&1 || {
+		echo "エラー: $c が見つかりません" >&2
+		exit 1
+	}
+done
+
+log() { echo "[$(date '+%H:%M:%S')] $*"; }
+die() {
+	echo "エラー: $*" >&2
+	exit 1
+}
+
+WORK="$(mktemp -d /tmp/immich-export.XXXXXX)"
+MNT=""
+# 失敗で抜けたときこそアンマウントが要るので、後始末の各手順は失敗しても続ける
+cleanup() {
+	local rc=$?
+	set +e
+	if [[ -n "$MNT" ]]; then
+		cd /
+		sync
+		if umount "$MNT" 2>/dev/null; then
+			rmdir "$MNT" 2>/dev/null || true
+			log "アンマウントしました（取り外して大丈夫です）"
+		else
+			echo "⚠️ $MNT をアンマウントできませんでした。umount $MNT を手で実行してください" >&2
+		fi
+	fi
+	rm -rf "$WORK"
+	return "$rc"
+}
+trap cleanup EXIT
+
+# --- Immich のコンテナとストレージの場所 ---
+find_container() { # $1: イメージ名に含まれる文字列
+	docker ps --format '{{.Names}}\t{{.Image}}' | awk -F'\t' -v p="$1" 'index($2, p) { print $1; exit }'
+}
+SERVER="${IMMICH_SERVER_CONTAINER:-$(find_container immich-app/immich-server)}"
+DB="${IMMICH_DB_CONTAINER:-$(find_container immich-app/postgres)}"
+[[ -n "$SERVER" ]] || die "Immich のサーバコンテナが見つかりません（IMMICH_SERVER_CONTAINER で指定できます）"
+[[ -n "$DB" ]] || die "Immich の postgres コンテナが見つかりません（IMMICH_DB_CONTAINER で指定できます）"
+
+# DB の originalPath はコンテナ内のパス（既定 /data/...）。そのディレクトリにマウントされている
+# ホスト側のディレクトリを原本の読み出し元にする。
+MEDIA_IN="$(docker inspect "$SERVER" --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^IMMICH_MEDIA_LOCATION=//p')"
+MEDIA_IN="${MEDIA_IN:-/data}"
+MEDIA_IN="${MEDIA_IN%/}"
+SRC="$(docker inspect "$SERVER" --format '{{range .Mounts}}{{.Destination}}{{"\t"}}{{.Source}}{{println}}{{end}}' |
+	awk -F'\t' -v d="$MEDIA_IN" '$1 == d { print $2; exit }')"
+[[ -n "$SRC" && -d "$SRC" ]] || die "サーバコンテナの $MEDIA_IN にマウントされたホストのディレクトリが見つかりません"
+
+# --- 対象を DB から取り出す ---
+# アルバムID とユーザは改行区切りの文字列で psql の変数に渡し、SQL 側で配列にする
+# （値を SQL の文に埋め込まない）。
+ALBUMS_NL="$(printf '%s\n' ${ALBUMS[@]+"${ALBUMS[@]}"} | sed '/^$/d')"
+USERS_NL="$(printf '%s\n' ${USERS[@]+"${USERS[@]}"} | sed '/^$/d')"
+psql_q() {
+	docker exec -i "$DB" sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -X -q -At -v ON_ERROR_STOP=1 \
+		-v albums="$1" -v users="$2" -v all="$3"' _ "$ALBUMS_NL" "$USERS_NL" "$([[ "$ALL" -eq 1 ]] && echo true || echo false)"
+}
+
+# 見つからないアルバム・ユーザ、複数のユーザに一致する指定があれば止める
+notfound="$(
+	psql_q <<'SQL'
+select 'アルバム ' || x || ' が見つかりません' from unnest(string_to_array(:'albums', E'\n')) x
+ where not exists (select 1 from album where id::text = lower(x) and "deletedAt" is null)
+union all
+select 'ユーザ ' || x || (case when n = 0 then ' が見つかりません' else ' が ' || n || ' 人に一致します' end)
+  from (select x, (select count(*) from "user" u where u."deletedAt" is null
+                     and x in (u."storageLabel", u.name, u.email)) n
+          from unnest(string_to_array(:'users', E'\n')) x) t
+ where n <> 1;
+SQL
+)"
+[[ -z "$notfound" ]] || die "$(echo "$notfound" | paste -sd, - | sed 's/,/, /g')"
+
+# 何を対象にしたかの表示用
+targets="$(
+	psql_q <<'SQL'
+select 'アルバム「' || "albumName" || '」' from album where id::text = any(string_to_array(lower(:'albums'), E'\n'))
+union all
+select 'ユーザ ' || coalesce(u."storageLabel", u.name) from "user" u
+ where u."deletedAt" is null
+   and exists (select 1 from unnest(string_to_array(:'users', E'\n')) x where x in (u."storageLabel", u.name, u.email))
+union all
+select '全ユーザ' where :'all'::boolean;
+SQL
+)"
+log "対象: $(echo "$targets" | paste -sd, - | sed 's/,/, /g')"
+
+# 1 行 1 ファイル: <種類>|<コンテナ内のパス>（psql -At の区切りは |）。
+# 対象の写真・動画（sel）と、その Live Photo の動き部分（LIVE。写真と同じ library/ 下のものだけ）。
+# 動き部分の動画は asset としては非表示（hidden）なので、--user / --all で直接は選ばない。
+# 複数の写真が同じ動画を指すことがあるので重複は除く。
+psql_q >"$WORK/assets.txt" <<'SQL'
+with sel as (
+  select aa."assetId" as id from album_asset aa
+   where aa."albumId"::text = any(string_to_array(lower(:'albums'), E'\n'))
+  union
+  select a.id from asset a join "user" u on u.id = a."ownerId"
+   where u."deletedAt" is null and a.visibility not in ('hidden', 'locked')
+     and exists (select 1 from unnest(string_to_array(:'users', E'\n')) x
+                  where x in (u."storageLabel", u.name, u.email))
+  union
+  select a.id from asset a join "user" u on u.id = a."ownerId"
+   where :'all'::boolean and u."deletedAt" is null and a.visibility not in ('hidden', 'locked')
+),
+files as (
+  select a.type, a."originalPath" as p, a.id
+    from sel join asset a on a.id = sel.id
+   where a."deletedAt" is null
+  union
+  select 'LIVE', l."originalPath", l.id
+    from sel
+    join asset a on a.id = sel.id
+    join asset l on l.id = a."livePhotoVideoId"
+   where a."deletedAt" is null
+     and l."originalPath" not like '%/encoded-video/%'
+)
+-- 改行・タブを含むパスは 1 行 1 ファイルの扱いを壊すので、パスの代わりに BAD と asset の id を出す
+select case when p ~ E'[\t\n\r]' then 'BAD|' || id::text else type || '|' || p end from files;
+SQL
+if grep -q '^BAD|' "$WORK/assets.txt"; then
+	die "改行やタブを含むパスの原本があるため扱えません（asset id: $(grep '^BAD|' "$WORK/assets.txt" | cut -d'|' -f2 | paste -sd' ' -)）"
+fi
+
+# ディスク上の置き場所: library/ 下はそれより下の構成のまま、それ以外（storage template を
+# 使っていない場合の upload/ 下など）はストレージの最上位からの構成のまま置く。
+# pairs.tsv は 1 行 1 ファイルで「ストレージからの相対パス<TAB>ディスク上の相対パス」。
+# . や .. の要素・空の要素を含むパスは、コピー先の外を指しうるので扱わない（unsafe.txt）。
+awk -v m="$MEDIA_IN/" -v unsafe="$WORK/unsafe.txt" '
+	{ p = $0; sub(/^[^|]*\|/, "", p) }  # 先頭の <種類>| を外す（パスに | があっても残る）
+	p == "" { next }
+	index(p, m) != 1 { print p > "/dev/stderr"; next }
+	{
+		rel = substr(p, length(m) + 1)
+		if (("/" rel "/") ~ /\/\.\.?\// || rel ~ /\/\// || rel ~ /^\// || rel ~ /\/$/) { print p > unsafe; next }
+		dst = rel; sub(/^library\//, "", dst); print rel "\t" dst
+	}
+' "$WORK/assets.txt" 2>"$WORK/outside.txt" | sort -u >"$WORK/pairs.tsv"
+if [[ -s "$WORK/unsafe.txt" ]]; then
+	die "扱えないパスの原本があります（. や .. を含むなど）: $(head -3 "$WORK/unsafe.txt" | paste -sd' ' -)"
+fi
+# library/ 下とそれ以外で、別々の原本がディスク上の同じパスになるなら、上書きし合うので止める
+dup="$(cut -f2 "$WORK/pairs.tsv" | sort | uniq -d | head -3)"
+[[ -z "$dup" ]] || die "別々の原本がディスク上の同じパスになります: $(echo "$dup" | paste -sd' ' -)"
+cut -f2 "$WORK/pairs.tsv" | sort -u >"$WORK/dst.sorted"
+
+awk -F'|' '
+	{ n[$1]++ }
+	END {
+		printf "写真 %d 枚 / 動画 %d 本 / Live Photo の動き部分 %d 本", n["IMAGE"], n["VIDEO"], n["LIVE"]
+		o = 0
+		for (t in n) if (t != "IMAGE" && t != "VIDEO" && t != "LIVE") o += n[t]
+		if (o) printf " / その他 %d 件", o
+		print ""
+	}' "$WORK/assets.txt" | while IFS= read -r l; do log "$l"; done
+if [[ -s "$WORK/outside.txt" ]]; then
+	log "⚠️ ストレージの外にある $(wc -l <"$WORK/outside.txt") 件はコピーしません（外部ライブラリなど）"
+	head -5 "$WORK/outside.txt" | sed 's/^/  /'
+fi
+
+# 原本のサイズ（ストレージからの相対パス<TAB>サイズ）。見つからない原本は stat がエラーにする
+(cd "$SRC" && cut -f1 "$WORK/pairs.tsv" | tr '\n' '\0' |
+	xargs -0 -r stat -c $'%n\t%s' 2>/dev/null) >"$WORK/src_size.tsv" || true
+
+# --- コピー先ディスク ---
+DEV="$(blkid -L "$LABEL" 2>/dev/null || true)"
+[[ -n "$DEV" ]] || die "ラベル $LABEL のディスクが見つかりません（挿さっているか、ラベルが正しいか確かめてください）"
+if findmnt -rn -S "$DEV" >/dev/null; then
+	die "$DEV はすでに $(findmnt -rn -o TARGET -S "$DEV" | head -1) にマウントされています。アンマウントしてから実行してください"
+fi
+MNT="$(mktemp -d /mnt/immich-export.XXXXXX)"
+mount_opts=()
+[[ "$DRY_RUN" -eq 1 ]] && mount_opts=(-o ro)
+mount ${mount_opts[@]+"${mount_opts[@]}"} "$DEV" "$MNT" || {
+	rmdir "$MNT"
+	MNT=""
+	die "$DEV をマウントできません"
+}
+log "$DEV（$(findmnt -rn -o FSTYPE "$MNT")）を $MNT にマウントしました。コピー先は $DIR/"
+OUT="$MNT/$DIR"
+
+# コピー先のフォルダの途中にシンボリックリンクがあると、削除やコピーがディスクの外へ及ぶ。
+# また中に改行・タブを含む名前があると 1 行 1 ファイルの扱いが壊れ、削除の対象を取り違える。
+# どちらかがあれば何もせずに止める。
+[[ "$(realpath -m "$OUT")" == "$MNT/$DIR" ]] || die "$DIR/ の途中にシンボリックリンクがあります"
+if [[ -d "$OUT" ]]; then
+	bad_name="$(find "$OUT" \( -type l -o -name $'*\n*' -o -name $'*\t*' -o -name $'*\r*' \) -print -quit)"
+	[[ -z "$bad_name" ]] || die "$DIR/ の中にシンボリックリンクか、改行・タブを含む名前があります: $(printf '%q' "${bad_name#"$MNT"/}")"
+fi
+
+# 削除の直前に、消すパスがコピー先のフォルダの中の普通の相対パスであることを確かめる
+safe_rel() { # $1: コピー先のフォルダからの相対パス
+	[[ -n "$1" && "$1" != /* && "/$1/" != */../* && "/$1/" != */./* && "$1" != *//* ]]
+}
+
+# コピー先のフォルダにあるファイル（ディスク上の相対パス<TAB>サイズ）
+disk_sizes() {
+	if [[ -d "$OUT" ]]; then
+		(cd "$OUT" && find . -type f -printf '%P\t%s\n')
+	fi
+}
+
+# pairs.tsv の各行を、原本とディスク上のサイズで分類する。
+# 出力: <状態><TAB>ストレージからの相対パス<TAB>ディスク上の相対パス<TAB>原本のサイズ
+#   状態: nosrc（原本が無い） / new（ディスクに無い） / diff（サイズ違い） / ok
+classify() {
+	awk -F'\t' -v OFS='\t' '
+		FILENAME == ARGV[1] { ss[$1] = $2; next }
+		FILENAME == ARGV[2] { ds[$1] = $2; next }
+		{
+			if (!($1 in ss)) st = "nosrc"
+			else if (!($2 in ds)) st = "new"
+			else if (ds[$2] != ss[$1]) st = "diff"
+			else st = "ok"
+			print st, $1, $2, ss[$1]
+		}' "$WORK/src_size.tsv" <(disk_sizes) "$WORK/pairs.tsv"
+}
+
+classify >"$WORK/state.tsv"
+count_state() { awk -F'\t' -v s="$1" '$1 == s' "$WORK/state.tsv" | wc -l; }
+nosrc="$(count_state nosrc)"
+if [[ "$nosrc" -gt 0 ]]; then
+	log "⚠️ 原本が見つからない $nosrc 件はコピーしません"
+	awk -F'\t' '$1 == "nosrc" && n++ < 5 { print "  " $2 }' "$WORK/state.tsv"
+fi
+awk -F'\t' '$1 == "new" || $1 == "diff"' "$WORK/state.tsv" >"$WORK/todo.tsv"
+
+# --- コピー先のフォルダにあって今回の対象に無いもの（Mac のファイルは除く） ---
+disk_sizes >"$WORK/disk.tsv"
+cut -f1 "$WORK/disk.tsv" | sort >"$WORK/disk.sorted"
+comm -23 "$WORK/disk.sorted" "$WORK/dst.sorted" >"$WORK/notinsel.txt"
+grep -E '(^|/)(\._[^/]*|\.DS_Store)$' "$WORK/notinsel.txt" >"$WORK/junk.txt" || true
+grep -vE '(^|/)(\._[^/]*|\.DS_Store)$' "$WORK/notinsel.txt" >"$WORK/extra.txt" || true
+
+# --- 空き容量の見積もり ---
+# ファイルはクラスタ単位で場所を取るので、1 ファイルずつクラスタの倍数に切り上げて足す
+# （exFAT の 1.8TB では 128KiB。小さい写真が多いと実サイズの合計より目に見えて大きくなる）。
+# サイズ違いのファイルは rsync が一時ファイルに書いてから置き換えるので、新しいサイズの分を丸ごと見込む。
+# ディレクトリの分などのために MARGIN を残す。--prune では削除をコピーより先に行うので、空く分を足す。
+CLUSTER="$(stat -f -c %S "$MNT")"
+MARGIN=$((1024 * 1024 * 1024))
+need="$(awk -F'\t' -v c="$CLUSTER" '{ s += int(($4 + c - 1) / c) * c } END { printf "%.0f", s }' "$WORK/todo.tsv")"
+freed=0
+if [[ "$PRUNE" -eq 1 ]]; then
+	freed="$(awk -F'\t' -v c="$CLUSTER" '
+		FILENAME == ARGV[1] { x[$0] = 1; next }
+		($1 in x) { s += int(($2 + c - 1) / c) * c }
+		END { printf "%.0f", s }' "$WORK/extra.txt" "$WORK/disk.tsv")"
+fi
+avail=$(($(df -B1 --output=avail "$MNT" | tail -1)))
+left=$((avail + freed - need))
+gb() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1e9 }'; }
+
+ncopy="$(wc -l <"$WORK/todo.tsv")"
+nextra="$(wc -l <"$WORK/extra.txt")"
+echo
+echo "  コピー        : $ncopy 件（新規 $(count_state new) / サイズ違い $(count_state diff)）$(gb "$need")"
+if [[ "$PRUNE" -eq 1 ]]; then
+	echo "  削除（--prune）: $nextra 件 $(gb "$freed")"
+else
+	echo "  対象に無いファイル: $nextra 件（残す。消すなら --prune）"
+fi
+# ルートで消すのは、Mac がディスク全体について作る索引と変更履歴だけ（作り直せる）。
+# .Trashes などには利用者が消したファイルが残っていることがあるので触らない。
+ROOT_JUNK=()
+for d in .Spotlight-V100 .fseventsd; do
+	[[ -e "$MNT/$d" ]] && ROOT_JUNK+=("$d")
+done
+njunk="$(wc -l <"$WORK/junk.txt")"
+echo "  Mac のファイル: $DIR/ の中 $njunk 件$([[ ${#ROOT_JUNK[@]} -gt 0 ]] && echo " / ルートの ${ROOT_JUNK[*]}")（消す）"
+echo "  空き容量      : $(gb "$avail") → コピー後 $(gb "$left")"
+echo
+
+enough=1
+((left >= MARGIN)) || enough=0
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+	# head で途中まで読むと pipefail で止まるので、先頭だけを awk で取り出す
+	awk -F'\t' 'NR <= 20 { print "  コピー予定: " $3 }' "$WORK/todo.tsv"
+	if [[ "$PRUNE" -eq 1 ]]; then
+		awk 'NR <= 20 { print "  削除予定: " $0 }' "$WORK/extra.txt"
+	fi
+	[[ "$enough" -eq 1 ]] || die "空き容量が足りません（$(gb $((MARGIN - left))) 不足）"
+	log "--dry-run なので書き込まずに終わります"
+	exit 0
+fi
+[[ "$enough" -eq 1 ]] || die "空き容量が足りません（$(gb $((MARGIN - left))) 不足。余裕として $(gb "$MARGIN") を残します）。何も書き込んでいません"
+
+# 書き込みや削除があるときは、始める前に確かめる。端末が無い（入力が尽きた）ときは中止する
+changes=$((ncopy + njunk + ${#ROOT_JUNK[@]}))
+[[ "$PRUNE" -eq 1 ]] && changes=$((changes + nextra))
+[[ -e "$MNT/.metadata_never_index" ]] || changes=$((changes + 1))
+if [[ "$YES" -eq 0 && "$changes" -gt 0 ]]; then
+	ans=""
+	read -r -p "実行しますか？ [y/N]: " ans || true
+	[[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]] || die "中止しました。何も書き込んでいません"
+fi
+
+# --- 対象に無いファイルを消す（--prune）。空きを作ってからコピーする ---
+mkdir -p "$OUT"
+if [[ "$PRUNE" -eq 1 && -s "$WORK/extra.txt" ]]; then
+	while IFS= read -r f; do
+		safe_rel "$f" || die "消そうとしたパスが不正です: $(printf '%q' "$f")"
+		rm -f "$OUT/$f"
+	done <"$WORK/extra.txt"
+	find "$OUT" -mindepth 1 -type d -empty -delete
+	log "対象に無いファイルを $nextra 件消しました"
+fi
+
+# --- コピー ---
+# exFAT などは所有者・パーミッションを持てないので、中身と更新日時（-t）だけを揃える。
+# 置き場所がストレージ上と違う（library/ を外す）ので、コピー元を library/ とそれ以外に分けて送る。
+if [[ -s "$WORK/todo.tsv" ]]; then
+	log "コピーを始めます"
+	awk -F'\t' '$2 ~ /^library\// { print substr($2, 9) }' "$WORK/todo.tsv" >"$WORK/todo.lib"
+	awk -F'\t' '$2 !~ /^library\// { print $2 }' "$WORK/todo.tsv" >"$WORK/todo.other"
+	rc=0
+	if [[ -s "$WORK/todo.lib" ]]; then
+		rsync -rt --files-from="$WORK/todo.lib" --info=progress2 "$SRC/library/" "$OUT/" || rc=$?
+	fi
+	if [[ -s "$WORK/todo.other" ]]; then
+		rsync -rt --files-from="$WORK/todo.other" --info=progress2 "$SRC/" "$OUT/" || rc=$?
+	fi
+	[[ "$rc" -eq 0 ]] || die "rsync が失敗しました（終了コード $rc）"
+fi
+
+# --- 片付け ---
+while IFS= read -r f; do
+	safe_rel "$f" || die "消そうとしたパスが不正です: $(printf '%q' "$f")"
+	rm -f "$OUT/$f"
+done <"$WORK/junk.txt"
+for d in ${ROOT_JUNK[@]+"${ROOT_JUNK[@]}"}; do
+	rm -rf "${MNT:?}/$d"
+done
+if [[ -s "$WORK/junk.txt" ]]; then
+	log "Mac が作ったファイルを $(wc -l <"$WORK/junk.txt") 件消しました"
+fi
+touch "$MNT/.metadata_never_index"
+
+# --- 照合 ---
+log "照合しています$([[ "$CHECKSUM" -eq 1 ]] && echo "（中身も比べるので時間がかかります）")"
+classify >"$WORK/state.tsv"
+awk -F'\t' '$1 == "new" || $1 == "diff" { print $3 }' "$WORK/state.tsv" >"$WORK/bad.txt"
+if [[ "$CHECKSUM" -eq 1 ]]; then
+	while IFS=$'\t' read -r st rel dst _; do
+		[[ "$st" == ok ]] || continue
+		cmp -s "$SRC/$rel" "$OUT/$dst" || echo "$dst" >>"$WORK/bad.txt"
+	done <"$WORK/state.tsv"
+fi
+total="$(awk -F'\t' '$1 != "nosrc"' "$WORK/state.tsv" | wc -l)"
+if [[ -s "$WORK/bad.txt" ]]; then
+	head -20 "$WORK/bad.txt" | sed 's/^/  ⚠️ 一致しません: /' >&2
+	die "$total 件中 $(wc -l <"$WORK/bad.txt") 件がディスク上で一致しません"
+fi
+log "✅ $total 件すべてがディスク上で一致しました（$([[ "$CHECKSUM" -eq 1 ]] && echo 中身 || echo サイズ)で照合）"
+if [[ "$nosrc" -gt 0 ]]; then
+	die "原本が見つからない $nosrc 件はコピーしていません"
+fi
