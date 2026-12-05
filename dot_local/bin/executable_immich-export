@@ -6,9 +6,9 @@
 #   immich-export [オプション] <アルバムID>...
 #   immich-export [オプション] --user <ユーザ> [--user <ユーザ>]...
 #   immich-export [オプション] --all
-#   例) immich-export --label MYSSD 01234567-89ab-cdef-0123-456789abcdef
-#   例) immich-export --label MYSSD --user alice 01234567-89ab-cdef-0123-456789abcdef
-#   例) immich-export --label MYSSD --all --dry-run
+#   例) immich-export --disk-label MYSSD 01234567-89ab-cdef-0123-456789abcdef
+#   例) immich-export --disk-label MYSSD --user alice 01234567-89ab-cdef-0123-456789abcdef
+#   例) immich-export --disk-label MYSSD --all --dry-run
 #
 #   アルバム・--user・--all は組み合わせられ、そのどれかに入るものをすべてコピーする。
 #
@@ -25,7 +25,8 @@
 #
 # オプション:
 #   --host <ssh先>   Immich が動いているホスト（既定: $IMMICH_EXPORT_HOST、無ければ truenas）
-#   --label <名前>   コピー先ディスクのファイルシステムのラベル（既定: $IMMICH_EXPORT_LABEL）
+#   --disk-label <名前>  コピー先ディスクのボリュームラベル（Mac で見えるディスクの名前。
+#                    既定: $IMMICH_EXPORT_DISK_LABEL）
 #   --dir <名前>     コピー先のフォルダ（ディスクのルートからの相対パス。既定: $IMMICH_EXPORT_DIR、
 #                    無ければ immich）。ディスクの中で触るのは、このフォルダの中と、ルートの
 #                    .Spotlight-V100 / .fseventsd / .metadata_never_index だけ
@@ -38,7 +39,7 @@
 # 何をするか:
 #   手元では ssh でホストへ自分自身を送り、ホスト上で root として次を行う。
 #   1. Immich の DB（postgres コンテナ）から、対象の原本パスを取り出す
-#   2. ラベルでディスクを探して一時ディレクトリにマウントする
+#   2. ボリュームラベルでディスクを探して一時ディレクトリにマウントする
 #   3. 必要な容量（クラスタ単位で切り上げ）と空きを比べ、足りなければ何も書かずに止まる。
 #      足りれば件数と容量を表示して、実行するか [y/N] で確かめる（--yes で省く）。
 #      コピー・削除・片付けなど、ディスクを変えるものが 1 つも無ければ確かめない
@@ -63,7 +64,7 @@ set -euo pipefail
 
 usage() {
 	cat >&2 <<EOF
-使い方: $(basename "$0") [--host <ssh先>] [--label <ラベル>] [--dir <フォルダ>]
+使い方: $(basename "$0") [--host <ssh先>] [--disk-label <ラベル>] [--dir <フォルダ>]
           [--dry-run] [--yes] [--prune] [--checksum]
           [--all] [--user <ユーザ>]... [<アルバムID>...]
 EOF
@@ -71,7 +72,7 @@ EOF
 }
 
 HOST="${IMMICH_EXPORT_HOST:-truenas}"
-LABEL="${IMMICH_EXPORT_LABEL:-}"
+DISK_LABEL="${IMMICH_EXPORT_DISK_LABEL:-}"
 DIR="${IMMICH_EXPORT_DIR:-immich}"
 DRY_RUN=0
 YES=0
@@ -83,11 +84,11 @@ ALBUMS=()
 USERS=()
 while [[ $# -gt 0 ]]; do
 	case "$1" in
-	--host | --label | --dir | --user)
+	--host | --disk-label | --dir | --user)
 		[[ $# -ge 2 && -n "$2" ]] || usage
 		case "$1" in
 		--host) HOST="$2" ;;
-		--label) LABEL="$2" ;;
+		--disk-label) DISK_LABEL="$2" ;;
 		--dir) DIR="$2" ;;
 		--user) USERS+=("$2") ;;
 		esac
@@ -111,9 +112,9 @@ while [[ $# -gt 0 ]]; do
 		;;
 	esac
 done
-[[ -n "$LABEL" && -n "$HOST" ]] || usage
+[[ -n "$DISK_LABEL" && -n "$HOST" ]] || usage
 # ssh・sudo・リモートのシェルを通して渡すので、制御文字（改行・タブなど）を含む値は受け付けない
-for v in "$HOST" "$LABEL" "$DIR" ${USERS[@]+"${USERS[@]}"}; do
+for v in "$HOST" "$DISK_LABEL" "$DIR" ${USERS[@]+"${USERS[@]}"}; do
 	if [[ "$v" == *[[:cntrl:]]* ]]; then
 		echo "エラー: 制御文字（改行・タブなど）を含む値は指定できません" >&2
 		exit 1
@@ -140,7 +141,7 @@ esac
 # コマンドラインには載せない）。実行は ssh -t で端末を割り当てるので、sudo がパスワードを
 # 聞いても答えられ、Ctrl-C もホスト側へ届く。
 if [[ "$ON_HOST" -eq 0 ]]; then
-	args=(--on-host --label "$LABEL" --dir "$DIR")
+	args=(--on-host --disk-label "$DISK_LABEL" --dir "$DIR")
 	[[ "$DRY_RUN" -eq 1 ]] && args+=(--dry-run)
 	[[ "$YES" -eq 1 ]] && args+=(--yes)
 	[[ "$PRUNE" -eq 1 ]] && args+=(--prune)
@@ -334,8 +335,8 @@ fi
 	xargs -0 -r stat -c $'%n\t%s' 2>/dev/null) >"$WORK/src_size.tsv" || true
 
 # --- コピー先ディスク ---
-DEV="$(blkid -L "$LABEL" 2>/dev/null || true)"
-[[ -n "$DEV" ]] || die "ラベル $LABEL のディスクが見つかりません（挿さっているか、ラベルが正しいか確かめてください）"
+DEV="$(blkid -L "$DISK_LABEL" 2>/dev/null || true)"
+[[ -n "$DEV" ]] || die "ボリュームラベル $DISK_LABEL のディスクが見つかりません（挿さっているか、--disk-label が正しいか確かめてください）"
 if findmnt -rn -S "$DEV" >/dev/null; then
 	die "$DEV はすでに $(findmnt -rn -o TARGET -S "$DEV" | head -1) にマウントされています。アンマウントしてから実行してください"
 fi

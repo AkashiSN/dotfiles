@@ -10,19 +10,19 @@ Immich の写真・動画（アルバム単位・ユーザ単位・全部）を�
 
 ```sh
 # 手元（ssh でホストへ入れる端末）から実行する
-immich-export --label SANDISK <アルバムID>             # アルバム（複数並べてよい）
-immich-export --label SANDISK --user alice             # ユーザの全部（--user は何度でも）
-immich-export --label SANDISK --all                    # 全ユーザの全部
-immich-export --label SANDISK --user alice <アルバムID> # 組み合わせると、どれかに入るものすべて
+immich-export --disk-label SANDISK <アルバムID>        # アルバム（複数並べてよい）
+immich-export --disk-label SANDISK --user alice        # ユーザの全部（--user は何度でも）
+immich-export --disk-label SANDISK --all               # 全ユーザの全部
+immich-export --disk-label SANDISK --user alice <アルバムID> # 組み合わせると、どれかに入るものすべて
 
 # 何をコピーするかだけ見る（ディスクは読み取り専用でマウントする）
-immich-export --label SANDISK --dry-run --all
+immich-export --disk-label SANDISK --dry-run --all
 
 # 今回の対象に無いものをディスクからも消す
-immich-export --label SANDISK --prune <アルバムID1> <アルバムID2>
+immich-export --disk-label SANDISK --prune <アルバムID1> <アルバムID2>
 
 # 最後の照合を中身（cmp）でも行う（全ファイルを読むので遅い）
-immich-export --label SANDISK --checksum <アルバムID>
+immich-export --disk-label SANDISK --checksum <アルバムID>
 ```
 
 - コピー・削除・片付けの前に、件数・容量・空き容量（コピー後の残り）を表示して `[y/N]` で確かめる。
@@ -39,7 +39,7 @@ immich-export --label SANDISK --checksum <アルバムID>
 | オプション / 環境変数 | 意味 | 既定 |
 | --- | --- | --- |
 | `--host` / `IMMICH_EXPORT_HOST` | Immich が動いているホスト（ssh 先） | `truenas` |
-| `--label` / `IMMICH_EXPORT_LABEL` | コピー先ディスクのファイルシステムのラベル | なし（必須） |
+| `--disk-label` / `IMMICH_EXPORT_DISK_LABEL` | コピー先ディスクのボリュームラベル（Mac で見えるディスクの名前。`mkfs.exfat -L` で付けたもの）。Immich の storage label とは別物 | なし（必須） |
 | `--dir` / `IMMICH_EXPORT_DIR` | コピー先のフォルダ（ディスクのルートからの相対パス） | `immich` |
 | `--dry-run` | 件数と容量を表示するだけ | |
 | `-y` / `--yes` | コピー・削除の前の確認を省く | 確認する |
@@ -146,7 +146,7 @@ exFAT は所有者・パーミッションを持てないので、コピーす�
 2. ホスト上で、サーバコンテナの `IMMICH_MEDIA_LOCATION`（既定 `/data`）にマウントされている
    ホストのディレクトリを原本の読み出し元にし、postgres コンテナで `album_asset` / `asset` / `user` を引く。
    アルバムID・ユーザは psql の変数（改行区切り）で渡し、SQL の文には埋め込まない。
-3. ラベルでディスクを探し（`blkid -L`）、`/mnt/immich-export.XXXXXX` にマウントする。
+3. ボリュームラベルでディスクを探し（`blkid -L`）、`/mnt/immich-export.XXXXXX` にマウントする。
    既にどこかにマウントされていれば止める。以降のコピー・照合・削除は `--dir` のフォルダの中で行う。
 4. 原本とディスクのサイズはまとめて取り（`stat` / `find -printf`）、awk で突き合わせる。
    空き容量を見積もって確認をとり、`--prune` なら先に消してから、無いもの・サイズ違いを
