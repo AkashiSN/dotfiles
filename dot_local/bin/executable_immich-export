@@ -188,7 +188,8 @@ cleanup() {
 	set +e
 	if [[ -n "$MNT" ]]; then
 		cd /
-		sync
+		# 引数なしの sync はホストの全ファイルシステム（ZFS プールなど）を待つので、ディスクだけを書き出す
+		sync -f "$MNT"
 		if umount "$MNT" 2>/dev/null; then
 			rmdir "$MNT" 2>/dev/null || true
 			log "アンマウントしました（取り外して大丈夫です）"
