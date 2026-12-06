@@ -18,10 +18,10 @@
    プリンタドライバの製本機能を使わずに「実際のサイズ」・両面（短辺綴じ）で刷れば、
    ドライバが配置ページ単位で印刷可能範囲を削る（折り目側が欠ける）ことがない。
 
-入稿用（`--submit`）: 印刷所に渡す PDF (`<名前>-submit.pdf`)。各ページを冊子の仕上がりサイズ＋四辺の
+入稿用（`--submit`）: 印刷所に渡す PDF (`<名前>-submit.pdf`。`--name` を付けると `<name>.pdf`)。各ページを冊子の仕上がりサイズ＋四辺の
 塗り足しのページにする（大きい用紙への配置はしない）。見開きを分けたページの折り目側の塗り足しには、
 もう半分の絵柄がそのまま入る。`--impose` で中綴じの順に 2 ページずつ並べた面付け
-(`<名前>-submit-imposed.pdf`) にする。トンボは `--marks` を付けたときだけ描く。
+(`<名前>-submit-imposed.pdf`、`--name` では `<name>-imposed.pdf`) にする。トンボは `--marks` を付けたときだけ描く。
 元ページは Form XObject としてそのまま使うので、画像の再圧縮や解像度の低下は起きない。
 
 仕上がりサイズは TrimBox から取る。TrimBox が無ければ CropBox を仕上がりとみなす。`--trim A5` を付けると、
@@ -454,6 +454,12 @@ def main() -> None:
     )
     ap.add_argument("--no-split", dest="split", action="store_false", help="見開きのページを左右に分けない")
     ap.add_argument("-o", "--outdir", type=Path, default=None, help="出力先ディレクトリ（既定: 入力と同じ）")
+    ap.add_argument(
+        "--name",
+        default=None,
+        help="出力ファイル名の元（拡張子なし）。試し刷りは <name>-a4.pdf / <name>-a3.pdf、入稿用は <name>.pdf / "
+        "<name>-imposed.pdf（既定: 試し刷りは入力名、入稿用は <入力名>-submit）",
+    )
     args = ap.parse_args()
     marks = (not args.submit) if args.marks is None else args.marks
     do_impose = (not args.submit) if args.impose is None else args.impose
@@ -461,6 +467,7 @@ def main() -> None:
     src = args.file.resolve()
     outdir = (args.outdir or src.parent).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
+    name = args.name or (f"{src.stem}-submit" if args.submit else src.stem)
 
     # 回転の正規化で元ページの内容を書き換えるので、writer に属したページとして読む
     source_pages = list(PdfWriter(clone_from=src).pages)
@@ -492,7 +499,7 @@ def main() -> None:
         writer = PdfWriter()
         for p in pages:
             place_submit(writer, p, marks, bleed_want, forms)
-        outputs.append(outdir / f"{src.stem}-submit.pdf")
+        outputs.append(outdir / f"{name}.pdf")
         writer.write(outputs[-1])
     else:
         if args.submit:
@@ -507,12 +514,12 @@ def main() -> None:
             place(placed_writer, p, i, size, args.right_binding, marks, bleed_want, forms) for i, p in enumerate(pages)
         ]
         if args.submit:
-            out = outdir / f"{src.stem}-submit-imposed.pdf"
+            out = outdir / f"{name}-imposed.pdf"
         else:
-            out = outdir / f"{src.stem}-{size_tag(*size)}.pdf"
+            out = outdir / f"{name}-{size_tag(*size)}.pdf"
             placed_writer.write(out)
             outputs.append(out)
-            out = outdir / f"{src.stem}-{size_tag(2 * size[0], size[1])}.pdf" if do_impose else None
+            out = outdir / f"{name}-{size_tag(2 * size[0], size[1])}.pdf" if do_impose else None
         if do_impose and out is not None:
             impose(placed, size, args.right_binding).write(out)
             outputs.append(out)

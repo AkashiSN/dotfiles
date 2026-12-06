@@ -19,6 +19,7 @@ pdf-booklet.py 冊子.pdf --no-split       # 見開きのページを左右に�
 pdf-booklet.py 冊子.pdf --no-marks       # トンボを描かない
 pdf-booklet.py 冊子.pdf --bleed 5        # 塗り足しの幅を 5mm に（既定 3mm。0 で付けない）
 pdf-booklet.py 冊子.pdf -o out/          # 出力先ディレクトリ
+pdf-booklet.py 冊子.pdf --name 試し刷り  # 出力名の元を変える（試し刷り-a4.pdf / 試し刷り-a3.pdf。--submit なら 試し刷り.pdf）
 pdf-booklet.py 冊子.pdf --trim A5        # 各ページの中央を A5（見開きは 2 枚分）で切り取って仕上がりにする（148x210 のように mm でも可）
 
 pdf-booklet.py 冊子.pdf --submit                  # 入稿用 冊子-submit.pdf（1 ページずつ、トンボなし）
@@ -123,9 +124,9 @@ Canva MCP の `export-design` には「トリムマークと塗り足し」・CM
 | 種類 | ファイル | 作り方 |
 | --- | --- | --- |
 | Canva の書き出し（常に） | `<フォルダ名>_印刷確認用.pdf` | 手で書き出したもの。塗り足しとトンボ付き。他の元になる |
-| 単ページ | `<フォルダ名>_単ページ.pdf` | `--submit --bleed 0` の出力を改名（全ページ仕上がりサイズ、見開きは分割） |
-| 試し刷り用 | `-a4.pdf` / `-a3.pdf` | 既定（配置と面付け） |
-| 入稿用 | `-submit.pdf` / `-submit-imposed.pdf` | `--submit`（面付け・トンボは入稿規定に合わせる） |
+| 単ページ | `<フォルダ名>_単ページ.pdf` | `--submit --bleed 0 --name <フォルダ名>_単ページ`（全ページ仕上がりサイズ、見開きは分割） |
+| 試し刷り用 | `<フォルダ名>_試し刷り用-a4.pdf` / `-a3.pdf` | `--name <フォルダ名>_試し刷り用`（配置と面付け） |
+| 入稿用 | `<フォルダ名>_入稿用.pdf` / `_入稿用-imposed.pdf` | `--submit --name <フォルダ名>_入稿用`（面付け・トンボは入稿規定に合わせる） |
 
 単ページ・試し刷り用・入稿用は、どれも **`--trim A5`**（仕上がりに合わせて B6 / A6 など）を付けて作る。
 
