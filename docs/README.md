@@ -18,6 +18,7 @@
 | AWS プロファイル切替 | [aws-cheatsheet.md](aws-cheatsheet.md) | `dot_local/bin/aws-switch` / `aws-login` / `aws-logout` / `dot_aws/create_config.tmpl` |
 | portfwd（SSH ブラウザ自動FW） | [portfwd-cheatsheet.md](portfwd-cheatsheet.md) | `dot_local/bin/portfwd` / `portfwd-open` / `private_dot_ssh/private_config.tmpl` |
 | dji_workflow（DJI 取り込み → Immich） | [dji-cheatsheet.md](dji-cheatsheet.md) | `dot_local/bin/dji_workflow.py` |
+| pdf-booklet（小判型の冊子の試し刷り用・入稿用 PDF） | [pdf-booklet-cheatsheet.md](pdf-booklet-cheatsheet.md) | `dot_local/bin/pdf-booklet.py` / `private_dot_claude/skills/canva-booklet/SKILL.md` |
 | sd-archive（SD カードのイメージ化 → 撮影日別整理） | [sd-archive-cheatsheet.md](sd-archive-cheatsheet.md) | `dot_local/bin/sd-archive` / `organize-media` / `dot_local/libexec/sd-archive/block-automount.swift` |
 | immich-export（Immich → 外付けディスク） | [immich-export-cheatsheet.md](immich-export-cheatsheet.md) | `dot_local/bin/immich-export` |
 | agmsg（エージェント間メッセージ） | [agmsg-cheatsheet.md](agmsg-cheatsheet.md) | `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl`（herdr ペインでの codex↔claude 相互レビュー） / `dot_local/bin/executable_codex-monitor.sh` |
