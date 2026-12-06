@@ -25,7 +25,9 @@
 元ページは Form XObject としてそのまま使うので、画像の再圧縮や解像度の低下は起きない。
 
 仕上がりサイズは TrimBox から取る。TrimBox が無ければ CropBox を仕上がりとみなす
-（Canva などで塗り足し・トンボを付けずに書き出した、仕上がりちょうどの PDF）。
+（Canva などで塗り足し・トンボを付けずに書き出した、仕上がりちょうどの PDF）。`--trim A5` を付けると、
+各ページの中央を A5 で切り取って仕上がりにする（拡縮しない。Canva の 560×794px の A5 は 148.17×210.08mm
+なので、四辺を均等に少し落として A5 ちょうどにする）。
 塗り足しは PDF に塗り足し（BleedBox / MediaBox が仕上がりより広い分）があればそれを使い、
 無ければ仕上がりの縁の内側を仕上がり線で折り返して写した「ミラー塗り足し」を作る。
 ページ数が 4 の倍数でなければ、裏表紙の手前に白ページを足す。
@@ -56,8 +58,10 @@ SIZES = {  # 縦置きの (幅, 高さ) mm
     "A3": (297, 420),
     "A4": (210, 297),
     "A5": (148, 210),
+    "A6": (105, 148),
     "B4": (257, 364),
     "B5": (182, 257),
+    "B6": (128, 182),
 }
 MARK_GAP = 3 * MM  # 塗り足しの外側からトンボまでの間隔
 MARK_LEN = 10 * MM
@@ -112,6 +116,34 @@ def trim_and_bleed(page: PageObject, trim: Trim | None = None) -> tuple[Trim, fl
         sides += [x0 - ox0, ox1 - x1]
     bleed = max(0.0, min(sides))
     return (x0, y0, x1, y1), bleed
+
+
+def set_trim(pages: list[PageObject], size: tuple[float, float]) -> list[str]:
+    """各ページの TrimBox を、今の仕上がり枠の中央で size（pt の幅, 高さ）にする.
+
+    拡縮はせず、はみ出す分を四辺から均等に落とす（落とした外側は塗り足しの扱いになる）。幅が size の
+    1.5 倍を超えるページは見開きとみなし、天地だけ揃える（左右は split_spreads が折り目から単ページの幅ずつ
+    取る）。ページが size より小さい辺は今の枠のままにする（枠を広げると絵柄の無い白が仕上がりに入る）。
+    戻り値は、小さくて揃えられなかったページの警告文。
+    """
+    w, h = size
+    warnings: list[str] = []
+    for no, page in enumerate(pages, 1):
+        if page.rotation:
+            page.transfer_rotation_to_content()
+        x0, y0, x1, y1 = page_trim(page)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        half_w = (x1 - x0) / 2 if x1 - x0 > 1.5 * w else min(w, x1 - x0) / 2
+        half_h = min(h, y1 - y0) / 2
+        short = [
+            f"{name} {have / MM:.2f}mm"
+            for name, have, want in (("幅", x1 - x0, w), ("高さ", y1 - y0, h))
+            if want - have > 0.01 and not (name == "幅" and have > 1.5 * w)
+        ]
+        if short:
+            warnings.append(f"注意: {no} ページ目は仕上がりより小さい（{'、'.join(short)}）。その辺は元の大きさのまま")
+        page.trimbox = RectangleObject([cx - half_w, cy - half_h, cx + half_w, cy + half_h])
+    return warnings
 
 
 def split_spreads(pages: list[PageObject], right_binding: bool) -> tuple[list[Item], list[int]]:
@@ -423,6 +455,13 @@ def main() -> None:
         default=None,
         help="中綴じの順に 2 ページずつ面付けする / しない（既定: 試し刷りはする、入稿用はしない）",
     )
+    ap.add_argument(
+        "--trim",
+        type=parse_size,
+        default=None,
+        help="仕上がりサイズ（A5 や 148x210 mm）。各ページの中央をこの大きさで切り取って仕上がりにする（拡縮しない）。"
+        "見開きは天地だけ揃える。既定は PDF の TrimBox（無ければ CropBox）",
+    )
     ap.add_argument("--no-split", dest="split", action="store_false", help="見開きのページを左右に分けない")
     ap.add_argument("-o", "--outdir", type=Path, default=None, help="出力先ディレクトリ（既定: 入力と同じ）")
     args = ap.parse_args()
@@ -435,6 +474,9 @@ def main() -> None:
 
     # 回転の正規化で元ページの内容を書き換えるので、writer に属したページとして読む
     source_pages = list(PdfWriter(clone_from=src).pages)
+    if args.trim is not None:
+        for warning in set_trim(source_pages, args.trim):
+            print(warning, file=sys.stderr)
     if args.split:
         pages, spreads = split_spreads(source_pages, args.right_binding)
         if spreads:
