@@ -65,6 +65,10 @@ Canva MCP は claude.ai アカウントのコネクタとして使う（dotfiles
 - **ページの作り**: 単ページは冊子の仕上がりサイズ（例: A5 縦 = 560×794px）、見開きは幅がその 2 倍
   （例: A4 横 = 1123×794px）の 1 ページ。**見開きは Canva 側では分割しない。** 内容確認用はそのまま
   入れ、半分に分けるのは `pdf-booklet.py` が行う。
+- **単ページは px のカスタムサイズで作る**（A5 なら 560×794px）。「小冊子」「A5 縦」などの mm 指定の
+  サイズ（148×210mm = 559.37×793.7px）で作ると、書き出した PDF の下端と右端に 0.1mm ほどの白い線が出る
+  （背景が色でも画像でも）。px 指定なら出ないが、仕上がりがわずかに大きくなる（560×794px = 148.17×210.08mm）ので、
+  手順 3 で仕上がりサイズちょうどに切る。見開きの 1123×794px はそのままでよい。
 - **結合先**: 同じフォルダの `<フォルダ名>_印刷確認用`。無ければ新規作成してフォルダへ移す。
 
 ## 手順
@@ -111,10 +115,43 @@ curl -fL -o ~/Downloads/<フォルダ名>/<フォルダ名>_印刷確認用.pdf 
 **単ページと入稿用はどちらも `--submit` で、出力名が同じ `-submit.pdf` になる。単ページを先に作って
 改名してから、入稿用を作る。**
 
+#### 3-0. 仕上がりサイズちょうどに切る
+
+Canva の PDF は仕上がりサイズからわずかにずれる（A5 を px で作ると 148.17×210.08mm、mm 指定だと
+147.9×210.1mm）。`pdf-booklet.py` は拡縮せず、PDF の仕上がり枠（TrimBox）で切り取って配置するので、
+入力のコピーの各ページに、中央の仕上がりサイズの TrimBox を付けてから渡す。見開き（幅が 1.5 倍を超える
+ページ）は幅をそのままにして天地だけ揃える（左右は `pdf-booklet.py` が折り目から単ページの幅ずつ取る）。
+はみ出し分は四辺から均等に落ち、その外側は通常どおりミラー塗り足しになる。
+
+`W` / `H` は仕上がり（mm）: A5 = 148 / 210、B6 = 128 / 182、A6 = 105 / 148。切ったコピーは元と同じ名前で
+一時ディレクトリに置き、出力は `-o .` でこのフォルダへ出す（出力名は入力名から決まるため）。
+**3-1〜3-3 は、`T` を作ったこのコマンドと同じ 1 回の Bash 呼び出しの中で続けて実行する**（`T` は次の
+呼び出しへ持ち越されない）。
+
+```sh
+T=$(mktemp -d)
+uv run -q --with pypdf python -I -c '
+import sys
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import RectangleObject
+MM = 72 / 25.4
+W, H = float(sys.argv[3]) * MM, float(sys.argv[4]) * MM
+w = PdfWriter(clone_from=PdfReader(sys.argv[1]))
+for p in w.pages:
+    x0, y0, x1, y1 = (float(v) for v in (p.mediabox.left, p.mediabox.bottom, p.mediabox.right, p.mediabox.top))
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    hw = (x1 - x0) / 2 if x1 - x0 > 1.5 * W else W / 2
+    p.trimbox = RectangleObject([cx - hw, cy - H / 2, cx + hw, cy + H / 2])
+w.write(sys.argv[2])
+' <フォルダ名>_印刷確認用.pdf "$T/<フォルダ名>_印刷確認用.pdf" 148 210
+```
+
+元の `<フォルダ名>_印刷確認用.pdf`（内容確認用）は Canva の書き出しのまま残す。
+
 #### 3-1. 単ページ
 
 ```sh
-pdf-booklet.py <フォルダ名>_印刷確認用.pdf --submit --bleed 0 [--right-binding]
+pdf-booklet.py "$T/<フォルダ名>_印刷確認用.pdf" -o . --submit --bleed 0 [--right-binding]
 mv <フォルダ名>_印刷確認用-submit.pdf <フォルダ名>_単ページ.pdf
 ```
 
@@ -130,7 +167,7 @@ mv <フォルダ名>_印刷確認用-submit.pdf <フォルダ名>_単ページ.p
 | A6 | `A5` | A4 |
 
 ```sh
-pdf-booklet.py <フォルダ名>_印刷確認用.pdf [--page A4] [--right-binding]
+pdf-booklet.py "$T/<フォルダ名>_印刷確認用.pdf" -o . [--page A4] [--right-binding]
 ```
 
 見開きは自動で左右に分けてから配置され、小口と天地にはミラー塗り足し（`--bleed`、既定 3mm）とトンボが付く。
@@ -140,16 +177,16 @@ pdf-booklet.py <フォルダ名>_印刷確認用.pdf [--page A4] [--right-bindin
 
 入力の PDF は色で変わる。
 
-- RGB でよい: 手順 2 でダウンロードした `<フォルダ名>_印刷確認用.pdf` を使う。
+- RGB でよい: 3-0 で切った `"$T/<フォルダ名>_印刷確認用.pdf"` を使う。
 - CMYK が要る: MCP の `export-design` には色の設定が無いので、手順 1 で作った結合デザイン
   （`<フォルダ名>_印刷確認用`）をユーザに Canva の画面から書き出してもらう。他の PDF を先に作ってから
-  次の手順を伝え、ダウンロードした PDF の場所を聞く。
+  次の手順を伝え、ダウンロードした PDF の場所を聞く。その PDF も 3-0 と同じ方法で切ってから渡す。
   1. Canva で `<フォルダ名>_印刷確認用` を開き、共有 → ダウンロード
   2. ファイルの種類「PDF（印刷）」、カラープロファイル「CMYK」（有料プランが要る）
   3. 「トンボと塗り足し」はオフ（塗り足しとトンボは `pdf-booklet.py` が付ける）
 
 ```sh
-pdf-booklet.py <入力の PDF> --submit [--impose] [--marks] [--bleed 3] [--right-binding]
+pdf-booklet.py <切った入力の PDF> -o . --submit [--impose] [--marks] [--bleed 3] [--right-binding]
 ```
 
 出力は `-submit.pdf`（1 ページずつ）または `-submit-imposed.pdf`（`--impose`）。各ページは仕上がり＋
@@ -160,7 +197,10 @@ pdf-booklet.py <入力の PDF> --submit [--impose] [--marks] [--bleed 3] [--righ
 
 作った全 PDF のページ数と各ページの大きさ（mm）を出し、次を確かめる。
 
-- 単ページ: 全ページが仕上がりサイズ
+- 内容確認用: A5 の単ページの幅が 147.9mm（419.25pt）なら、そのページは mm 指定のサイズで作られていて、
+  下端と右端に白い線が出ている。報告で、そのデザインを px のカスタムサイズ（560×794px）へ変えるよう伝える
+  （入稿用は 3-0 で切るので、仕上がり線上に白は残らない）。
+- 単ページ: 全ページが仕上がりサイズちょうど（A5 なら 148.0×210.0mm）
 - 試し刷り用: 配置は `--page` の大きさ、面付けはその 2 倍
 - 入稿用: 全ページが仕上がり＋塗り足し（trimbox が仕上がり）
 
@@ -193,8 +233,9 @@ for i, p in enumerate(PdfReader(sys.argv[1]).pages, 1):
 - 結合（merge-designs）は元ページをそのままコピーするので画質は落ちない。ぼけの原因は書き出し画質なので、
   必ず pro で書き出す。
 - 結合したデザインは元デザインの更新に追従しない。元を直したらこのスキルで作り直す。
-- Canva からは塗り足し・トンボを付けずに、仕上がりサイズちょうどで書き出す（MCP の `export-design` には
-  もともとその設定が無い）。塗り足し（縁の絵柄を折り返して写すミラー塗り足し、既定 3mm）とトンボは
-  `pdf-booklet.py` が付ける。端まで色や写真を敷いたページも、そのまま作ればよい。
+- Canva からは塗り足し・トンボを付けずに書き出す（MCP の `export-design` にはもともとその設定が無い）。
+  仕上がりサイズちょうどへの切り取り（手順 3-0）、塗り足し（縁の絵柄を折り返して写すミラー塗り足し、
+  既定 3mm）、トンボは、このスキルと `pdf-booklet.py` が付ける。端まで色や写真を敷いたページも、
+  そのまま作ればよい。
 - `pdf-booklet.py` は色を変換しない。MCP の書き出しは RGB のまま、Canva の画面から CMYK で書き出した PDF は
   CMYK のまま出る（手順 3-3）。
