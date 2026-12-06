@@ -225,7 +225,7 @@ printf '{"tool_input":{"command":"git worktree add -b foo x"},"cwd":"/tmp/wt-tes
 | `compact-prep` | 圧縮前に作業状態を state file へ退避する（`/compact-prep`）。上の「コンテキスト圧縮（compact）対策」 |
 | `codex-review` | agmsg 経由で codex にレビューを依頼し、受け取って片付ける。[agmsg チートシート](agmsg-cheatsheet.md) |
 | `git-commit` | 変更からコミットメッセージを作ってコミットし、確認のうえ push する（`/git-commit`）。デフォルトブランチ上ならブランチを切る |
-| `canva-booklet` | Canva で 1 ページずつ作った小冊子を結合して内容確認用の PDF にし、`pdf-booklet.py` で試し刷り用・入稿用の PDF を作る（`/canva-booklet <フォルダ名> [右綴じ] [入稿]`）。[pdf-booklet チートシート](pdf-booklet-cheatsheet.md) |
+| `canva-booklet` | Canva で 1 ページずつ作った小冊子を結合して内容確認用の PDF にし、`pdf-booklet.py` で単ページ・試し刷り用・入稿用の PDF をまとめて作る（`/canva-booklet <フォルダ名> [左綴じ|右綴じ] [単ページ] [試し刷り] [入稿]`）。選択肢は AskUserQuestion で聞く。[pdf-booklet チートシート](pdf-booklet-cheatsheet.md) |
 | `gh-pr-create` | draft の PR を作る。同じブランチの OPEN な PR があれば説明を更新する（`/gh-pr-create [base]`）。base の省略時はリポジトリの規約、なければデフォルトブランチ |
 
 `git-commit` / `gh-pr-create` はどのリポジトリでも使えるよう、書き方を固定していない。対象リポジトリの
