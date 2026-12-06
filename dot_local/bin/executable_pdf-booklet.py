@@ -24,17 +24,21 @@
 (`<名前>-submit-imposed.pdf`) にする。トンボは `--marks` を付けたときだけ描く。
 元ページは Form XObject としてそのまま使うので、画像の再圧縮や解像度の低下は起きない。
 
-仕上がりサイズは TrimBox から取る。TrimBox が無ければ CropBox を仕上がりとみなす
-（Canva などで塗り足し・トンボを付けずに書き出した、仕上がりちょうどの PDF）。`--trim A5` を付けると、
-各ページの中央を A5 で切り取って仕上がりにする（拡縮しない。Canva の 560×794px の A5 は 148.17×210.08mm
-なので、四辺を均等に少し落として A5 ちょうどにする）。
-塗り足しは PDF に塗り足し（BleedBox / MediaBox が仕上がりより広い分）があればそれを使い、
-無ければ仕上がりの縁の内側を仕上がり線で折り返して写した「ミラー塗り足し」を作る。
+仕上がりサイズは TrimBox から取る。TrimBox が無ければ CropBox を仕上がりとみなす。`--trim A5` を付けると、
+各ページの中央を A5（見開きは A5 2 枚分）で切り取って仕上がりにする（拡縮しない）。Canva の「トリムマークと
+塗り足し」付きの書き出しは TrimBox を持たず、仕上がりの四辺に塗り足しとトンボの余白を均等に足したページなので、
+`--trim` で中央を切ると仕上がり線に重なる。
+
+塗り足しは、元の PDF の仕上がりの外にある絵柄（BleedBox、無ければ MediaBox まで）をそのまま使う。絵柄を
+作り足すことはしない。塗り足しを付ける出力で、仕上がりの外の絵柄が `--bleed` の幅に足りないページがあれば、
+ページ番号を挙げて止まる。描画は「仕上がり＋塗り足し」でクリップするので、その外にある元の PDF のトンボは
+消え、トンボはこのスクリプトが全ページ同じ形で描き直す。
 ページ数が 4 の倍数でなければ、裏表紙の手前に白ページを足す。
 
 見開きを 1 ページで作った PDF（A5 の冊子に A4 横のページが混じる Canva の書き出しなど）は、
 幅が単ページの約 2 倍で高さが同じページを見開きとみなし、配置の前に左右の 2 ページへ分ける。
-分けたページは折り目側でちょうど切れるので、絵柄は折り目をまたいで続く。
+分けたページは折り目側でちょうど切れるので、絵柄は折り目をまたいで続き、折り目側の塗り足しには
+もう半分の絵柄がそのまま入る。
 """
 
 from __future__ import annotations
@@ -67,8 +71,8 @@ MARK_GAP = 3 * MM  # 塗り足しの外側からトンボまでの間隔
 MARK_LEN = 10 * MM
 MARK_WIDTH = 0.25
 DEFAULT_BLEED = 3.0  # mm
-SEAM = 0.5  # pt。ミラー塗り足しの継ぎ目を仕上がり線から内側へ離す幅
 SPREAD_TOL = 0.02  # 見開きとみなす幅・高さの許容誤差（比率）
+BLEED_TOL = 0.05 * MM  # 塗り足しの幅の不足として扱わない誤差
 SIDES = ("left", "right", "bottom", "top")
 
 # 配置するページ: 元ページと、仕上がり枠の上書き（見開きを分けた半分。None なら元の枠）
@@ -131,8 +135,8 @@ def set_trim(pages: list[PageObject], size: tuple[float, float]) -> list[str]:
     """各ページの TrimBox を、今の仕上がり枠の中央で size（pt の幅, 高さ）にする.
 
     拡縮はせず、はみ出す分を四辺から均等に落とす（落とした外側は塗り足しの扱いになる）。幅が size の
-    1.5 倍を超えるページは見開きとみなし、天地だけ揃える（左右は split_spreads が折り目から単ページの幅ずつ
-    取る）。ページが size より小さい辺は今の枠のままにする（枠を広げると絵柄の無い白が仕上がりに入る）。
+    1.5 倍を超えるページは見開きとみなし、幅を size の 2 倍にする。ページが仕上がりより小さい辺は今の枠の
+    ままにする（枠を広げると絵柄の無い白が仕上がりに入る）。
     戻り値は、小さくて揃えられなかったページの警告文。
     """
     w, h = size
@@ -142,12 +146,13 @@ def set_trim(pages: list[PageObject], size: tuple[float, float]) -> list[str]:
             page.transfer_rotation_to_content()
         x0, y0, x1, y1 = page_trim(page)
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        half_w = (x1 - x0) / 2 if x1 - x0 > 1.5 * w else min(w, x1 - x0) / 2
+        want_w = 2 * w if x1 - x0 > 1.5 * w else w
+        half_w = min(want_w, x1 - x0) / 2
         half_h = min(h, y1 - y0) / 2
         short = [
             f"{name} {have / MM:.2f}mm"
-            for name, have, want in (("幅", x1 - x0, w), ("高さ", y1 - y0, h))
-            if want - have > 0.01 and not (name == "幅" and have > 1.5 * w)
+            for name, have, want in (("幅", x1 - x0, want_w), ("高さ", y1 - y0, h))
+            if want - have > 0.01
         ]
         if short:
             warnings.append(f"注意: {no} ページ目は仕上がりより小さい（{'、'.join(short)}）。その辺は元の大きさのまま")
@@ -228,21 +233,30 @@ def bleed_modes(
 ) -> tuple[dict[str, str], float]:
     """四辺それぞれの塗り足しの作り方と幅を決める.
 
-    辺ごとの値: "none"（塗り足しなし。仕上がり線で切る）/ "real"（元ページの絵柄が仕上がりの外へ
-    続いているのでそのまま使う）/ "mirror"（縁を折り返して作る）。spine は塗り足しを付けない辺
-    （配置で折り目に当たる辺）。None なら四辺とも付ける。
+    辺ごとの値: "none"（塗り足しなし。仕上がり線で切る）/ "real"（元ページの仕上がりの外の絵柄を
+    そのまま使う）。spine は塗り足しを付けない辺（配置で折り目に当たる辺）。None なら四辺とも付ける。
+    元ページの塗り足しが bleed_want に足りるかは、main が先に check_bleed で確かめている。
     """
     _, existing = trim_and_bleed(src, trim)
-    modes = dict.fromkeys(SIDES, "real" if existing >= 0.1 * MM else "mirror")
-    bleed = min(existing, bleed_want) if existing >= 0.1 * MM else bleed_want
-    if trim is not None:
-        # 見開きの半分の折り目側には、もう半分の絵柄が続いている
-        modes[fold_side(src, trim)] = "real"
+    bleed = min(existing, bleed_want)
+    modes = dict.fromkeys(SIDES, "real")
     if spine is not None:
         modes[spine] = "none"
     if bleed <= 0:
         modes = dict.fromkeys(SIDES, "none")
     return modes, bleed
+
+
+def check_bleed(pages: list[Item], bleed_want: float) -> list[str]:
+    """仕上がりの外の絵柄が bleed_want に足りないページの説明を返す（足りていれば空）."""
+    short: list[str] = []
+    for no, item in enumerate(pages, 1):
+        if item is None:
+            continue
+        _, existing = trim_and_bleed(*item)
+        if existing < bleed_want - BLEED_TOL:
+            short.append(f"{no} ページ目 {existing / MM:.2f}mm")
+    return short
 
 
 def draw_src(
@@ -256,7 +270,8 @@ def draw_src(
 ) -> tuple[Trim, list[str]]:
     """元ページを、仕上がり枠の左下が origin に来るように描く PDF オペレータを返す.
 
-    描画は辺ごとの modes に従って「仕上がり＋塗り足し」にクリップする。page の TrimBox / BleedBox も
+    描画は辺ごとの modes に従って「仕上がり＋塗り足し」にクリップする（その外の元ページのトンボなどは
+    描かれない）。page の TrimBox / BleedBox も
     設定する。戻り値は配置後の仕上がり枠とオペレータ。
     """
     src, trim_override = item
@@ -274,43 +289,10 @@ def draw_src(
     )
     ops: list[str] = []
 
-    def draw(rx0: float, ry0: float, rx1: float, ry1: float, flip_x: float | None, flip_y: float | None) -> None:
-        """矩形でクリップして元ページを描く。flip_x / flip_y はその座標の線で折り返す."""
-        a, e = (1, dx) if flip_x is None else (-1, 2 * flip_x - dx)
-        d, f = (1, dy) if flip_y is None else (-1, 2 * flip_y - dy)
-        ops.append(
-            f"q {rx0:.3f} {ry0:.3f} {rx1 - rx0:.3f} {ry1 - ry0:.3f} re W n {a} 0 0 {d} {e:.3f} {f:.3f} cm /Fx Do Q"
-        )
-
-    # ミラーの折り返し線（継ぎ目）は仕上がり線より SEAM だけ内側に置く。仕上がり線の上は元ページの図形の
-    # 端が重なっていて、継ぎ目をそこに置くと表示でアンチエイリアスの細線が出る。継ぎ目の両側が元ページの
-    # 内側の絵柄になれば線は出ない。仕上がり線から SEAM 内側までは裁断で落ちる幅に入る。
-    # 帯は後から重ねるものの下へ潜るように SEAM 広く描き、角と本体は継ぎ目でちょうど切る:
-    # 左右の帯 → 天地の帯 → 角 → 本体の順。
-    edge = {"left": x0, "right": x1, "bottom": y0, "top": y1}
-    sign = {"left": -1, "right": 1, "bottom": -1, "top": 1}  # 外側の向き
-    axis = {s: edge[s] - sign[s] * SEAM for s in SIDES}
-    outer = {s: edge[s] + sign[s] * ext[s] for s in SIDES}
-    cut = {s: axis[s] if modes[s] == "mirror" else outer[s] for s in SIDES}  # 本体のクリップ
-
-    def span(a: float, b: float) -> tuple[float, float]:
-        return min(a, b), max(a, b)
-
-    for s in ("left", "right"):
-        if modes[s] == "mirror":
-            bx0, bx1 = span(axis[s] - sign[s] * SEAM, outer[s])
-            draw(bx0, outer["bottom"], bx1, outer["top"], axis[s], None)
-    for s in ("bottom", "top"):
-        if modes[s] == "mirror":
-            by0, by1 = span(axis[s] - sign[s] * SEAM, outer[s])
-            draw(outer["left"], by0, outer["right"], by1, None, axis[s])
-    for sx in ("left", "right"):
-        for sy in ("bottom", "top"):
-            if modes[sx] == "mirror" and modes[sy] == "mirror":
-                cx0, cx1 = span(axis[sx], outer[sx])
-                cy0, cy1 = span(axis[sy], outer[sy])
-                draw(cx0, cy0, cx1, cy1, axis[sx], axis[sy])
-    draw(cut["left"], cut["bottom"], cut["right"], cut["top"], None, None)
+    ops.append(
+        f"q {x0 - ext['left']:.3f} {y0 - ext['bottom']:.3f} {x1 - x0 + ext['left'] + ext['right']:.3f} "
+        f"{y1 - y0 + ext['bottom'] + ext['top']:.3f} re W n 1 0 0 1 {dx:.3f} {dy:.3f} cm /Fx Do Q"
+    )
     return (x0, y0, x1, y1), ops
 
 
@@ -435,7 +417,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="小さい判型の冊子 PDF を、試し刷り（大きい用紙で中綴じ→裁断）や入稿用に配置・面付けする",
     )
-    ap.add_argument("file", type=Path, help="入力 PDF（例: Canva から仕上がりサイズで書き出した A5 冊子）")
+    ap.add_argument("file", type=Path, help="入力 PDF（例: Canva から「トリムマークと塗り足し」付きで書き出した A5 冊子）")
     ap.add_argument(
         "--submit",
         action="store_true",
@@ -455,7 +437,7 @@ def main() -> None:
         "--bleed",
         type=float,
         default=DEFAULT_BLEED,
-        help=f"塗り足しの幅 mm（既定 {DEFAULT_BLEED:g}）。PDF に塗り足しが無ければミラーで作り、あればこの幅までを使う。0 で付けない",
+        help=f"塗り足しの幅 mm（既定 {DEFAULT_BLEED:g}）。元の PDF の仕上がりの外の絵柄をこの幅まで使う。足りなければ止まる。0 で付けない",
     )
     ap.add_argument(
         "--impose",
@@ -467,8 +449,8 @@ def main() -> None:
         "--trim",
         type=parse_size,
         default=None,
-        help="仕上がりサイズ（A5 や 148x210 mm）。各ページの中央をこの大きさで切り取って仕上がりにする（拡縮しない）。"
-        "見開きは天地だけ揃える。既定は PDF の TrimBox（無ければ CropBox）",
+        help="仕上がりサイズ（A5 や 148x210 mm）。各ページの中央をこの大きさ（見開きはこの 2 枚分）で切り取って"
+        "仕上がりにする（拡縮しない）。既定は PDF の TrimBox（無ければ CropBox）",
     )
     ap.add_argument("--no-split", dest="split", action="store_false", help="見開きのページを左右に分けない")
     ap.add_argument("-o", "--outdir", type=Path, default=None, help="出力先ディレクトリ（既定: 入力と同じ）")
@@ -495,6 +477,14 @@ def main() -> None:
     if do_impose:
         pages = pad_to_multiple_of_4(pages)
     bleed_want = args.bleed * MM
+    short = check_bleed(pages, bleed_want)
+    if short:
+        sys.exit(
+            f"仕上がりの外の絵柄が塗り足し {args.bleed:g}mm に足りない（見開きを分けた後のページ番号）: "
+            f"{'、'.join(short)}\n"
+            "Canva なら「PDF（印刷）」で「トリムマークと塗り足し」をオンにして書き出し、--trim で仕上がりサイズを"
+            "指定する。塗り足しを付けない出力は --bleed 0"
+        )
     forms: dict[int, IndirectObject] = {}
     outputs: list[Path] = []
 
