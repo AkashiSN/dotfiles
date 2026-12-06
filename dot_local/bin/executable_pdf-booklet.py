@@ -98,6 +98,16 @@ def page_trim(page: PageObject) -> Trim:
     return tuple(float(v) for v in (trim.left, trim.bottom, trim.right, trim.top))  # type: ignore[return-value]
 
 
+def fold_side(page: PageObject, trim: Trim) -> str:
+    """見開きの半分 trim のうち、折り目に当たる辺（"right" か "left"）を返す.
+
+    半分は折り目から単ページの幅だけ取るので、見開きが単ページ 2 枚分より広いと、左半分の左端も
+    見開きの左端より内側になる。端の一致では判定できないので、中心が見開きの中心より左かで決める。
+    """
+    full = page_trim(page)
+    return "right" if trim[0] + trim[2] < full[0] + full[2] else "left"
+
+
 def trim_and_bleed(page: PageObject, trim: Trim | None = None) -> tuple[Trim, float]:
     """仕上がり枠 (x0, y0, x1, y1) と、その外側に確保されている塗り足し幅を返す.
 
@@ -110,8 +120,7 @@ def trim_and_bleed(page: PageObject, trim: Trim | None = None) -> tuple[Trim, fl
     ox0, oy0, ox1, oy1 = (float(v) for v in (outer.left, outer.bottom, outer.right, outer.top))
     sides = [y0 - oy0, oy1 - y1]
     if split:
-        full = page_trim(page)
-        sides += [x0 - ox0] if abs(x0 - full[0]) < 0.5 else [ox1 - x1]
+        sides += [x0 - ox0] if fold_side(page, trim) == "right" else [ox1 - x1]
     else:
         sides += [x0 - ox0, ox1 - x1]
     bleed = max(0.0, min(sides))
@@ -228,8 +237,7 @@ def bleed_modes(
     bleed = min(existing, bleed_want) if existing >= 0.1 * MM else bleed_want
     if trim is not None:
         # 見開きの半分の折り目側には、もう半分の絵柄が続いている
-        full = page_trim(src)
-        modes["right" if abs(trim[0] - full[0]) < 0.5 else "left"] = "real"
+        modes[fold_side(src, trim)] = "real"
     if spine is not None:
         modes[spine] = "none"
     if bleed <= 0:
