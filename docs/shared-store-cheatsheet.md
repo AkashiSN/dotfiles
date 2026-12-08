@@ -65,7 +65,7 @@ sudo bash bootstrap/run-all.sh                 # 食い違うステップだけ�
 - 引数 `--check`: root なしで、共有側が `DOTFILES_SRC` のピンと一致すれば 0、食い違えば 1。何も書かない。
 - 引数なし: root で共有側を揃える（冪等）。揃えたら `$SHARED_ROOT/dotfiles-shared/keys/NN` に `pins_key` の結果を書く。`--check` はこのキーとソースから計算したキーを比べる。
 - 環境変数: `DOTFILES_SRC` / `AQUA_BIN` / `SHARED_ROOT` / `DOTFILES_SHARED_FORCE`。`GITHUB_TOKEN` は `run-all.sh` が `20`（共有 aqua）にだけ渡し、他のステップ（`--check` を含む）からは外す。
-- 共有 aqua からツールを引くステップ（21 / 23 / 24 / 25）は、最初に `bootstrap/lib.sh` の `shared_aqua_current`（`20-shared-aqua.sh --check`）で共有 aqua がピンと揃っているかを見る。揃っていなければ理由を出して非 0 で終わる（20 が失敗した回は、後続がそろって「飛ばした」と出る）。
+- 共有 aqua からツールを引くステップ（23 / 24 / 25）は、最初に `bootstrap/lib.sh` の `shared_aqua_current`（`20-shared-aqua.sh --check`）で共有 aqua がピンと揃っているかを見る。揃っていなければ理由を出して非 0 で終わる（20 が失敗した回は、後続がそろって「飛ばした」と出る）。
 - ステップが失敗しても `run-all.sh` は後続を流す。失敗が 1 本でもあれば終了コード 1 で終わる（`state` は流す前に進めてあり、そのまま。失敗したステップは食い違いのまま残り、次の apply でやり直す）。実行後の `--check` が通らないステップ（キーの書き忘れ）も失敗として扱う。
 - `run-all.sh` はステップ（と `--check`）をロックの fd を閉じて起動する。ステップが残したプロセスがロックを持ち続けないようにするため。
 - 古い版を使用中のため消せなかったステップは、`bootstrap/lib.sh` の `gc_defer` で `/opt/dotfiles-shared/pending/<NN>` を置く。`run-all.sh --check` はキーが全て一致していてもこれがあれば 3 を返す（キーの食い違いもあれば 1）。次の apply（どのユーザのものでもよい。ダウングレード判定は通常どおり）で、`sudo -n` が通るときだけそのステップを流し直して使い終わったものを消す。パスワードは聞かない（通らなければ案内を 1 行出すだけで、キーの食い違いで sudo を通した apply か、資格情報がキャッシュされている間の apply で掃除される）。`run-all.sh` はステップを流す前に印を外し、まだ使用中ならステップが置き直す（失敗ではない）。
@@ -242,18 +242,18 @@ rm ~/.cache/dotfiles/rust-user.key
 
 ## Terraform の版（`bootstrap/21-shared-tenv.sh`）
 
-Terraform の版を、共有 aqua の `tenv` で入れて `/opt/tenv` に置く。
+Terraform の版を、zip をリポジトリに書いた SHA256 と照合してから `/opt/tenv` に tenv の置き方で置く（tenv は使わない）。
 
 | パス | 内容 |
 | --- | --- |
 | `bootstrap/21-shared-tenv.sh` | ステップ |
-| `bootstrap/tenv-versions.txt` | 入れる版（1 行 1 版、`#` 以降はコメント）。プロジェクトの `required_version` と揃える |
-| `/opt/tenv/Terraform/<版>/terraform` | `TENV_ROOT=/opt/tenv`。版ごとの実体 |
-| `/opt/dotfiles-shared/keys/21` | key（版の一覧のハッシュ 12 桁） |
+| `bootstrap/tenv-versions.txt` | 入れる版と zip の SHA256（1 行に「`<版> <os>_<arch> <sha256>`」、`#` 以降はコメント）。版ごとに darwin_arm64 / darwin_amd64 / linux_amd64 / linux_arm64 の行をそろえる。プロジェクトの `required_version` と揃える |
+| `/opt/tenv/Terraform/<版>/terraform` | 版ごとの実体（tenv の `TENV_ROOT` と同じ置き方） |
+| `/opt/dotfiles-shared/keys/21` | key（版の一覧のハッシュ 12 桁。SHA256 は含めない） |
 
-- **導入**: root が、ルートへ移り、共有 aqua の `tenv`（`AQUA_BIN` と共有側の `AQUA_*`）を `TENV_ROOT=/opt/tenv` / `TENV_VALIDATION=sha` で `tenv terraform install <版>`。各版の `terraform` が実行できると確かめてからキーを書く。失敗したら（元から無かった版の dir を消し）ほかの版とキーはそのまま非 0 で終わる。共有 aqua がこのソースのピンと揃っていない（`config/aqua.yaml` が無い、または `20-shared-aqua.sh --check` が通らない。20 が失敗した回など）、または `tenv` が無いときは明確なメッセージで失敗する。
+- **導入**: root が、まず全行の書式と、各版にこのマシンの `<os>_<arch>` の行があるかを確かめる（無ければ何も作らずに止まる）。導入済み（`terraform` が実行できる）の版は取得しない。無い版は `releases.hashicorp.com` から `terraform_<版>_<os>_<arch>.zip` を `/opt/tenv/.tmp.*` へ取り、`tenv-versions.txt` の SHA256 と照合してから展開し、`terraform` があれば `Terraform/<版>` へ移す。上流の SHA256SUMS や署名とは照合しない（HCSEC-2026-64 で署名鍵が漏れた可能性があり、リポジトリに書いた値だけを信じる。[terraform-cheatsheet.md](terraform-cheatsheet.md#provider-の取得元)）。取得・照合・展開のどれかが失敗したら、ほかの版とキーはそのまま非 0 で終わる。キーは版の一覧だけから作るので、SHA256 だけを書き足しても作り直しは起きない。共有 aqua には依存しない。
 - **GC**: 一覧に無い版を、動いていなければ消す（実行ファイルが版の下、パスに `/Terraform/<版>/` を含む、`ps` の引数に含む。macOS の `ps` は symlink 経由で起動したホームのパスを出すので、これで照合する）。動いていれば次回に回す。provider はユーザのキャッシュ（`~/.cache/terraform/plugin-cache`）から動くので対象外。
-- **ユーザ側**（`run_after_21-tenv-verify.sh.tmpl`、毎回実行。`.chezmoitemplates/tenv-link.sh`）: 揃っている間（`keys/21` と `/opt/tenv/Terraform` が在る）、`~/.tenv/Terraform/<版>/terraform` を共有の実体への symlink にする。版のディレクトリはユーザ所有のままで、tenv が書く `last-use.txt` はホーム側に残る。共有が覆う版でホームに実ファイルがあれば、動いていなければ symlink に替える（動いていれば次回）。共有が覆わない版は残す。揃っていない間は何もしない（従来どおり tenv が自分で取る）。`env.sh` の変更は無い。使い方は [terraform-cheatsheet.md](terraform-cheatsheet.md#共有-tenv-ストア)。
+- **ユーザ側**（`run_after_21-tenv-verify.sh.tmpl`、毎回実行。`.chezmoitemplates/tenv-link.sh`）: 揃っている間（`keys/21` と `/opt/tenv/Terraform` が在る）、`~/.tenv/Terraform/<版>/terraform` を共有の実体への symlink にする。版のディレクトリはユーザ所有のままで、tenv が書く `last-use.txt` はホーム側に残る。共有が覆う版でホームに実ファイルがあれば、動いていなければ symlink に替える（動いていれば次回）。共有が覆わない版は残す。揃っていない間は何もしない（`TENV_AUTO_INSTALL=false` なので、ホームに無い版は tenv も取らない。[terraform-cheatsheet.md](terraform-cheatsheet.md#provider-の取得元)）。`env.sh` の変更は無い。使い方は [terraform-cheatsheet.md](terraform-cheatsheet.md#共有-tenv-ストア)。
 
 手で確かめる・やり直す:
 

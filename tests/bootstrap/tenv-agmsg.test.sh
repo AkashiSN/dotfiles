@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bootstrap/21-shared-tenv.sh / 22-shared-agmsg.sh と、ユーザ側（run_after_21 / run_after_40）のテスト。
-# /opt は触らず SHARED_ROOT / HOME を一時ディレクトリへ向ける。aqua / tenv / git / ps は偽物に差し替える。
+# /opt は触らず SHARED_ROOT / HOME を一時ディレクトリへ向ける。curl / git / ps は偽物に差し替える。
 set -eu
 # shellcheck source-path=SCRIPTDIR source=../lib.sh
 . "$(dirname "$0")/../lib.sh"
@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 export SHARED_ROOT="$tmp/opt" BOOTSTRAP_ALLOW_NONROOT=1
 export DOTFILES_SRC="$tmp/src"
-unset GITHUB_TOKEN DOTFILES_SHARED_FORCE DOTFILES_STATE_COMMIT FAKE_TENV_FAIL FAKE_TENV_NOBIN FAKE_GIT_COMMIT
+unset GITHUB_TOKEN DOTFILES_SHARED_FORCE DOTFILES_STATE_COMMIT FAKE_CURL_FAIL FAKE_GIT_COMMIT
 mkdir -p "$tmp/src/bootstrap"
 cp "$REPO/bootstrap/lib.sh" "$tmp/src/bootstrap/"
 fake_shared_aqua_step "$tmp/src/bootstrap"
@@ -23,88 +23,155 @@ TSTEP="$tmp/src/bootstrap/21-shared-tenv.sh"
 VFILE="$tmp/src/bootstrap/tenv-versions.txt"
 cp "$REPO/bootstrap/21-shared-tenv.sh" "$TSTEP" 2>/dev/null || fail "bootstrap/21-shared-tenv.sh が無い"
 [ -f "$REPO/bootstrap/tenv-versions.txt" ] || fail "bootstrap/tenv-versions.txt が無い"
-printf '# comment\n1.0.0\n2.0.0 # trailing\n\n' >"$VFILE"
 TROOT="$SHARED_ROOT/tenv"
 
-fakebin="$tmp/faketenv"
-mkdir -p "$fakebin"
-cat >"$fakebin/tenv" <<'FAKE'
-#!/usr/bin/env bash
-echo "tenv $* | cwd=$PWD TENV_ROOT=${TENV_ROOT:-} VALIDATION=${TENV_VALIDATION:-}" >>"$FAKE_LOG"
-[ "$1 $2" = "terraform install" ] || exit 2
-[ "${FAKE_TENV_FAIL:-}" = "$3" ] && exit 1
-mkdir -p "$TENV_ROOT/Terraform/$3"
-[ "${FAKE_TENV_NOBIN:-}" = "$3" ] && exit 0
-printf '#!/bin/sh\necho Terraform v%s\n' "$3" >"$TENV_ROOT/Terraform/$3/terraform"
-chmod +x "$TENV_ROOT/Terraform/$3/terraform"
-FAKE
-chmod +x "$fakebin/tenv"
-fakeaqua="$tmp/fake-aqua"
-cat >"$fakeaqua" <<FAKE
-#!/usr/bin/env bash
-echo "aqua \$* ROOT=\${AQUA_ROOT_DIR:-} GLOBAL=\${AQUA_GLOBAL_CONFIG:-}" >>"\$FAKE_LOG"
-[ "\$1" = which ] || exit 2
-case "\$2" in tenv) echo "$fakebin/tenv" ;; *) exit 1 ;; esac
-FAKE
-chmod +x "$fakeaqua"
+# リポジトリの tenv-versions.txt は、どの版も 4 つのプラットフォームの行がそろっている
+while IFS= read -r v; do
+	for plat in darwin_arm64 darwin_amd64 linux_amd64 linux_arm64; do
+		sed 's/#.*//' "$REPO/bootstrap/tenv-versions.txt" | awk -v v="$v" -v p="$plat" '$1 == v && $2 == p && $3 ~ /^[0-9a-f]+$/ && length($3) == 64 { ok = 1 } END { exit !ok }' ||
+			fail "tenv-versions.txt に $v の $plat の SHA256 が無い"
+	done
+done < <(sed 's/#.*//' "$REPO/bootstrap/tenv-versions.txt" | awk 'NF { print $1 }' | sort -u)
+echo "PASS: tenv-versions.txt: どの版も 4 つのプラットフォームの SHA256 がある"
 
-# 共有 aqua が揃っていない
-rc=0
-out="$(AQUA_BIN="$fakeaqua" bash "$TSTEP" 2>&1)" || rc=$?
-[ "$rc" -ne 0 ] || fail "共有 aqua が無いのに成功した"
-assert_contains "$out" "共有 aqua" "tenv: 共有 aqua が無ければメッセージを出して失敗する"
-[ ! -e "$TROOT" ] && [ ! -e "$keys/21" ] || fail "tenv: 共有 aqua が無いのに何かを作った"
-mkdir -p "$SHARED_ROOT/aquaproj-aqua/config" "$keys"
-: >"$SHARED_ROOT/aquaproj-aqua/config/aqua.yaml"
-: >"$SHARED_ROOT/aquaproj-aqua/config/aqua-policy.yaml"
-echo k20 >"$keys/20"
-assert_stale_shared_aqua_skips "$TSTEP" "$keys/20" "$TROOT" "$keys/21"
-rc=0
-out="$(env -u AQUA_BIN bash "$TSTEP" 2>&1)" || rc=$?
-[ "$rc" -ne 0 ] || fail "tenv: AQUA_BIN 空で成功した"
-assert_contains "$out" "AQUA_BIN" "tenv: AQUA_BIN が空ならメッセージを出して失敗する"
+case "$(uname -s)" in Darwin) tos=darwin ;; *) tos=linux ;; esac
+case "$(uname -m)" in x86_64 | amd64) tarch=amd64 ;; *) tarch=arm64 ;; esac
+TPLAT="${tos}_${tarch}"
+[ "$TPLAT" = linux_amd64 ] && OTHER=darwin_arm64 || OTHER=linux_amd64
+
+# 偽の zip（中身は版を出す terraform）。nobin は terraform を含まない zip。
+zips="$tmp/zips"
+mkdir -p "$zips"
+mkzip() { # mkzip <版> [nobin]
+	python3 - "$zips/terraform_$1_${TPLAT}.zip" "$1" "${2:-}" <<'PY'
+import sys, zipfile
+path, ver, nobin = sys.argv[1:4]
+with zipfile.ZipFile(path, "w") as z:
+    z.writestr("LICENSE.txt", "x\n")
+    if not nobin:
+        info = zipfile.ZipInfo("terraform")
+        info.external_attr = 0o755 << 16
+        z.writestr(info, "#!/bin/sh\necho Terraform v%s\n" % ver)
+PY
+}
+zsha() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1"; else sha256sum "$1"; fi | awk '{ print $1 }'; }
+for v in 1.0.0 2.0.0 3.0.0; do mkzip "$v"; done
+mkzip 4.0.0 nobin
+sha() { zsha "$zips/terraform_$1_${TPLAT}.zip"; }
+other_sha=0000000000000000000000000000000000000000000000000000000000000000
+line() { printf '%s %s %s\n%s %s %s\n' "$1" "$TPLAT" "${2:-$(sha "$1")}" "$1" "$OTHER" "$other_sha"; }
+
+fakebin="$tmp/fakecurl"
+mkdir -p "$fakebin"
+cat >"$fakebin/curl" <<'FAKE'
+#!/usr/bin/env bash
+out="" url=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o) out="$2"; shift ;;
+	-*) ;;
+	*) url="$1" ;;
+	esac
+	shift
+done
+echo "curl $url" >>"$FAKE_LOG"
+[ -n "${FAKE_CURL_FAIL:-}" ] && exit 22
+cp "$FAKE_ZIPS/$(basename "$url")" "$out" 2>/dev/null || exit 22
+FAKE
+chmod +x "$fakebin/curl"
+export FAKE_ZIPS="$zips"
+trun() { PATH="$fakebin:$PATH" bash "$TSTEP" 2>&1; }
 
 rc=0
 bash "$TSTEP" --check || rc=$?
 assert_eq "1" "$rc" "tenv --check: キーが無ければ 1"
 
-trun() { AQUA_BIN="$fakeaqua" bash "$TSTEP" 2>&1; }
+# 行の書式が違えば、何も作らずに止まる
+printf '1.0.0\n' >"$VFILE"
+rc=0
+out="$(trun)" || rc=$?
+[ "$rc" -ne 0 ] || fail "tenv: SHA256 の無い行で成功した"
+assert_contains "$out" "<版> <os>_<arch> <sha256>" "tenv: 書式の違う行を示して止まる"
+[ ! -e "$TROOT" ] && [ ! -e "$keys/21" ] || fail "tenv: 書式が違うのに何かを作った"
+# このプラットフォームの行が無い版があれば、何も作らずに止まる
+{
+	line 1.0.0
+	printf '2.0.0 %s %s\n' "$OTHER" "$other_sha"
+} >"$VFILE"
+rc=0
+out="$(trun)" || rc=$?
+[ "$rc" -ne 0 ] || fail "tenv: このプラットフォームの SHA256 が無いのに成功した"
+assert_contains "$out" "2.0.0 の $TPLAT" "tenv: SHA256 の無い版とプラットフォームを名指しする"
+[ ! -e "$TROOT/Terraform/1.0.0" ] || fail "tenv: 行がそろう前に版を入れた"
+
+{
+	echo '# comment'
+	line 1.0.0
+	line 2.0.0 | sed 's/$/ # trailing/'
+	echo
+} >"$VFILE"
+: >"$FAKE_LOG"
 out="$(trun)" || fail "tenv の通常の実行が失敗" "$out"
-[ -x "$TROOT/Terraform/1.0.0/terraform" ] && [ -x "$TROOT/Terraform/2.0.0/terraform" ] || fail "tenv: 版が入っていない"
+[ "$("$TROOT/Terraform/1.0.0/terraform")" = "Terraform v1.0.0" ] && [ -x "$TROOT/Terraform/2.0.0/terraform" ] || fail "tenv: 版が入っていない"
 l="$(cat "$FAKE_LOG")"
-assert_contains "$l" "tenv terraform install 1.0.0 | cwd=/ TENV_ROOT=$TROOT VALIDATION=sha" "tenv: ルートへ移り、共有の TENV_ROOT・sha 検証で入れる"
-assert_contains "$l" "aqua which tenv ROOT=$SHARED_ROOT/aquaproj-aqua GLOBAL=$SHARED_ROOT/aquaproj-aqua/config/aqua.yaml" "tenv: 共有 aqua の設定で tenv を解決する"
-assert_not_contains "$l" "install #" "tenv: コメントを版として扱わない"
+assert_contains "$l" "curl https://releases.hashicorp.com/terraform/1.0.0/terraform_1.0.0_${TPLAT}.zip" "tenv: このプラットフォームの zip を releases.hashicorp.com から取る"
+assert_not_contains "$l" "comment" "tenv: コメントを版として扱わない"
+[ -z "$(find "$TROOT" -maxdepth 1 -name '.tmp.*')" ] || fail "tenv: 一時ディレクトリが残った"
 k21="$(cat "$keys/21")"
 rc=0
 bash "$TSTEP" --check || rc=$?
 assert_eq "0" "$rc" "tenv --check: 実行後は 0"
-printf '1.0.0\n' >"$VFILE"
+: >"$FAKE_LOG"
+out="$(trun)" || fail "tenv: 再実行が失敗" "$out"
+assert_eq "" "$(cat "$FAKE_LOG")" "tenv: 導入済みの版は取得しない"
+{
+	line 1.0.0
+	line 2.0.0 "$(sha 3.0.0)"
+} >"$VFILE"
+bash "$TSTEP" --check || fail "tenv --check: SHA256 だけの変更で 1 になった（導入済みの版は取り直さないので、キーは版の一覧から作る）"
+line 1.0.0 >"$VFILE"
 rc=0
 bash "$TSTEP" --check || rc=$?
 assert_eq "1" "$rc" "tenv --check: 版の一覧を変えれば 1"
-printf '1.0.0\n2.0.0\n' >"$VFILE"
+{
+	line 1.0.0
+	line 2.0.0
+} >"$VFILE"
 bash "$TSTEP" --check || fail "tenv: 同じ一覧に戻したのに 1"
 
 # 失敗: 前の版とキーは壊れない。新しい版の中途半端な dir は残らない
-printf '1.0.0\n3.0.0\n' >"$VFILE"
-rc=0
-out="$(FAKE_TENV_FAIL=3.0.0 trun)" || rc=$?
-[ "$rc" -ne 0 ] || fail "tenv の導入が失敗したのに成功した"
-assert_eq "$k21" "$(cat "$keys/21")" "tenv 失敗: キーは変わらない"
-[ -x "$TROOT/Terraform/2.0.0/terraform" ] && [ -x "$TROOT/Terraform/1.0.0/terraform" ] || fail "tenv 失敗: 前の版を消した"
-rc=0
-out="$(FAKE_TENV_NOBIN=3.0.0 trun)" || rc=$?
-[ "$rc" -ne 0 ] || fail "実行ファイルが無いのに成功した"
-assert_contains "$out" "3.0.0" "tenv: 実行ファイルが無い版を名指しする"
-assert_eq "$k21" "$(cat "$keys/21")" "tenv 実行ファイル欠落: キーは変わらない"
-[ ! -e "$TROOT/Terraform/3.0.0" ] || fail "tenv 失敗: 中途半端な版が残った"
-[ -x "$TROOT/Terraform/2.0.0/terraform" ] || fail "tenv 失敗: 一覧から外れた版を、成功前に消した"
+tfail() { # tfail <説明> <期待する出力> [env...]
+	local what="$1" want="$2" rc=0 out
+	shift 2
+	out="$(env "$@" PATH="$fakebin:$PATH" bash "$TSTEP" 2>&1)" || rc=$?
+	[ "$rc" -ne 0 ] || fail "tenv $what: 成功した"
+	assert_contains "$out" "$want" "tenv $what: 理由を出して非 0"
+	assert_eq "$k21" "$(cat "$keys/21")" "tenv $what: キーは変わらない"
+	[ ! -e "$TROOT/Terraform/3.0.0" ] && [ ! -e "$TROOT/Terraform/4.0.0" ] || fail "tenv $what: 中途半端な版が残った"
+	[ -x "$TROOT/Terraform/2.0.0/terraform" ] && [ -x "$TROOT/Terraform/1.0.0/terraform" ] || fail "tenv $what: 前の版を消した"
+	[ -z "$(find "$TROOT" -maxdepth 1 -name '.tmp.*')" ] || fail "tenv $what: 一時ディレクトリが残った"
+}
+{
+	line 1.0.0
+	line 3.0.0 "$(sha 1.0.0)"
+} >"$VFILE"
+tfail "SHA256 の不一致" "SHA256 と合いません"
+{
+	line 1.0.0
+	line 4.0.0
+} >"$VFILE"
+tfail "terraform の無い zip" "zip に terraform がありません"
+{
+	line 1.0.0
+	line 3.0.0
+} >"$VFILE"
+tfail "取得の失敗" "取得できません" FAKE_CURL_FAIL=1
 echo "PASS: tenv: 失敗しても前の版とキーは変わらず、非 0"
 
 # 成功: 一覧に無い 2.0.0 を消す
 out="$(trun)" || fail "tenv: 3.0.0 の実行が失敗" "$out"
 [ -x "$TROOT/Terraform/3.0.0/terraform" ] && [ ! -e "$TROOT/Terraform/2.0.0" ] || fail "tenv: 一覧に無い版を消していない"
+assert_no_group_other_write "tenv" "$TROOT" "$TROOT/Terraform" "$TROOT/Terraform/3.0.0" "$TROOT/Terraform/3.0.0/terraform"
 echo "PASS: tenv: 一覧に無い版を消す"
 
 # 動いている版は消さない（macOS 形式の ps のときだけ）
@@ -115,11 +182,11 @@ if [ ! -d /proc/self ]; then
 printf '%s\n' "$TROOT/Terraform/1.0.0/terraform"
 FAKE
 	chmod +x "$tmp/psbin/ps"
-	printf '3.0.0\n' >"$VFILE"
-	PATH="$tmp/psbin:$PATH" AQUA_BIN="$fakeaqua" bash "$TSTEP" >/dev/null 2>&1 || fail "busy: 実行が失敗"
+	line 3.0.0 >"$VFILE"
+	PATH="$tmp/psbin:$fakebin:$PATH" bash "$TSTEP" >/dev/null 2>&1 || fail "busy: 実行が失敗"
 	[ -d "$TROOT/Terraform/1.0.0" ] || fail "動いている版を消した"
 	printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/psbin/ps"
-	PATH="$tmp/psbin:$PATH" AQUA_BIN="$fakeaqua" bash "$TSTEP" >/dev/null 2>&1 || fail "idle: 実行が失敗"
+	PATH="$tmp/psbin:$fakebin:$PATH" bash "$TSTEP" >/dev/null 2>&1 || fail "idle: 実行が失敗"
 	[ ! -e "$TROOT/Terraform/1.0.0" ] || fail "止まった版が残った"
 	echo "PASS: tenv: 動いている版は消さず、止まれば消す"
 fi

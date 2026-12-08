@@ -125,7 +125,7 @@ done | sort -rn
 | `dot_local/bin` / `dot_local/libexec/codex-dispatch` / `private_dot_claude/hooks` / `private_dot_claude/skills/codex-review` / `dot_config/herdr/config.toml` / `.chezmoitemplates/{aqua-shared-env,tenv-link.sh}` | **2026-12-01 に byte 単位で揃えた**（片側にしか無いスクリプトを除く）。登録場所やドキュメントの置き場が違うものは、コメントを「policy 層かユーザ層。どちらかはリポジトリの CLAUDE.md の対応表」のような両方で通る書き方にしてある。次に差が出たら、それは取り込み漏れ |
 | `executable_claude-bedrock` | **こちらにだけ**、SSH 接続先の引数なし起動に `--remote-control` を足す 3 行がある。work の zsh の `claude` 関数にはこの規則が無く、Bedrock 既定の共有サーバで常に付くことになるので持ち込まない |
 | `bootstrap/lib.sh` / `run-all.sh` / `20`〜`25` / `31` | 起動の仕方が違う（work は deploy のたびに `run-all.sh` を流す初期構築、こちらは apply のたびの `--check` とキー・state・ロック）。**古い版を使用中なら残して消す仕組み（`running_*`）は 2026-12-01 に work へ入れた**。違いは、work の `gc_defer` が「次の deploy で再確認」と知らせるだけ（`pending/NN` が無い）こと、work の `20` が参照を**全ユーザの `~/.config/aquaproj-aqua/aqua.yaml` との和集合**で取ること（ユーザが自分で別の版を指せる共有サーバのため）。uv（`24`）と Rust（`25`）は組の形が違うので揃えない（2026-12-04 に lockfile から入れる形は両方で揃えた。uv の venv の並べ方は違う）。`bootstrap/npm/package.json` と `bootstrap/uv/<tool>/` の中身は環境ごと（こちらは npm が `difit` と `cline`、uv が `ansible` と `graphifyy` だけ） |
-| `bootstrap/tenv-versions.txt` | 見出しのコメントは揃えた。版の行（とその根拠のコメント）は環境ごと |
+| `bootstrap/tenv-versions.txt` / `bootstrap/21-shared-tenv.sh` | どちらも zip をリポジトリの SHA256 と照合して入れるが、書式が違う。work は linux_amd64 だけなので「`<版> <sha256>`」、こちらは macOS と Linux の 4 つのプラットフォームを持つので「`<版> <os>_<arch> <sha256>`」。21 はこちらだけ `--check` とキー（版の一覧だけから作る）・使用中の版を残す GC を持つ。版の行（とその根拠のコメント）は環境ごと |
 | `.chezmoiscripts/run_after_21-tenv-verify.sh.tmpl` | 共有側が使えるかの判定だけ違う（こちらはキー `/opt/dotfiles-shared/keys/21` も見る。work にはキーが無いので `/opt/tenv/Terraform` の有無だけ） |
 | `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl` | 共有側が無い間の fallback・macOS の Kiro・`once_step` のマーカー（こちら）と、work だけの登録。`DOTFILES_SKIP_AI_INSTALL` は 2026-12-01 に取り込んだ。`once_step` を work へ配るのは未着手 |
 | `.chezmoiscripts/run_after_45-herdr-integration.sh.tmpl` | SessionStart hook の扱い（こちらは `modify_settings.json.tmpl` に焼き込み、work は install に任せる）と aqua の PATH |
@@ -226,3 +226,22 @@ work の `20` は、こちらの実装をそのまま持ち込むと、ユーザ
 ユーザ単位の fallback（`run_after_30` / `run_after_35`）は、版を `package.json` の `dependencies` と各 `requirements.in` のトップレベルの行から読む（`bootstrap/lib.sh` の `npm_pin_specs` / `uv_pin_specs`）。fallback なので推移的な依存は lockfile に従わない。
 
 取り込まなかったもの: `aws-exec` の更新（a6a5251 / 03775b8 / 237d164。こちらに `aws-exec` が無い）、Session Manager Plugin の dnf（1132d1d）、Windows のセットアップと `tunnel`（2c74f36）、deps-smoke / deps-review の CI（83cdcc7 / 99663ff / cf85e0a の CI 部分）、Renovate workflow のトークン（d074fb1）。どれも work 固有。
+
+2026-12-08 に、2026-12-04 以降の work 側（7cd5780..a014ce9）を取り込んだ。
+
+| 取り込んだもの | 中身 |
+| --- | --- |
+| terraform の provider を registry から取らない（74d9f88） | HCSEC-2026-64（HashiCorp の CI の侵害で署名・配布の認証情報が漏れた可能性）への対応。`~/.terraformrc` から `direct` を外し、各自の provider キャッシュを filesystem mirror として読む。キャッシュを mirror と `plugin_cache_dir` の両方にすると `init` が「to itself」で失敗するので、`plugin_cache_dir` を外し `env.sh` は `TF_PLUGIN_CACHE_DIR` を `unset` する。こちらには共有 mirror（`/opt/terraform/providers`）が無いので、その節は持ち込まない。`tf-cache-prune` はコメントだけの変更で、byte 単位で同じ |
+| tenv で terraform 本体を自動取得しない（8c9dfe6） | `TENV_AUTO_INSTALL=false`。`tenv-versions.txt` の見出しのコメントも揃えた |
+| lockFileMaintenance の作り直し（31e6b8f） | `rebaseWhen: behind-base-branch`。deps の PR がトップレベルを上げた後に、古い前提で解決した lockfile が残らないようにする |
+
+取り込まなかったもの: OSV の検査（7cd5780 ほか）と deps-review の変更（0e62331 / cc33fb0）は work の CI。lockFileMaintenance の `minimumReleaseAge: null`（b05861b）は、こちらが `minimumReleaseAge` を設定していないので要らない。`hashicorp/**` を上げない Renovate のルール（a014ce9）は、こちらの `aqua.yaml` に HashiCorp のパッケージが無いので要らない。依存の更新（71b12fc / 14f7627 / 6616a99 / 76e3dcb と pip-compile の作り直し）は Renovate がこちらで別に出す。
+
+同日、work の cde405d（共有ストアの terraform と provider の zip をリポジトリの SHA256 と照合する）を取り込んだ。上流の SHA256SUMS と署名は HCSEC-2026-64 で信じられなくなったため。
+
+| 取り込んだもの | 中身 |
+| --- | --- |
+| `21-shared-tenv.sh` の照合 | tenv をやめ、zip を取得して `tenv-versions.txt` の SHA256 と照合してから展開する。導入済みの版は取得しない。work は linux_amd64 だけだが、こちらは macOS（arm64 / amd64）と docker の通し検証（Linux の amd64 / arm64）で動くので、行を「`<版> <os>_<arch> <sha256>`」にした。キーは版の一覧だけから作るので、既存のマシンで共有側の作り直し（sudo）は起きない。共有 aqua への依存も無くなった |
+| 1.15.8 の値 | releases.hashicorp.com の SHA256SUMS から取った。darwin_arm64 は、検知前（2026-11-13）に入れた `/opt/tenv/Terraform/1.15.8/terraform` と zip の中身が byte 単位で一致することを確かめた。ほかの 3 つは確かめる手段が無かった |
+
+`26-shared-terraform-providers.sh` と `terraform-providers.txt`（provider の共有 mirror）は、こちらに無いので対象外。

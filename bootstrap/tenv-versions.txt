@@ -1,7 +1,15 @@
 # 共有 tenv ストア ($SHARED_ROOT/tenv, 通常 /opt/tenv) へ root が入れる Terraform の版。
-# bootstrap/21-shared-tenv.sh が読む。1 行 1 版、# 以降はコメント。
+# bootstrap/21-shared-tenv.sh が読む。1 行に「<version> <os>_<arch> <sha256>」、# 以降はコメント。
+# sha256 は terraform_<version>_<os>_<arch>.zip の SHA256。21 は zip をこの値と照合してから展開し、
+# 合わなければ入れない。版ごとに、使うプラットフォーム（macOS の arm64 / amd64、docker の通し検証の
+# Linux の amd64 / arm64）の行をそろえる。
 #
-# ここに無い版をプロジェクトが要求すると、各ユーザが TENV_AUTO_INSTALL で個別に
-# ダウンロードする（共有の恩恵が無く、初回に待たされる）。使っているプロジェクトの
-# required_version と揃えること。
-1.15.8
+# ここに無い版をプロジェクトが要求すると、TENV_AUTO_INSTALL=false のため各ユーザの
+# terraform はエラーで止まる。使っているプロジェクトの required_version と揃えること。
+#
+# 1.15.8 の値は releases.hashicorp.com の SHA256SUMS から取った（2026-12-08）。darwin_arm64 は、
+# HCSEC-2026-64 の検知前（2026-11-13）に入れた実体と zip の中身が一致することを確かめた。
+1.15.8 darwin_arm64 f210110c5698b94d803a7a63cdb0251b5455c150841478808e2bbb343f95ed68
+1.15.8 darwin_amd64 e2e812e783771159bf758fd4e55d6dc9bb08f63e2af2c63d212721807a02c5dc
+1.15.8 linux_amd64 d25ce7b6902013ad905db3d2eab0be4cd905887fe88b81a6171b8d5503c31f3d
+1.15.8 linux_arm64 8891e9dcedc9e3b8950bc6af9d4d8af1f4cfade3062f53b9dc403a89f6ce8c9c
