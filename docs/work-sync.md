@@ -226,3 +226,13 @@ work の `20` は、こちらの実装をそのまま持ち込むと、ユーザ
 ユーザ単位の fallback（`run_after_30` / `run_after_35`）は、版を `package.json` の `dependencies` と各 `requirements.in` のトップレベルの行から読む（`bootstrap/lib.sh` の `npm_pin_specs` / `uv_pin_specs`）。fallback なので推移的な依存は lockfile に従わない。
 
 取り込まなかったもの: `aws-exec` の更新（a6a5251 / 03775b8 / 237d164。こちらに `aws-exec` が無い）、Session Manager Plugin の dnf（1132d1d）、Windows のセットアップと `tunnel`（2c74f36）、deps-smoke / deps-review の CI（83cdcc7 / 99663ff / cf85e0a の CI 部分）、Renovate workflow のトークン（d074fb1）。どれも work 固有。
+
+2026-12-08 に、2026-12-04 以降の work 側（7cd5780..a014ce9）を取り込んだ。
+
+| 取り込んだもの | 中身 |
+| --- | --- |
+| terraform の provider を registry から取らない（74d9f88） | HCSEC-2026-64（HashiCorp の CI の侵害で署名・配布の認証情報が漏れた可能性）への対応。`~/.terraformrc` から `direct` を外し、各自の provider キャッシュを filesystem mirror として読む。キャッシュを mirror と `plugin_cache_dir` の両方にすると `init` が「to itself」で失敗するので、`plugin_cache_dir` を外し `env.sh` は `TF_PLUGIN_CACHE_DIR` を `unset` する。こちらには共有 mirror（`/opt/terraform/providers`）が無いので、その節は持ち込まない。`tf-cache-prune` はコメントだけの変更で、byte 単位で同じ |
+| tenv で terraform 本体を自動取得しない（8c9dfe6） | `TENV_AUTO_INSTALL=false`。`tenv-versions.txt` の見出しのコメントも揃えた |
+| lockFileMaintenance の作り直し（31e6b8f） | `rebaseWhen: behind-base-branch`。deps の PR がトップレベルを上げた後に、古い前提で解決した lockfile が残らないようにする |
+
+取り込まなかったもの: OSV の検査（7cd5780 ほか）と deps-review の変更（0e62331 / cc33fb0）は work の CI。lockFileMaintenance の `minimumReleaseAge: null`（b05861b）は、こちらが `minimumReleaseAge` を設定していないので要らない。`hashicorp/**` を上げない Renovate のルール（a014ce9）は、こちらの `aqua.yaml` に HashiCorp のパッケージが無いので要らない。依存の更新（71b12fc / 14f7627 / 6616a99 / 76e3dcb と pip-compile の作り直し）は Renovate がこちらで別に出す。

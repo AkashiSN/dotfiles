@@ -253,7 +253,7 @@ Terraform の版を、共有 aqua の `tenv` で入れて `/opt/tenv` に置く�
 
 - **導入**: root が、ルートへ移り、共有 aqua の `tenv`（`AQUA_BIN` と共有側の `AQUA_*`）を `TENV_ROOT=/opt/tenv` / `TENV_VALIDATION=sha` で `tenv terraform install <版>`。各版の `terraform` が実行できると確かめてからキーを書く。失敗したら（元から無かった版の dir を消し）ほかの版とキーはそのまま非 0 で終わる。共有 aqua がこのソースのピンと揃っていない（`config/aqua.yaml` が無い、または `20-shared-aqua.sh --check` が通らない。20 が失敗した回など）、または `tenv` が無いときは明確なメッセージで失敗する。
 - **GC**: 一覧に無い版を、動いていなければ消す（実行ファイルが版の下、パスに `/Terraform/<版>/` を含む、`ps` の引数に含む。macOS の `ps` は symlink 経由で起動したホームのパスを出すので、これで照合する）。動いていれば次回に回す。provider はユーザのキャッシュ（`~/.cache/terraform/plugin-cache`）から動くので対象外。
-- **ユーザ側**（`run_after_21-tenv-verify.sh.tmpl`、毎回実行。`.chezmoitemplates/tenv-link.sh`）: 揃っている間（`keys/21` と `/opt/tenv/Terraform` が在る）、`~/.tenv/Terraform/<版>/terraform` を共有の実体への symlink にする。版のディレクトリはユーザ所有のままで、tenv が書く `last-use.txt` はホーム側に残る。共有が覆う版でホームに実ファイルがあれば、動いていなければ symlink に替える（動いていれば次回）。共有が覆わない版は残す。揃っていない間は何もしない（従来どおり tenv が自分で取る）。`env.sh` の変更は無い。使い方は [terraform-cheatsheet.md](terraform-cheatsheet.md#共有-tenv-ストア)。
+- **ユーザ側**（`run_after_21-tenv-verify.sh.tmpl`、毎回実行。`.chezmoitemplates/tenv-link.sh`）: 揃っている間（`keys/21` と `/opt/tenv/Terraform` が在る）、`~/.tenv/Terraform/<版>/terraform` を共有の実体への symlink にする。版のディレクトリはユーザ所有のままで、tenv が書く `last-use.txt` はホーム側に残る。共有が覆う版でホームに実ファイルがあれば、動いていなければ symlink に替える（動いていれば次回）。共有が覆わない版は残す。揃っていない間は何もしない（`TENV_AUTO_INSTALL=false` なので、ホームに無い版は tenv も取らない。[terraform-cheatsheet.md](terraform-cheatsheet.md#provider-の取得元)）。`env.sh` の変更は無い。使い方は [terraform-cheatsheet.md](terraform-cheatsheet.md#共有-tenv-ストア)。
 
 手で確かめる・やり直す:
 

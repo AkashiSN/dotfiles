@@ -11,7 +11,7 @@ zsh 設定（`dot_zshrc` / `dot_zshenv.tmpl` / `dot_config/shell/`）のエイ�
 - npm の CLI（difit / cline）: 共有側が揃っている（`/opt/npm-global/current/bin` と `/opt/dotfiles-shared/keys/23` が在る）ときだけ、`env.sh` が `/opt/npm-global/current/bin` を `~/.local/bin` の**後ろ**に足す。判定は実行時の `[ -d ]` / `[ -f ]` だけ。詳細は [shared-store-cheatsheet.md](shared-store-cheatsheet.md#npm-の-clibootstrap23-shared-npmsh)
 - macOS のパッケージ: Apple Silicon は **Homebrew**、Intel Mac は **MacPorts**（[macOS のパッケージ管理](#macos-のパッケージ管理)）
 - Rust: 共有側が揃っている（`/opt/rustup/toolchains` と `/opt/cargo/bin/cargo` と `/opt/dotfiles-shared/keys/25` が在る）ときは、`env.sh` が `RUSTUP_HOME=/opt/rustup`（読み取り専用）にして、`/opt/cargo/bin` を `$CARGO_HOME/bin` の**後ろ**に足す。`CARGO_HOME`（=`~/.local/share/cargo`）はユーザごとのままなので `cargo install` は各自のホームに入る。判定は実行時の `[ -d ]` / `[ -x ]` / `[ -f ]` だけ。揃っていない間は `rustup`（aqua 管理）で各ユーザの `RUSTUP_HOME`（=`~/.local/share/rustup`）に入れる。実体は `run_after_32-rust-default` が用意する（下の「Rust の共有 toolchain」）
-- Terraform: `TF_PLUGIN_CACHE_DIR`（=`~/.cache/terraform/plugin-cache`）を `dot_config/shell/env.sh.tmpl` で設定し、provider をプロジェクト間で共有。詳細は [terraform-cheatsheet.md](terraform-cheatsheet.md)
+- Terraform: `dot_config/shell/env.sh.tmpl` は `TF_PLUGIN_CACHE_DIR` を `unset` する（provider キャッシュは `~/.terraformrc` が filesystem mirror として読む）。詳細は [terraform-cheatsheet.md](terraform-cheatsheet.md#provider-の取得元)
 - 構成: 環境変数と alias は zsh・bash 共通の `~/.config/shell/{env,aliases}.sh`（[シェルの役割分担](#シェルの役割分担)）。`dot_zshrc` はローダーで、対話専用の実体は `~/.config/zsh/rc.d/*.zsh`（`00-options` / `10-path` / `20-completion` / `25-ssh-agent` / `30-plugins` / `40-tools` / `50-functions` / `60-aliases` / `70-keybindings`）を番号順に zcompile + source
 
 > 表記: `C-]` = Ctrl+]、`S-...` = Shift。エイリアス/関数の一部は対応ツール（terraform/kubectl 等）が
@@ -722,7 +722,7 @@ Claude が bash の手癖でコマンドを書き、それが zsh で実行さ�
 | `starship` | プロンプト |
 | `direnv` | ディレクトリ単位の環境変数 |
 | `fnm` | Node バージョン管理（`--use-on-cd`、nvim/mason が node を発見できるよう初期化） |
-| `tenv` | Terraform/OpenTofu バージョン管理（自動インストール有効） |
+| `tenv` | Terraform/OpenTofu バージョン管理（`TENV_AUTO_INSTALL=false`。無い版は取得しない） |
 | gcloud / aws / kubectl | 各 CLI の補完 |
 | gh / uv / rg / fd / fnm / aqua / starship / tenv | zsh ネイティブ補完。aqua 更新時に chezmoi が `~/.local/share/zsh/site-functions/_<name>` を生成 |
 

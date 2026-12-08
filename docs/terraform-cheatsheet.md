@@ -1,6 +1,6 @@
 # Terraform チートシート
 
-`tenv` によるバージョン管理、provider のダウンロードキャッシュ、`tflint` による lint について。
+`tenv` によるバージョン管理、provider の取得元とキャッシュ、`tflint` による lint について。
 
 対象ファイル: `dot_terraformrc.tmpl` / `dot_config/shell/env.sh.tmpl` /
 `.chezmoiscripts/run_onchange_after_36-terraform-plugin-cache.sh.tmpl` /
@@ -9,41 +9,50 @@
 `dot_local/bin/executable_tf-cache-prune` / `dot_config/zsh/rc.d/40-tools.zsh` /
 `dot_config/aquaproj-aqua/aqua.yaml`
 
-## provider キャッシュ
+## provider の取得元
 
-`terraform init` は既定でプロジェクトごとに provider をダウンロードし、
-`.terraform/providers/` へ展開する。同じ provider を使うプロジェクトが増えるほど
-ダウンロードと容量が重複するため、ユーザー共通のキャッシュを 1 か所に置く。
+`terraform init` は provider を **registry から取らない**。`~/.terraformrc`（`dot_terraformrc.tmpl`）の
+`provider_installation` は `direct` を持たず、手元の provider キャッシュだけを filesystem mirror として読む。
+
+```hcl
+provider_installation {
+  filesystem_mirror {
+    path    = "~/.cache/terraform/plugin-cache"   # 実際は ${XDG_CACHE_HOME:-$HOME/.cache} を展開した絶対パス
+    include = ["registry.terraform.io/*/*"]
+  }
+}
+```
+
+HashiCorp の CI が侵害され、ビルド・署名・配布に使う認証情報が漏れた可能性がある
+（[HCSEC-2026-64](https://discuss.hashicorp.com/t/hcsec-2026-64-security-update-regarding-hashicorp-ci-systems/78844)、
+2026-12-05 検知）。registry の provider は正規の署名が付いていても安全とは言えないので、
+新しい provider・バージョンを手元へ入れる経路を塞いでいる。terraform 本体も同じ理由で取得しない
+（下の「バージョン管理（tenv）」）。
+
+- **キャッシュに無い provider・バージョンは `init` が失敗する**（`was not found in any of the search locations`）。
+  registry から取り直す手段は用意していない。必要になったら、この方針を見直してから入れる
+- 入れた provider は `.terraform.lock.hcl` のチェックサムと照合され、合わなければ `init` が失敗する
+- `init` はキャッシュへ書き込まない。プロジェクトの `.terraform/providers/` からキャッシュの
+  実体へ symlink が張られる（表示は `Installed hashicorp/aws v6.74.0 (unauthenticated)`）
+- `terraform providers lock` と `tfupdate lock` はこの設定に関係なく registry から取るので、使わない
+- `tf-cache-prune` で消したバージョンは取り直せない。消す前に、使っているプロジェクトが無いか確かめる
+
+### キャッシュを plugin_cache_dir にしない
+
+キャッシュを filesystem mirror として読むため、`plugin_cache_dir` と `TF_PLUGIN_CACHE_DIR` は
+設定しない。同じディレクトリを両方に指定すると、`init` が
+`cannot install existing provider directory ... to itself` で失敗する。`env.sh`（`dot_config/shell/env.sh.tmpl`）は
+親プロセスから引き継いだ `TF_PLUGIN_CACHE_DIR` も `unset` する。シェルを開き直していない端末で同じエラーが出たら
+`unset TF_PLUGIN_CACHE_DIR` する。
+
+キャッシュの中身は、この設定にする前の `init` が registry から取ったものである。
 
 ```
 ${XDG_CACHE_HOME:-$HOME/.cache}/terraform/plugin-cache
 ```
 
-キャッシュに存在する provider は再ダウンロードされず、可能な場合は
-プロジェクト側の `.terraform/providers/` から **symlink** が張られる（実体は 1 つだけ）。
-
-### 設定は 2 か所
-
-| 場所 | 設定 | 効く範囲 |
-| --- | --- | --- |
-| `~/.terraformrc`（`dot_terraformrc.tmpl`） | `plugin_cache_dir` | terraform 本体が読むので、zsh を経由しない実行でも効く |
-| `~/.config/shell/env.sh`（`dot_config/shell/env.sh.tmpl`） | `TF_PLUGIN_CACHE_DIR` | zsh / bash を起点とする全プロセス（非インタラクティブ含む。`.zshenv` と `.bashrc` がここを source する） |
-
-両方に同じパスを書いている。**環境変数のほうが CLI 設定ファイルより優先される**ため、
-仮に食い違っても環境変数側の値が使われる。
-
-### ディレクトリは事前に作る
-
-terraform はキャッシュディレクトリを自分では作らず、存在しないと
-`Invalid plugin cache directory` で `init` が失敗する。
-`chezmoi apply` 時に `run_onchange_after_36-terraform-plugin-cache.sh.tmpl` が `mkdir -p` する。
-
-### 依存ロックファイルとの関係
-
-terraform はロックファイル（`.terraform.lock.hcl`）のチェックサムと一致する
-キャッシュのみを使うので、キャッシュを有効にしてもロックファイルの整合性は保たれる。
-`plugin_cache_may_break_dependency_lock_file` は公式が「例外的な状況専用・将来のバージョンでは
-無視される」としているため設定していない。
+ディレクトリが無いと `init` が失敗するので、`chezmoi apply` 時に
+`run_onchange_after_36-terraform-plugin-cache.sh.tmpl` が `mkdir -p` する。
 
 ## tf-cache-prune
 
@@ -91,15 +100,15 @@ registry.terraform.io/hashicorp/aws
 - 新旧の比較は `sort -V`（辞書順ではないので `5.9.0 < 5.20.0 < 5.31.0` が正しく並ぶ）。
 - 削除で空になった `<name>` / `<namespace>` / `<host>` の階層も畳む。
 - **削除するとリンク切れが起きる。** キャッシュは symlink の実体側なので、消した provider を
-  使っていたプロジェクトは `.terraform/providers/` が壊れる。そのプロジェクトで
-  `terraform init` をやり直せば復旧する。
+  使っていたプロジェクトは `.terraform/providers/` が壊れる。registry から取らない設定なので
+  （「provider の取得元」）、`terraform init` をやり直しても消した版は戻らない。
 
 ## バージョン管理（tenv）
 
 | 変数 / コマンド | 役割 |
 | --- | --- |
 | `tenv` | Terraform / OpenTofu のバージョン管理（aqua 管理パッケージ） |
-| `TENV_AUTO_INSTALL=true` | 必要なバージョンを自動インストール（`40-tools.zsh`） |
+| `TENV_AUTO_INSTALL=false` | 無いバージョンを自動で取得しない（`40-tools.zsh`。「provider の取得元」と同じ理由） |
 | `TENV_VALIDATION=sha` | ダウンロードを SHA で検証（`40-tools.zsh`） |
 
 ### 共有 tenv ストア
@@ -108,8 +117,10 @@ terraform の実体は aqua ではなく tenv が取得する（aqua が配る�
 `releases.hashicorp.com` から個別に取得して待たされる。terraform は Tab 補完でも起動されるので、補完のたびに待つこともある。
 そこで、よく使う版は root が共有に置く（[shared-store-cheatsheet.md](shared-store-cheatsheet.md#terraform-の版bootstrap21-shared-tenvsh)）。
 
-- 版の一覧は `bootstrap/tenv-versions.txt`（1 行 1 版）。ここに無い版をプロジェクトが要求したときは、従来どおり tenv が
-  ユーザ単位で取得する（`~/.tenv`）。プロジェクトの `required_version` を増やしたら、この一覧に足す。
+- 版の一覧は `bootstrap/tenv-versions.txt`（1 行 1 版）。**共有ストアにも `~/.tenv` にも無い版は使えない。**
+  `TENV_AUTO_INSTALL=false` なので tenv は取得せずにエラーで止まる。terraform 本体も HashiCorp の配布物なので、
+  「provider の取得元」と同じ理由で新しい版を入れない。`bootstrap/21-shared-tenv.sh` も `releases.hashicorp.com`
+  から取るので、この方針のあいだは一覧の版を変えない。
 - ユーザ側は `run_after_21-tenv-verify.sh.tmpl`（毎回実行）。共有側が揃っている（`/opt/dotfiles-shared/keys/21` と `/opt/tenv/Terraform` が在る）間、
   `~/.tenv/Terraform/<版>/terraform` を共有の実体への symlink にする。版のディレクトリはユーザ所有のままなので、tenv が書く
   `last-use.txt` はホーム側に落ち、読み取り専用の共有側への書込警告は出ない。
@@ -153,11 +164,11 @@ terraform の実体は aqua ではなく tenv が取得する（aqua が配る�
 
 | 症状 | 対処 |
 | --- | --- |
-| `terraform` が返ってこない（`terraform version` でも／Tab を押すと固まる） | `TENV_AUTO_INSTALL=true` なので、未導入バージョンを tenv が黙ってダウンロード中。**terraform は Tab 補完でも起動される**（`40-tools.zsh` の `complete -o nospace -C terraform`）ので補完のたびに待たされる。`tenv tf list` で手元の版を確認し、`tenv tf install <ver>` で先に入れておく |
-| `Invalid plugin cache directory` | キャッシュディレクトリが無い。`chezmoi apply` するか `mkdir -p "$TF_PLUGIN_CACHE_DIR"` |
-| `.terraform/providers` のリンク切れ | `tf-cache-prune` で消した後に起きる。該当プロジェクトで `terraform init` |
-| キャッシュが効いていない | `echo $TF_PLUGIN_CACHE_DIR` を確認。空なら `env.sh` が読まれていない（新しいシェルを開く） |
-| キャッシュを一時的に無効化したい | `TF_PLUGIN_CACHE_DIR= terraform init`（その実行だけ空にする） |
+| tenv が版が無いと言って止まる | `TENV_AUTO_INSTALL=false` なので取得しない（「provider の取得元」）。`tenv tf list` で手元の版を確認し、プロジェクトの `required_version` を手元の版に合わせる |
+| `Failed to query available provider packages ... plugin-cache` | キャッシュのディレクトリが無い。`chezmoi apply` するか `mkdir -p ~/.cache/terraform/plugin-cache` |
+| `was not found in any of the search locations` | キャッシュに無い provider・バージョン。registry からは取らない（「provider の取得元」） |
+| `cannot install existing provider directory ... to itself` | `TF_PLUGIN_CACHE_DIR` が残っている。`unset TF_PLUGIN_CACHE_DIR` するか、新しいシェルを開く |
+| `.terraform/providers` のリンク切れ | `tf-cache-prune` で消した後に起きる。消した版は取り直せないので、キャッシュにある版へ `.terraform.lock.hcl` を合わせて `terraform init` |
 
 ## 関連
 

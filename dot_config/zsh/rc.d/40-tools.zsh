@@ -23,8 +23,10 @@ if command -v aws_completer &> /dev/null ;then
 fi
 
 # tenv（補完は site-functions に事前生成。ここでは env のみ）
+# terraform 本体は自動で取得しない。共有ストア（/opt/tenv）と各自の ~/.tenv にある
+# バージョンだけを使う。方針は docs/terraform-cheatsheet.md の「provider の取得元」。
 if command -v tenv &> /dev/null ;then
-  export TENV_AUTO_INSTALL=true
+  export TENV_AUTO_INSTALL=false
   export TENV_VALIDATION=sha
 fi
 

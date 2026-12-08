@@ -17,14 +17,14 @@
 #   tf-cache-prune --all -y       # キャッシュを丸ごと空にする
 #
 # 前提:
-#   - キャッシュ先は TF_PLUGIN_CACHE_DIR（~/.config/shell/env.sh で設定）。未設定なら
+#   - キャッシュ先は TF_PLUGIN_CACHE_DIR。未設定（既定）なら
 #     ${XDG_CACHE_HOME:-$HOME/.cache}/terraform/plugin-cache を見る。
 #   - terraform はキャッシュに置いた provider を自分では削除しないため、
 #     容量の管理はこのスクリプトで行う。
 #   - バージョンの新旧比較は `sort -V`（辞書順ではなくバージョン順）。
 #
 # 関連:
-#   - ~/.terraformrc            : plugin_cache_dir の宣言（chezmoi: dot_terraformrc.tmpl）
+#   - ~/.terraformrc            : キャッシュを filesystem_mirror として読む宣言（chezmoi: dot_terraformrc.tmpl）
 #   - docs/terraform-cheatsheet.md
 
 set -euo pipefail

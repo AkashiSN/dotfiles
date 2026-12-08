@@ -1,9 +1,17 @@
 {{- $cacheHome := env "XDG_CACHE_HOME" | default (printf "%s/.cache" .chezmoi.homeDir) -}}
 # terraform CLI 設定。
 
-# provider をユーザー共通のキャッシュに置き、プロジェクトごとの再ダウンロードと
-# 重複配置を避ける。同じパスを .zshenv の TF_PLUGIN_CACHE_DIR でも指定しており、
-# 環境変数が設定されていればそちらが優先される。
-# このディレクトリは terraform 自身では作られないため、
-# .chezmoiscripts/run_onchange_after_36-terraform-plugin-cache.sh.tmpl が用意する。
-plugin_cache_dir = "{{ $cacheHome }}/terraform/plugin-cache"
+# provider は registry から取らない(direct を持たない)。手元の provider キャッシュだけを
+# filesystem mirror として読み、そこに無い provider・バージョンは init が失敗する。
+# 方針は docs/terraform-cheatsheet.md の「provider の取得元」。
+#
+# 同じディレクトリを plugin_cache_dir にも指定すると init が
+# 「cannot install existing provider directory ... to itself」で失敗するため、
+# plugin_cache_dir と TF_PLUGIN_CACHE_DIR は設定しない。
+# キャッシュのディレクトリは .chezmoiscripts/run_onchange_after_36-terraform-plugin-cache.sh.tmpl が用意する。
+provider_installation {
+  filesystem_mirror {
+    path    = "{{ $cacheHome }}/terraform/plugin-cache"
+    include = ["registry.terraform.io/*/*"]
+  }
+}
