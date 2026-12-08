@@ -119,8 +119,12 @@ terraform の実体は aqua ではなく tenv が取得する（aqua が配る�
 
 - 版の一覧は `bootstrap/tenv-versions.txt`（1 行 1 版）。**共有ストアにも `~/.tenv` にも無い版は使えない。**
   `TENV_AUTO_INSTALL=false` なので tenv は取得せずにエラーで止まる。terraform 本体も HashiCorp の配布物なので、
-  「provider の取得元」と同じ理由で新しい版を入れない。`bootstrap/21-shared-tenv.sh` も `releases.hashicorp.com`
-  から取るので、この方針のあいだは一覧の版を変えない。
+  「provider の取得元」と同じ理由で新しい版を入れない。
+- **共有ストアの terraform は、`bootstrap/tenv-versions.txt` の SHA256 と照合したものだけ。**
+  `bootstrap/21-shared-tenv.sh` は tenv を使わずに zip を `releases.hashicorp.com` から取り、その値と照合してから
+  展開する。値は版ごと・プラットフォームごと（darwin_arm64 / darwin_amd64 / linux_amd64 / linux_arm64）に書く。
+  導入済みの版は取得しない。取るのは一覧に新しく足した版と、まだ共有ストアが無いマシンだけなので、
+  この方針のあいだは一覧に版を足さない。
 - ユーザ側は `run_after_21-tenv-verify.sh.tmpl`（毎回実行）。共有側が揃っている（`/opt/dotfiles-shared/keys/21` と `/opt/tenv/Terraform` が在る）間、
   `~/.tenv/Terraform/<版>/terraform` を共有の実体への symlink にする。版のディレクトリはユーザ所有のままなので、tenv が書く
   `last-use.txt` はホーム側に落ち、読み取り専用の共有側への書込警告は出ない。
