@@ -20,7 +20,7 @@
 
 agmsg の PR は、版と commit の両方が変わっているか確かめてからマージする（`bootstrap/22-shared-agmsg.sh` は、取得した tag の commit が `AGMSG_COMMIT` と違えば置かないので、片方だけ上がると共有側の更新が失敗する）。digest が更新されなかったときは、`curl -s https://api.github.com/repos/fujibee/agmsg/git/refs/tags/v<ver>` の `object.sha` を手で書く（注釈付きタグなら `git/tags/<sha>` の `object.sha`）。
 
-npm と uv の lockfile は、推移的な依存も週 1 回（新しい PR と同じ月曜 0〜8 時台）の **lockFileMaintenance** の PR で新しい版へ上げる（`deps` とは別の PR）。推移的な依存にもリリースから 3 日待つ判定をかける。npm は `bootstrap/npm/.npmrc` の `min-release-age=3`、uv は `requirements.txt` のヘッダの `--exclude-newer=P3D` で行う（どちらも lockfile を作り直すときだけ効く。共有ストアは lockfile どおりに入れる）。`.npmrc` は lockfile と同じディレクトリに置く（Renovate は lockfile の隣の `.npmrc` だけを lockfile の生成に使う）。
+npm と uv の lockfile は、推移的な依存も週 1 回（新しい PR と同じ月曜 0〜8 時台）の **lockFileMaintenance** の PR で新しい版へ上げる（`deps` とは別の PR）。ほかの PR は衝突したときだけ rebase するが、lockFileMaintenance の PR は main が進むたびに作り直す（`rebaseWhen: behind-base-branch`）。deps の PR がトップレベルの版を上げた後も、行が重ならなければ GitHub は衝突と出さないので、古いトップレベルを前提に解決した lockfile がそのまま残らないようにするため。推移的な依存にもリリースから 3 日待つ判定をかける。npm は `bootstrap/npm/.npmrc` の `min-release-age=3`、uv は `requirements.txt` のヘッダの `--exclude-newer=P3D` で行う（どちらも lockfile を作り直すときだけ効く。共有ストアは lockfile どおりに入れる）。`.npmrc` は lockfile と同じディレクトリに置く（Renovate は lockfile の隣の `.npmrc` だけを lockfile の生成に使う）。
 
 npm / uv の CLI を足すときは、`bootstrap/npm/README.md` / `bootstrap/uv/README.md` の手順で lockfile を作り直してコミットする。
 

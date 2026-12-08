@@ -16,9 +16,10 @@
     "managerFilePatterns": ["/^bootstrap/uv/[^/]+/requirements\\.txt$/"]
   },
   "lockFileMaintenance": {
-    "description": "npm と uv の lockfile の推移的な依存も、新しい PR と同じ時間帯に週 1 回上げる",
+    "description": "npm と uv の lockfile の推移的な依存も、新しい PR と同じ時間帯に週 1 回上げる。main が進むたびに作り直し、deps の PR が上げたトップレベルの版を前提にした lockfile にする（行が重ならず衝突と出ないときも）",
     "enabled": true,
-    "schedule": ["* 0-8 * * 1"]
+    "schedule": ["* 0-8 * * 1"],
+    "rebaseWhen": "behind-base-branch"
   },
   "customDatasources": {
     "kiro": {
