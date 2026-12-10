@@ -97,3 +97,7 @@ packages:
     registry: local
   - name: simulot/immich-go@v0.32.0 # immich サーバへの写真アップロード / takeout 移行
     registry: local
+  # spindle の Mac 用 CLI（CD の取り込みと送信の画面）。配布は Apple Silicon の macOS だけ。
+  # 取り込みに使う cd-paranoia / flac は Homebrew（10-install-packages）で入れる。
+  - name: AkashiSN/spindle@v0.10.0
+    registry: local
