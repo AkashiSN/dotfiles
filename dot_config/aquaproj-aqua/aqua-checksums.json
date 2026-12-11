@@ -1,8 +1,8 @@
 {
   "checksums": [
     {
-      "id": "github_release/github.com/AkashiSN/spindle/v0.10.0/spindle-agent-v0.10.0-aarch64-apple-darwin.tar.gz",
-      "checksum": "0F05F772625E3AF19860A364A0FD221224BC355CED9BEFCD3B40F5083D2C1DC9",
+      "id": "github_release/github.com/AkashiSN/spindle/v0.11.0/spindle-agent-v0.11.0-aarch64-apple-darwin.tar.gz",
+      "checksum": "2815E8AF3B64D4DC12138C3619C3B6E67F289F665EBEA3680D5A28C503BB4C1E",
       "algorithm": "sha256"
     },
     {

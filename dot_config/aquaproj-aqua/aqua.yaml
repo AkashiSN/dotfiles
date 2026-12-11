@@ -99,5 +99,5 @@ packages:
     registry: local
   # spindle の Mac 用 CLI（CD の取り込みと送信の画面）。配布は Apple Silicon の macOS だけ。
   # 取り込みに使う cd-paranoia / flac は Homebrew（10-install-packages）で入れる。
-  - name: AkashiSN/spindle@v0.10.0
+  - name: AkashiSN/spindle@v0.11.0
     registry: local
