@@ -26,8 +26,10 @@
 
 仕上がりサイズは TrimBox から取る。TrimBox が無ければ CropBox を仕上がりとみなす。`--trim A5` を付けると、
 各ページの中央を A5（見開きは A5 2 枚分）で切り取って仕上がりにする（拡縮しない）。Canva の「トリムマークと
-塗り足し」付きの書き出しは TrimBox を持たず、仕上がりの四辺に塗り足しとトンボの余白を均等に足したページなので、
-`--trim` で中央を切ると仕上がり線に重なる。
+塗り足し」付きの書き出しは、仕上がりの四辺に塗り足しとトンボの余白を均等に足したページなので、`--trim` で
+中央を切ると仕上がり線に重なる。フラット化ありの書き出しは TrimBox を持たない。フラット化なしの書き出しは
+TrimBox と BleedBox を持つが TrimBox が仕上がりより少し狭いので、`--trim` は CropBox の範囲まで広げ、広げた
+ページは元の BleedBox を外して塗り足しを CropBox までの絵柄から取る。
 
 塗り足しは、元の PDF の仕上がりの外にある絵柄（BleedBox、無ければ MediaBox まで）をそのまま使う。絵柄を
 作り足すことはしない。塗り足しを付ける出力で、仕上がりの外の絵柄が `--bleed` の幅に足りないページがあれば、
@@ -131,33 +133,47 @@ def trim_and_bleed(page: PageObject, trim: Trim | None = None) -> tuple[Trim, fl
     return (x0, y0, x1, y1), bleed
 
 
-def set_trim(pages: list[PageObject], size: tuple[float, float]) -> list[str]:
+def set_trim(pages: list[PageObject], size: tuple[float, float]) -> tuple[list[str], list[int]]:
     """各ページの TrimBox を、今の仕上がり枠の中央で size（pt の幅, 高さ）にする.
 
     拡縮はせず、はみ出す分を四辺から均等に落とす（落とした外側は塗り足しの扱いになる）。幅が size の
-    1.5 倍を超えるページは見開きとみなし、幅を size の 2 倍にする。ページが仕上がりより小さい辺は今の枠の
+    1.5 倍を超えるページは見開きとみなし、幅を size の 2 倍にする。
+
+    今の TrimBox が size より小さければ、CropBox の範囲まで広げる（Canva のフラット化なしの書き出しは、
+    TrimBox が A5 より 0.1mm ほど狭く、その外に塗り足しの絵柄がある）。広げたページの元の BleedBox は
+    元の仕上がりに対する塗り足しなので外し、塗り足しは CropBox までの絵柄から取る。CropBox より小さい辺は CropBox の
     ままにする（枠を広げると絵柄の無い白が仕上がりに入る）。
-    戻り値は、小さくて揃えられなかったページの警告文。
+    戻り値は、小さくて揃えられなかったページの警告文と、TrimBox より広げたページ番号（1 始まり）。
     """
     w, h = size
     warnings: list[str] = []
+    widened: list[int] = []
     for no, page in enumerate(pages, 1):
         if page.rotation:
             page.transfer_rotation_to_content()
         x0, y0, x1, y1 = page_trim(page)
+        crop = page.cropbox
+        px0, py0, px1, py1 = (float(v) for v in (crop.left, crop.bottom, crop.right, crop.top))
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         want_w = 2 * w if x1 - x0 > 1.5 * w else w
-        half_w = min(want_w, x1 - x0) / 2
-        half_h = min(h, y1 - y0) / 2
+        room_w = 2 * min(cx - px0, px1 - cx)
+        room_h = 2 * min(cy - py0, py1 - cy)
+        half_w = min(want_w, room_w) / 2
+        half_h = min(h, room_h) / 2
         short = [
             f"{name} {have / MM:.2f}mm"
-            for name, have, want in (("幅", x1 - x0, want_w), ("高さ", y1 - y0, h))
+            for name, have, want in (("幅", room_w, want_w), ("高さ", room_h, h))
             if want - have > 0.01
         ]
         if short:
             warnings.append(f"注意: {no} ページ目は仕上がりより小さい（{'、'.join(short)}）。その辺は元の大きさのまま")
+        if 2 * half_w - (x1 - x0) > 0.01 or 2 * half_h - (y1 - y0) > 0.01:
+            widened.append(no)
+            for name in ("/BleedBox", "/ArtBox"):
+                if box_has(page, name):
+                    del page[NameObject(name)]
         page.trimbox = RectangleObject([cx - half_w, cy - half_h, cx + half_w, cy + half_h])
-    return warnings
+    return warnings, widened
 
 
 def split_spreads(pages: list[PageObject], right_binding: bool) -> tuple[list[Item], list[int]]:
@@ -472,8 +488,14 @@ def main() -> None:
     # 回転の正規化で元ページの内容を書き換えるので、writer に属したページとして読む
     source_pages = list(PdfWriter(clone_from=src).pages)
     if args.trim is not None:
-        for warning in set_trim(source_pages, args.trim):
+        warnings, widened = set_trim(source_pages, args.trim)
+        for warning in warnings:
             print(warning, file=sys.stderr)
+        if widened:
+            print(
+                f"元の TrimBox より広げて仕上がりサイズにした: {', '.join(map(str, widened))} ページ目（元 PDF）",
+                file=sys.stderr,
+            )
     if args.split:
         pages, spreads = split_spreads(source_pages, args.right_binding)
         if spreads:
