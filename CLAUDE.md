@@ -53,6 +53,7 @@
 | `dot_local/bin/executable_dji_workflow.py` | `docs/dji-cheatsheet.md` |
 | `dot_local/bin/executable_pdf-booklet.py` / `private_dot_claude/skills/canva-booklet/SKILL.md` | `docs/pdf-booklet-cheatsheet.md` |
 | `dot_local/bin/executable_sd-archive` / `executable_organize-media` / `dot_local/libexec/sd-archive/block-automount.swift` / `.chezmoiscripts/run_onchange_after_51-sd-archive-build.sh.tmpl` / `run_onchange_before_10-install-packages.sh.tmpl`（ddrescue / exiftool） | `docs/sd-archive-cheatsheet.md` |
+| `dot_local/bin/executable_dvd-video` / `run_onchange_before_10-install-packages.sh.tmpl`（dvdauthor） | `docs/dvd-cheatsheet.md` |
 | `dot_local/bin/executable_immich-export` | `docs/immich-export-cheatsheet.md` |
 | `dot_terraformrc.tmpl` / `dot_local/bin/executable_tf-cache-prune` / `.chezmoiscripts/run_onchange_after_36-terraform-plugin-cache.sh.tmpl` / `.chezmoiscripts/run_after_21-tenv-verify.sh.tmpl` / `.chezmoitemplates/tenv-link.sh` / `bootstrap/21-shared-tenv.sh` / `bootstrap/tenv-versions.txt` / `dot_config/aquaproj-aqua/aqua.yaml`（tflint） | `docs/terraform-cheatsheet.md` |
 | `dot_config/uv/dot_python-version` / `dot_local/bin/executable_uv-cache-prune` / `.chezmoiscripts/run_after_35-uv-tools.sh.tmpl` / `.chezmoitemplates/uv-cleanup.sh` / `bootstrap/24-shared-uv.sh` / `bootstrap/uv/**` | `docs/uv-cheatsheet.md`（共有側の構成は `docs/shared-store-cheatsheet.md` も） |
