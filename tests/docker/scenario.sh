@@ -150,7 +150,7 @@ run_e2e() {
 	check "S1: /opt/aquaproj-aqua は root 所有" [ "$(stat -c %U /opt/aquaproj-aqua)" = root ]
 	check "S1: alice の jq は 1.8.0" [ "$(user_jq alice)" = jq-1.8.0 ]
 	local k
-	for k in 20 21 22 23 24 25; do
+	for k in 20 21 22 23 25 26; do
 		check "S1: keys/$k がある" [ -f "/opt/dotfiles-shared/keys/$k" ]
 	done
 	echo "  alice の which: $(as alice zsh -c 'which -a jq difit uv cargo terraform 2>&1' | tr '\n' ' ')"

@@ -1,7 +1,7 @@
 {{- if or (eq .chezmoi.os "darwin") (eq .chezmoi.os "linux") -}}
 #!/usr/bin/env bash
 # 既定の Python と uv で入れる CLI（ansible / graphify）を、このユーザで使える状態にする。
-# - 共有側が揃っている間: 実体は root が /opt/uv に置く（bootstrap/24-shared-uv.sh。Python の版は
+# - 共有側が揃っている間: 実体は root が /opt/uv に置く（bootstrap/26-shared-uv.sh。Python の版は
 #   dot_config/uv/dot_python-version、ツールの版は bootstrap/uv/<tool>/ の lockfile で固定）。PATH は ~/.config/shell/env.sh が通す。
 #   ここでは取得せず、ホームに残った uv の Python と、共有へ移したツールを消すだけを行う
 #   （.chezmoitemplates/uv-cleanup.sh）。ユーザが自分で入れたツールは残す。
@@ -21,7 +21,7 @@ DOTFILES_SRC={{ .chezmoi.sourceDir | quote }}
 step "既定の Python と uv の CLI を確認中"
 
 SHARED_UV=/opt/uv
-SHARED_UV_KEY=/opt/dotfiles-shared/keys/24
+SHARED_UV_KEY=/opt/dotfiles-shared/keys/26
 
 # Python の版の宣言は dot_config/uv/dot_python-version 1 か所だけにして、展開時に埋め込む。
 py_version={{ include "dot_config/uv/dot_python-version" | trim | quote }}

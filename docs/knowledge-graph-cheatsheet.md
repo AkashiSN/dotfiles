@@ -186,7 +186,7 @@ MCP が使えない場面（別のエージェント、シェルから直接）�
 ### 導入（chezmoi）
 
 - 実体（`graphifyy[sql,terraform]`）は uv で入る。共有側が揃っていれば root が `/opt/uv` に置き
-  （`bootstrap/24-shared-uv.sh`。版は `bootstrap/uv/graphifyy/requirements.in` と、推移的な依存まで固定した lockfile。Renovate が上げる）、揃っていなければ
+  （`bootstrap/26-shared-uv.sh`。版は `bootstrap/uv/graphifyy/requirements.in` と、推移的な依存まで固定した lockfile。Renovate が上げる）、揃っていなければ
   `run_after_35-uv-tools.sh.tmpl` がユーザ単位で入れる（[uv-cheatsheet.md](uv-cheatsheet.md)）。
   PyPI 上のパッケージ名は **graphifyy**、コマンド名は `graphify`。
 - `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl` の末尾は取得せず、`graphify install` による

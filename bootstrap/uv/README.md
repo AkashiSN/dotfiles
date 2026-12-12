@@ -1,6 +1,6 @@
 # uv の CLI（共有ストアの uv）
 
-root が `bootstrap/24-shared-uv.sh` で `$SHARED_ROOT/uv/<key>/tools/<tool>` に入れる Python 製の CLI。ツールごとに 1 ディレクトリで、次の 2 つを置く。
+root が `bootstrap/26-shared-uv.sh` で `$SHARED_ROOT/uv/<key>/tools/<tool>` に入れる Python 製の CLI。ツールごとに 1 ディレクトリで、次の 2 つを置く。
 
 - `requirements.in`: トップレベルのパッケージを 1 行（extras 込み、版は `==` で固定）。用途の説明はここのコメントに書く
 - `requirements.txt`: 推移的な依存までハッシュ付きで固定した lockfile。`requirements.in` から作る

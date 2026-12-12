@@ -1,4 +1,4 @@
-"""bootstrap/24-shared-uv.sh が使う、uv のツールの venv まわりの小道具。
+"""bootstrap/26-shared-uv.sh が使う、uv のツールの venv まわりの小道具。
 
   python3 -I lib.py name <requirements.in>     トップレベルのパッケージの正規化名を出す
   python3 -I lib.py console-scripts <venv> <requirements.in>   そのツールのコマンド名を 1 行 1 つ出す

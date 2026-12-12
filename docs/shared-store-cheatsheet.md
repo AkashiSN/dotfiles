@@ -65,10 +65,11 @@ sudo bash bootstrap/run-all.sh                 # 食い違うステップだけ�
 - 引数 `--check`: root なしで、共有側が `DOTFILES_SRC` のピンと一致すれば 0、食い違えば 1。何も書かない。
 - 引数なし: root で共有側を揃える（冪等）。揃えたら `$SHARED_ROOT/dotfiles-shared/keys/NN` に `pins_key` の結果を書く。`--check` はこのキーとソースから計算したキーを比べる。
 - 環境変数: `DOTFILES_SRC` / `AQUA_BIN` / `SHARED_ROOT` / `DOTFILES_SHARED_FORCE`。`GITHUB_TOKEN` は `run-all.sh` が `20`（共有 aqua）にだけ渡し、他のステップ（`--check` を含む）からは外す。
-- 共有 aqua からツールを引くステップ（23 / 24 / 25）は、最初に `bootstrap/lib.sh` の `shared_aqua_current`（`20-shared-aqua.sh --check`）で共有 aqua がピンと揃っているかを見る。揃っていなければ理由を出して非 0 で終わる（20 が失敗した回は、後続がそろって「飛ばした」と出る）。
+- 共有 aqua からツールを引くステップ（23 / 25 / 26）は、最初に `bootstrap/lib.sh` の `shared_aqua_current`（`20-shared-aqua.sh --check`）で共有 aqua がピンと揃っているかを見る。揃っていなければ理由を出して非 0 で終わる（20 が失敗した回は、後続がそろって「飛ばした」と出る）。
 - ステップが失敗しても `run-all.sh` は後続を流す。失敗が 1 本でもあれば終了コード 1 で終わる（`state` は流す前に進めてあり、そのまま。失敗したステップは食い違いのまま残り、次の apply でやり直す）。実行後の `--check` が通らないステップ（キーの書き忘れ）も失敗として扱う。
 - `run-all.sh` はステップ（と `--check`）をロックの fd を閉じて起動する。ステップが残したプロセスがロックを持ち続けないようにするため。
 - 古い版を使用中のため消せなかったステップは、`bootstrap/lib.sh` の `gc_defer` で `/opt/dotfiles-shared/pending/<NN>` を置く。`run-all.sh --check` はキーが全て一致していてもこれがあれば 3 を返す（キーの食い違いもあれば 1）。次の apply（どのユーザのものでもよい。ダウングレード判定は通常どおり）で、`sudo -n` が通るときだけそのステップを流し直して使い終わったものを消す。パスワードは聞かない（通らなければ案内を 1 行出すだけで、キーの食い違いで sudo を通した apply か、資格情報がキャッシュされている間の apply で掃除される）。`run-all.sh` はステップを流す前に印を外し、まだ使用中ならステップが置き直す（失敗ではない）。
+- ステップは番号順に流れるので、ほかのステップが置いたものを使うステップはそれより後の番号にする（uv の 26 は、ソースからビルドする依存に 25 の Rust を使う）。
 - ステップの `--check` の終了コードは 1 だけが食い違い。それ以外の非 0 はステップ自身の異常として終了コードつきで警告し、不一致として数える。
 
 ## aqua（`bootstrap/20-shared-aqua.sh`）
@@ -167,39 +168,39 @@ rm ~/.cache/dotfiles/node-user.key
 
 経緯: 以前は `run_onchange_after_30-node-default.sh.tmpl` が各ユーザの fnm の node に difit を `npm install -g` で入れ、cline は `run_after_40` が別に入れていた。共有ストア導入で、版の固定を `NPM_GLOBALS` にまとめ、root が 1 組だけ置く形へ移した。2026-12-04 に、推移的な依存までリポジトリで固定するため、`NPM_GLOBALS`（`npm install -g`）をやめて `bootstrap/npm/` の lockfile を `npm ci` で入れる形にした（work から取り込み。[work-sync.md](work-sync.md)）。
 
-## uv の Python と CLI（`bootstrap/24-shared-uv.sh`）
+## uv の Python と CLI（`bootstrap/26-shared-uv.sh`）
 
 既定の Python と、uv で入れる CLI（ansible / graphify）を、共有 aqua の uv で入れて `/opt/uv` に置く。
 
 | パス | 内容 |
 | --- | --- |
-| `bootstrap/24-shared-uv.sh` | ステップ。Python の版は `dot_config/uv/dot_python-version` |
+| `bootstrap/26-shared-uv.sh` | ステップ。Python の版は `dot_config/uv/dot_python-version` |
 | `bootstrap/uv/<tool>/` | ツールごとの一覧と版。`requirements.in` にトップレベルのパッケージ（extras と版込み）、`requirements.txt` に推移的な依存までハッシュ付きで固定した lockfile（どちらも Renovate が上げる）。`lib.py` は共有の bin へ出すコマンドの一覧を出す。手で作り直す手順は `bootstrap/uv/README.md` |
 | `/opt/uv/python/` | uv の Python の置き場（`UV_PYTHON_INSTALL_DIR`）。`cpython-<版>-...` が版ごとに入る。組の外の固定の場所で、ツールの版を上げても動かない |
 | `/opt/uv/<key>/{tools,bin}` | 1 組。`tools/<tool>` はツールごとの venv、`bin` は `python` / `python3` / `python3.N` と各ツールのコマンド（venv の中へのリンク）。`.complete` |
 | `/opt/uv/current` | 使う組を指す symlink（`<key>` への相対リンク）。`swap_symlink` で原子的に付け替える |
 | `/opt/uv/{tools,bin}` | `current/{tools,bin}` への固定の symlink（付け替えても変わらない入口） |
-| `/opt/dotfiles-shared/keys/24` | key（Python の版と、各ツールの名前と `requirements.txt` のハッシュ 12 桁）。ディレクトリ名と同じ |
+| `/opt/dotfiles-shared/keys/26` | key（Python の版と、各ツールの名前と `requirements.txt` のハッシュ 12 桁）。ディレクトリ名と同じ |
 
 - **組の中へ直接入れる**: venv のスクリプトはシェバンに venv の絶対パスを持つので、入れてから動かさない。ツールごとに `<key>/tools/<tool>` へ `uv venv` し、`uv pip sync --require-hashes` で lockfile どおりに入れる（推移的な依存まで版とハッシュを照合する）。`<key>/bin` へリンクを出すのは `requirements.in` のトップレベルのパッケージの console_scripts だけ（`lib.py`。依存が持つ `f2py` などは出さない）。`python` / `python3` は `UV_PYTHON_BIN_DIR` を `<key>/bin` に向けて置く。
 - **Python は組の外**: 各ユーザのプロジェクトの venv（`uv venv` / `uv sync`）も共有の Python のパスを記録する。Python を組の中に置くとツールの版を上げるたびに動いて古い組の GC で壊れるので、`/opt/uv/python/` に固定し、`UV_PYTHON_INSTALL_DIR` を向ける。`dot_python-version` の版を上げると新しい版が増える。古い版は、動いておらず、残る組のどの venv / bin のリンクも使っていないときだけ消す。**消えた版で作ったプロジェクトの venv は壊れる**（`uv sync` / `uv venv` で作り直す）。
-- **導入**: root が共有 aqua の uv（`AQUA_BIN` と共有側の `AQUA_*`）で、ルートへ移り、一時の `UV_CACHE_DIR`・`UV_NO_CONFIG=1`・`UV_PYTHON_PREFERENCE=only-managed` で入れる。各ツールのコマンドが 1 つ以上あり、`<key>/bin` から実行できると確かめてから完了にし、成功したときだけ `current` を付け替えてキーを書く。失敗したらその組を消し、`current` とキーはそのまま非 0 で終わる。共有 aqua がこのソースのピンと揃っていない（`config/aqua.yaml` が無い、または `20-shared-aqua.sh --check` が通らない。20 が失敗した回など）、または uv が無いときは明確なメッセージで失敗する。
+- **導入**: root が共有 aqua の uv（`AQUA_BIN` と共有側の `AQUA_*`）で、ルートへ移り、一時の `UV_CACHE_DIR`・`UV_NO_CONFIG=1`・`UV_PYTHON_PREFERENCE=only-managed` で入れる。各ツールのコマンドが 1 つ以上あり、`<key>/bin` から実行できると確かめてから完了にし、成功したときだけ `current` を付け替えてキーを書く。wheel が無くソースからビルドする依存（Intel Mac の `cryptography` など）は cargo を使うので、共有の Rust（`/opt/cargo/bin/cargo` と `/opt/rustup/toolchains`）があれば `PATH` の先頭に `/opt/cargo/bin`、`RUSTUP_HOME=/opt/rustup`、一時の `CARGO_HOME` を渡す（呼び出し元の `RUSTUP_HOME` や別の rustup は拾わない）。このためステップは 25（Rust）より後の 26。失敗したらその組を消し、`current` とキーはそのまま非 0 で終わる。共有 aqua がこのソースのピンと揃っていない（`config/aqua.yaml` が無い、または `20-shared-aqua.sh --check` が通らない。20 が失敗した回など）、または uv が無いときは明確なメッセージで失敗する。
 - **GC**: 1 つ前の組は残し、それ以前を消す。動いているプロセスがあるもの（実行ファイルが組の下、パスに `/uv/<key>/` を含む、`/opt/uv/bin/<コマンド>` や組の `bin/<コマンド>` のリンクのパスと完全一致、`ps` の引数に組のパスを含む。Python のスクリプトは macOS の `ps` で comm がインタプリタ、スクリプトのパスは引数に出る）は消さず、次回に回す。macOS の `ps` はプロジェクトの venv のリンク（`.venv/bin/python`）を出すので、`bootstrap/lib.sh` の `running_*` は comm / 引数の第 1 語が symlink なら実体まで解決して照合する。
-- **PATH**: `env.sh` が、`/opt/uv/bin` と `keys/24` の両方が在るときだけ `~/.local/bin` の後ろに足す。`codex-bedrock` は PATH 上の `python3`（3.11+）を探すので、この `python3` で動く。
+- **PATH**: `env.sh` が、`/opt/uv/bin` と `keys/26` の両方が在るときだけ `~/.local/bin` の後ろに足す。`codex-bedrock` は PATH 上の `python3`（3.11+）を探すので、この `python3` で動く。
 - **ユーザ側**（`run_after_35-uv-tools.sh.tmpl`、毎回実行）:
   - 揃っている間は、ホームの uv の掃除（`.chezmoitemplates/uv-cleanup.sh`）。共有へ移したツールの実体と `~/.local/bin` の symlink を消し、ユーザが自分で入れたツールは残す。残るツールが無ければホームの Python と `python3` などの symlink も消す（既定の版のほか、`~/.local/bin` の `python` / `python3` が指す前の既定の版と、どのリンクからも指されていない版。ユーザが `python3.14` などで出した版は残す）。動いているもの（実行ファイルが `~/.local/share/uv` の下、macOS の `ps` が出すリンクのパス、引数にスクリプトのパス）があれば何も消さず次の apply に回す。
-  - 揃っていない間（`bin` か `keys/24` が無い）は `uv python install --default` と、各ツールの `requirements.in` のトップレベルの行（`uv tool install <pkg>[extra]==<版>`。推移的な依存は lockfile ではなく uv の解決に任せる）をユーザ単位で入れる。`~/.cache/dotfiles/uv-user.key` のマーカーは成功したときだけ進める。ホームのものは消さない。
+  - 揃っていない間（`bin` か `keys/26` が無い）は `uv python install --default` と、各ツールの `requirements.in` のトップレベルの行（`uv tool install <pkg>[extra]==<版>`。推移的な依存は lockfile ではなく uv の解決に任せる）をユーザ単位で入れる。`~/.cache/dotfiles/uv-user.key` のマーカーは成功したときだけ進める。ホームのものは消さない。
 - **graphify の登録**: `graphify install`（ユーザ単位）は `run_after_40` が行う。実体は上の `bootstrap/uv/graphifyy/`。
 
 手で確かめる・やり直す:
 
 ```sh
 command -v python3 graphify          # /opt/uv/bin/...（ansible パッケージのコマンドは ansible-community）
-readlink /opt/uv/current; cat /opt/dotfiles-shared/keys/24
+readlink /opt/uv/current; cat /opt/dotfiles-shared/keys/26
 ls /opt/uv/tools                     # ツールごとの venv
 uv pip list --python /opt/uv/tools/graphifyy/bin/python
 # 共有側を作り直す（root）。次の apply で食い違いとして検出され、揃え直される
-sudo rm -f /opt/dotfiles-shared/keys/24
+sudo rm -f /opt/dotfiles-shared/keys/26
 # 古い組を手で消す（使用中でないことを確かめてから）
 sudo rm -rf /opt/uv/<key>
 # ユーザ側の fallback を再実行する（共有側が揃っていない間）
@@ -207,7 +208,7 @@ rm ~/.cache/dotfiles/uv-user.key
 ```
 
 初めて共有側が揃った apply のあとは、新しいシェルを開く（`env.sh` が PATH に `/opt/uv/bin` を足すのは新しいシェルから。開いたままのシェルは `hash -r` では足りず、`exec $SHELL -l` でもよい）。
-経緯: 以前は `run_onchange_after_35-uv-tools.sh.tmpl` が各ユーザのホームへ Python と ansible を、`run_after_40` が graphify を別に入れていた。共有ストア導入で、版の固定を `UV_TOOLS` にまとめ、root が 1 組だけ置く形へ移した。2026-12-04 に、推移的な依存までリポジトリで固定するため、`UV_TOOLS`（`uv tool install`）をやめて `bootstrap/uv/<tool>/` のハッシュ付き lockfile を venv へ `uv pip sync --require-hashes` で入れる形にした（work から取り込み。組の形と Python の置き場はこちらのまま）。
+経緯: 以前は `run_onchange_after_35-uv-tools.sh.tmpl` が各ユーザのホームへ Python と ansible を、`run_after_40` が graphify を別に入れていた。共有ストア導入で、版の固定を `UV_TOOLS` にまとめ、root が 1 組だけ置く形へ移した。2026-12-04 に、推移的な依存までリポジトリで固定するため、`UV_TOOLS`（`uv tool install`）をやめて `bootstrap/uv/<tool>/` のハッシュ付き lockfile を venv へ `uv pip sync --require-hashes` で入れる形にした（work から取り込み。組の形と Python の置き場はこちらのまま）。2026-12-13 に、Intel Mac で `cryptography` のソースビルドが cargo を見つけられず失敗した（Rust の 25 より前の 24 で流れていた）ため、ステップを `24-shared-uv.sh` から `26-shared-uv.sh` へ移し、キーも `keys/24` から `keys/26` にした。既存のマシンでは次の apply で 26 が食い違いとして流れ、同じ組があれば入れ直さずキーだけ書く。残った `/opt/dotfiles-shared/keys/24`（と `pending/24`）は使わないので `sudo rm -f` で消してよい。
 
 ## Rust の toolchain（`bootstrap/25-shared-rust.sh`）
 

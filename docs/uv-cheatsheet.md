@@ -3,16 +3,16 @@
 Python パッケージ / CLI ツール管理（**uv**、aqua 管理パッケージ）と、そのキャッシュの掃除。
 
 対象ファイル: `dot_config/uv/dot_python-version` /
-`bootstrap/24-shared-uv.sh` / `.chezmoiscripts/run_after_35-uv-tools.sh.tmpl` /
+`bootstrap/26-shared-uv.sh` / `.chezmoiscripts/run_after_35-uv-tools.sh.tmpl` /
 `.chezmoitemplates/uv-cleanup.sh` / `dot_local/bin/executable_uv-cache-prune`
 
 ## 共有の Python と CLI ツール
 
 既定の Python と、uv で入れる CLI（ansible / graphify）は、root が `/opt/uv` に 1 組だけ置く
-（`bootstrap/24-shared-uv.sh`。構成と手動操作は [shared-store-cheatsheet.md](shared-store-cheatsheet.md#uv-の-python-と-cli)）。
+（`bootstrap/26-shared-uv.sh`。構成と手動操作は [shared-store-cheatsheet.md](shared-store-cheatsheet.md#uv-の-python-と-cli)）。
 一覧と版は `bootstrap/uv/<tool>/requirements.in` に書き、推移的な依存までハッシュ付きの `requirements.txt` で固定し（Renovate が上げる）、
 Python の版は `dot_config/uv/dot_python-version` の 1 か所。PATH は `~/.config/shell/env.sh` が、
-`/opt/uv/bin` と `/opt/dotfiles-shared/keys/24` が在るときだけ `~/.local/bin` の後ろに足す。
+`/opt/uv/bin` と `/opt/dotfiles-shared/keys/26` が在るときだけ `~/.local/bin` の後ろに足す。
 **初めて共有側が揃った apply のあとは、新しいシェルを開く**（PATH は新しいシェルから変わる）。
 
 共有の Python は `/opt/uv/python/` に版ごとに置く（組の外の固定の場所）。ツールの版を上げても動かないので、
