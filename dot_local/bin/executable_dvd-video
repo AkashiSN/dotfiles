@@ -1,0 +1,252 @@
+#!/bin/bash
+# dvd-video — 動画ファイルから家庭用プレーヤーで再生できる DVD-Video（NTSC）を作って焼く
+#
+# 使い方:
+#   dvd-video make <動画> [-o <出力.iso>] [--label <ボリューム名>] [--keep]
+#   dvd-video burn <ISO> [--speed <倍速>] [--no-test]
+#   dvd-video status
+#
+#   make   動画を MPEG-2（720x480）にして dvdauthor で VIDEO_TS にまとめ、ISO にする。
+#          メニューは作らない。ディスクを入れると本編が始まり、終わると止まる。
+#          出力の既定は <動画と同じ場所>/<動画名>_DVD.iso。
+#          --keep を付けると途中のファイル（movie.mpg / VIDEO_TS）を <出力名>.work/ に残す。
+#   burn   DVD-R に焼く。先にレーザーを点けないテスト書き込み（-testburn）を通し、
+#          本番は指定速度（既定 4 倍）で書いてファイナライズし、書いた内容を照合する。
+#          最後にディスクと ISO の中のファイルをハッシュで突き合わせる。
+#   status ドライブとディスクの状態を出す（drutil status）。
+#
+# 映像:
+#   - 4:3 に近い横長の元動画は 4:3、それ以外（16:9 や縦長）は 16:9 ワイドで作る（どちらも 720x480）。
+#     縦横比が合わない分は黒帯を入れる。
+#   - 色は HD の BT.709 から SD の BT.601 に変換する。
+#   - 23.976/24fps は 2-3 プルダウンで 29.97i（トップフィールド先）にする。
+#     29.97fps はそのまま、それ以外は 29.97fps に変換する。
+#   - ビットレートは最大 7Mbps（ピーク 8Mbps）。長い動画は 4.7GB に収まるよう下げる。
+# 音声: LPCM 48kHz 16bit ステレオ（1.5Mbps）。音声の無い動画は音声なしで作る。
+#
+# ディスクは「データ用」の DVD-R を使う（DVD+R / RW / 録画用 CPRM は避ける）。
+# 外付けドライブは Mac に直挿しで認識しないことがある。そのときは USB ハブ経由で繋ぐ。
+#
+# 前提: ffmpeg / ffprobe / dvdauthor（chezmoi の install-packages で導入）、hdiutil / drutil（macOS 標準）
+
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:$PATH"
+
+usage() {
+	sed -n '4,8p' "$0" | sed 's/^# \{0,1\}//'
+	exit 1
+}
+
+die() {
+	echo "dvd-video: $*" >&2
+	exit 1
+}
+
+need() {
+	local c
+	for c in "$@"; do
+		command -v "$c" >/dev/null 2>&1 || die "$c が見つかりません"
+	done
+}
+
+# ---------- make ----------
+cmd_make() {
+	local src="" out="" label="" keep=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		-o)
+			out="${2:?}"
+			shift 2
+			;;
+		--label)
+			label="${2:?}"
+			shift 2
+			;;
+		--keep)
+			keep=1
+			shift
+			;;
+		-*) usage ;;
+		*)
+			[[ -z "$src" ]] || usage
+			src="$1"
+			shift
+			;;
+		esac
+	done
+	[[ -n "$src" ]] || usage
+	[[ -f "$src" ]] || die "$src がありません"
+	need ffmpeg ffprobe dvdauthor hdiutil
+
+	local base
+	base=$(basename "${src%.*}")
+	[[ -n "$out" ]] || out="$(cd "$(dirname "$src")" && pwd)/${base}_DVD.iso"
+	# UDF のボリューム名は英数字と _ で 32 文字まで
+	if [[ -z "$label" ]]; then
+		label=$(printf '%s' "$base" | LC_ALL=C tr -c 'A-Za-z0-9_' '_' | tr '[:lower:]' '[:upper:]' | cut -c1-32)
+		[[ "$label" =~ [A-Z0-9] ]] || label="DVD_VIDEO"
+	fi
+
+	# 元動画の情報
+	local w h rate dur has_audio
+	IFS=, read -r w h rate < <(ffprobe -v error -select_streams v:0 \
+		-show_entries stream=width,height,r_frame_rate -of csv=p=0 "$src")
+	dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$src")
+	has_audio=$(ffprobe -v error -select_streams a:0 -show_entries stream=index -of csv=p=0 "$src")
+
+	# 縦横比: 横長 1.25〜1.55 は 4:3、それ以外（16:9 や縦長）は 16:9 にする。
+	# 縦横比がそのまま合うときは 720x480 へ直接縮める。合わないときは表示上の大きさ
+	# （正方形の画素で 480 行、幅 dw）に収めて黒帯を足してから、DVD の横長の画素に詰める
+	local aspect sar dw sizevf
+	if awk -v w="$w" -v h="$h" 'BEGIN{r=w/h; exit !(r >= 1.25 && r < 1.55)}'; then
+		aspect="4:3" sar="8/9" dw=640
+	else
+		aspect="16:9" sar="32/27" dw=854
+	fi
+	if awk -v w="$w" -v h="$h" -v d="$dw" 'BEGIN{r=w/h/(d/480); exit !(r > 0.99 && r < 1.01)}'; then
+		sizevf="null"
+	else
+		sizevf="scale=${dw}:480:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,pad=${dw}:480:(ow-iw)/2:(oh-ih)/2"
+	fi
+
+	# フレームレート
+	local fpsvf
+	case "$rate" in
+	24000/1001 | 24/1) fpsvf="telecine=first_field=top:pattern=23" ;;
+	30000/1001) fpsvf="null" ;;
+	*)
+		fpsvf="fps=30000/1001"
+		echo "フレームレート $rate を 29.97fps に変換します" >&2
+		;;
+	esac
+
+	# ビットレート: 4.3GB に収まる値と 7Mbps の小さい方（音声 1.5Mbps と多重化の余裕を引く）
+	local audio_k=0 vk
+	[[ -n "$has_audio" ]] && audio_k=1536
+	vk=$(awk -v d="$dur" -v a="$audio_k" 'BEGIN{v=int(4.3e9*8/d/1000) - a - 300; if (v>7000) v=7000; print v}')
+	((vk >= 2000)) || die "動画が長すぎて 1 枚の DVD に収まりません（${dur} 秒）"
+
+	local work
+	work="${out%.iso}.work"
+	rm -rf "$work"
+	mkdir -p "$work"
+
+	echo "変換: ${w}x${h} ${rate}fps → 720x480 ${aspect} 29.97fps、映像 ${vk}kbps" >&2
+	local amap=() acodec=()
+	if [[ -n "$has_audio" ]]; then
+		amap=(-map 0:a:0)
+		acodec=(-c:a pcm_dvd -ar 48000 -sample_fmt s16 -ac 2)
+	fi
+	ffmpeg -hide_banner -nostats -loglevel error -y -i "$src" \
+		-map 0:v:0 "${amap[@]}" \
+		-vf "${sizevf},scale=720:480:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt601:out_range=tv,setsar=${sar},format=yuv420p,${fpsvf}" \
+		-c:v mpeg2video -r 30000/1001 -b:v "${vk}k" -maxrate 8000k -minrate 0 -bufsize 1835k -g 15 -bf 2 \
+		-flags +ilme+ildct -top 1 -aspect "$aspect" -intra_dc_precision 2 -trellis 2 -mbd rd -cmp 2 -subcmp 2 \
+		-color_primaries smpte170m -color_trc smpte170m -colorspace smpte170m \
+		"${acodec[@]}" \
+		-f dvd -muxrate 10080000 -packetsize 2048 "$work/movie.mpg"
+
+	local widescreen=""
+	[[ "$aspect" == "16:9" ]] && widescreen=' widescreen="nopanscan"'
+	cat >"$work/dvd.xml" <<EOF
+<dvdauthor dest="DVD">
+  <vmgm>
+    <fpc>jump title 1;</fpc>
+  </vmgm>
+  <titleset>
+    <titles>
+      <video format="ntsc" aspect="${aspect}"${widescreen}/>
+      <pgc>
+        <vob file="movie.mpg"/>
+        <post>exit;</post>
+      </pgc>
+    </titles>
+  </titleset>
+</dvdauthor>
+EOF
+	(cd "$work" && VIDEO_FORMAT=NTSC dvdauthor -x dvd.xml >dvdauthor.log 2>&1) ||
+		die "dvdauthor に失敗しました（$work/dvdauthor.log）"
+
+	rm -f "$out"
+	hdiutil makehybrid -quiet -udf -udf-volume-name "$label" -o "$out" "$work/DVD"
+	((keep)) || rm -rf "$work"
+	ls -lh "$out"
+}
+
+# ---------- burn ----------
+cmd_burn() {
+	local iso="" speed=4 test=1
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--speed)
+			speed="${2:?}"
+			shift 2
+			;;
+		--no-test)
+			test=0
+			shift
+			;;
+		-*) usage ;;
+		*)
+			[[ -z "$iso" ]] || usage
+			iso="$1"
+			shift
+			;;
+		esac
+	done
+	[[ -n "$iso" && -f "$iso" ]] || usage
+	need hdiutil drutil shasum
+
+	if ! drutil list | tail -n +2 | grep -q .; then
+		die "DVD ドライブが見つかりません（直挿しで認識しないときは USB ハブ経由で繋ぐ）"
+	fi
+	drutil status | grep -q 'Writability: .*blank' ||
+		die "空の DVD-R が入っていません（dvd-video status で確認）"
+
+	if ((test)); then
+		echo "テスト書き込み（レーザーは点けない）" >&2
+		hdiutil burn -testburn -noeject -speed "$speed" "$iso"
+		echo "ディスクが出てきたら入れ直してください（本番の書き込みは入れるまで待ちます）" >&2
+	fi
+	echo "書き込み（${speed} 倍速・ファイナライズ・照合。十数分かかることがある。途中で抜かない）" >&2
+	hdiutil burn -speed "$speed" -forceclose -verifyburn -noeject "$iso"
+
+	# 焼いたディスクと ISO の中身を突き合わせる
+	local disc img
+	disc=$(drutil status | awk '/Name: \/dev\//{print $NF}')
+	sleep 3
+	disc=$(diskutil info "$disc" 2>/dev/null | awk -F': *' '/Mount Point/{print $2}')
+	[[ -n "$disc" && -d "$disc/VIDEO_TS" ]] || die "焼いたディスクがマウントされていません（照合は省略）"
+	img=$(hdiutil attach -readonly -nobrowse "$iso" 2>/dev/null | awk -F'\t' 'END{print $NF}')
+	local f bad=0
+	for f in "$img"/VIDEO_TS/*; do
+		if [[ "$(shasum <"$f")" == "$(shasum <"$disc/VIDEO_TS/${f##*/}")" ]]; then
+			echo "一致   ${f##*/}"
+		else
+			echo "不一致 ${f##*/}"
+			bad=1
+		fi
+	done
+	hdiutil detach -quiet "$img"
+	((bad == 0)) || die "ディスクの中身が ISO と一致しません"
+	drutil eject
+	echo "完了。家庭用の DVD プレーヤーで再生を確かめてください" >&2
+}
+
+case "${1:-}" in
+make)
+	shift
+	cmd_make "$@"
+	;;
+burn)
+	shift
+	cmd_burn "$@"
+	;;
+status)
+	need drutil
+	drutil list
+	drutil status
+	;;
+*) usage ;;
+esac
