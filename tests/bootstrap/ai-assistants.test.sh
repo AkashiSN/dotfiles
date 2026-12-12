@@ -18,7 +18,7 @@ script="$tmp/run40.sh"
 # 実機の共有側 (/opt) があっても影響されないよう、agmsg と uv の共有側のパスは存在しない場所へ差し替える。
 chezmoi --source "$REPO" --config "$cfg" execute-template <"$REPO/.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl" |
 	sed -e "s#^SHARED_AGMSG=.*#SHARED_AGMSG=$tmp/none/agmsg#" -e "s#^SHARED_AGMSG_KEY=.*#SHARED_AGMSG_KEY=$tmp/none/keys/22#" \
-		-e "s#^SHARED_UV=.*#SHARED_UV=$tmp/none/uv#" -e "s#^SHARED_UV_KEY=.*#SHARED_UV_KEY=$tmp/none/keys/24#" >"$script"
+		-e "s#^SHARED_UV=.*#SHARED_UV=$tmp/none/uv#" -e "s#^SHARED_UV_KEY=.*#SHARED_UV_KEY=$tmp/none/keys/26#" >"$script"
 grep -q "^SHARED_UV=$tmp/none/uv" "$script" || fail "run_after_40 の SHARED_UV を差し替えられない"
 bash -n "$script" || fail "描画したスクリプトの構文エラー"
 stubs="$tmp/stubs"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bootstrap/24-shared-uv.sh と run_after_35-uv-tools.sh.tmpl（.chezmoitemplates/uv-cleanup.sh）のテスト。
+# bootstrap/26-shared-uv.sh と run_after_35-uv-tools.sh.tmpl（.chezmoitemplates/uv-cleanup.sh）のテスト。
 # /opt は触らず SHARED_ROOT / HOME を一時ディレクトリへ向ける。aqua / uv / ps は偽物に差し替える。
 set -eu
 # shellcheck source-path=SCRIPTDIR source=../lib.sh
@@ -24,10 +24,10 @@ realpy="$(python3 -I -c 'import sys; sys.stdout.write(sys.executable)' 2>/dev/nu
 [ -n "$realpy" ] || fail "python3 が無い（lib.py を動かすのに要る）"
 export REALPY="$realpy"
 fake_shared_aqua_step "$tmp/src/bootstrap"
-STEP="$tmp/src/bootstrap/24-shared-uv.sh"
+STEP="$tmp/src/bootstrap/26-shared-uv.sh"
 PYVER="$tmp/src/dot_config/uv/dot_python-version"
 echo 3.13 >"$PYVER"
-keyfile="$SHARED_ROOT/dotfiles-shared/keys/24"
+keyfile="$SHARED_ROOT/dotfiles-shared/keys/26"
 root="$SHARED_ROOT/uv"
 
 # ---- 偽の uv / aqua ----
@@ -35,7 +35,7 @@ fakebin="$tmp/fakeuv"
 mkdir -p "$fakebin"
 cat >"$fakebin/uv" <<'FAKE'
 #!/usr/bin/env bash
-echo "uv $* | cwd=$PWD cache=${UV_CACHE_DIR:-} noconfig=${UV_NO_CONFIG:-} pydir=${UV_PYTHON_INSTALL_DIR:-}" >>"$FAKE_LOG"
+echo "uv $* | cwd=$PWD cache=${UV_CACHE_DIR:-} noconfig=${UV_NO_CONFIG:-} pydir=${UV_PYTHON_INSTALL_DIR:-} rustup=${RUSTUP_HOME:-} cargohome=${CARGO_HOME:-} path1=${PATH%%:*}" >>"$FAKE_LOG"
 case "$1 ${2:-}" in
 "python install")
 	py="$UV_PYTHON_INSTALL_DIR/cpython-$3.0-fake/bin"
@@ -89,7 +89,7 @@ export FAKE_LOG="$tmp/log"
 : >"$FAKE_LOG"
 
 # ---- 共有 aqua が揃っていない ----
-cp "$REPO/bootstrap/24-shared-uv.sh" "$STEP" 2>/dev/null || fail "bootstrap/24-shared-uv.sh が無い"
+cp "$REPO/bootstrap/26-shared-uv.sh" "$STEP" 2>/dev/null || fail "bootstrap/26-shared-uv.sh が無い"
 rc=0
 out="$(AQUA_BIN="$fakeaqua" bash "$STEP" 2>&1)" || rc=$?
 [ "$rc" -ne 0 ] || fail "共有 aqua が無いのに成功した"
@@ -115,7 +115,7 @@ cur() { readlink "$root/current"; }
 
 out="$(run)" || fail "通常の実行が失敗" "$out"
 k1="$(cat "$keyfile")"
-assert_eq "$k1" "$(cur)" "current が新しい key を指し、key は keys/24 と同じ"
+assert_eq "$k1" "$(cur)" "current が新しい key を指し、key は keys/26 と同じ"
 for d in tools bin; do
 	assert_eq "current/$d" "$(readlink "$root/$d")" "$root/$d は current/$d への symlink"
 done
@@ -125,6 +125,24 @@ assert_no_group_other_write "uv の Python" "$root/python"/cpython-*/bin/python3
 rc=0
 bash "$STEP" --check || rc=$?
 assert_eq "0" "$rc" "--check: 実行後は 0"
+
+# ---- 共有の Rust があれば、ソースビルド用に cargo と RUSTUP_HOME を渡す ----
+mkdir -p "$SHARED_ROOT/cargo/bin" "$SHARED_ROOT/rustup/toolchains"
+printf '#!/bin/sh\n' >"$SHARED_ROOT/cargo/bin/cargo"
+chmod +x "$SHARED_ROOT/cargo/bin/cargo"
+rm -f "$root/$k1/.complete"
+: >"$FAKE_LOG"
+out="$(RUSTUP_HOME="$tmp/user-rustup" CARGO_HOME="$tmp/user-cargo" RUSTUP_TOOLCHAIN=stable run)" || fail "共有の Rust があるときの実行が失敗" "$out"
+sync_line="$(grep -m1 'uv pip sync' "$FAKE_LOG")"
+assert_contains "$sync_line" "rustup=$SHARED_ROOT/rustup " "共有の Rust: RUSTUP_HOME を共有側にする"
+assert_contains "$sync_line" "path1=$SHARED_ROOT/cargo/bin" "共有の Rust: PATH の先頭に共有の cargo/bin"
+case "$sync_line" in
+*"cargohome=$tmp/user-cargo"*) fail "共有の Rust: 呼び出し元の CARGO_HOME を使った" "$sync_line" ;;
+*cargohome=*/cargo\ *) ;;
+*) fail "共有の Rust: CARGO_HOME が一時ディレクトリでない" "$sync_line" ;;
+esac
+assert_eq "$k1" "$(cur)" "共有の Rust: 入れ直しても current は同じ key"
+rm -rf "$SHARED_ROOT/cargo" "$SHARED_ROOT/rustup"
 
 # キーは各ツールの lockfile と dot_python-version から決まる
 echo 3.14 >"$PYVER"
@@ -151,8 +169,7 @@ assert_contains "$l" "--python $root/$k1/tools/graphifyy/bin/python $UVSRC/graph
 assert_eq "$root/$k1/tools/graphifyy/bin/graphify" "$(readlink "$root/$k1/bin/graphify")" "共有の bin のコマンドは venv の中を指す"
 assert_contains "$l" "cwd=/" "ルートへ移ってから uv を流す"
 assert_contains "$l" "noconfig=1" "UV_NO_CONFIG=1"
-assert_contains "$l" "pydir=$root/python
-" "Python は key の外の固定の場所へ入れる"
+assert_contains "$l" "pydir=$root/python " "Python は key の外の固定の場所へ入れる"
 cachedir="$(sed -n 's/.*cache=\([^ ]*\) noconfig.*/\1/p' "$FAKE_LOG" | head -1)"
 case "$cachedir" in "$root"/* | "$HOME"/* | "") fail "uv のキャッシュが共有側かホームを指す: $cachedir" ;; esac
 [ ! -e "$cachedir" ] || fail "uv の一時キャッシュを消していない"
@@ -203,7 +220,7 @@ n="$(find "$root" -mindepth 1 -maxdepth 1 ! -type l | wc -l | tr -d ' ')"
 assert_eq "3" "$n" "コマンドが無い組は残さない"
 echo 3.15 >"$PYVER"
 
-# ---- 同じ key での入れ直し（keys/24 を消した再実行）----
+# ---- 同じ key での入れ直し（keys/26 を消した再実行）----
 mkdir -p "$root/ancient/bin"
 : >"$root/ancient/.complete"
 touch -t 200001010000 "$root/ancient"
@@ -277,7 +294,7 @@ echo "PASS: ツールの版を上げても Python の場所は変わらない"
 cfg="$tmp/chezmoi.toml"
 chezmoi_config "$cfg"
 envsh="$(chezmoi --source "$REPO" --config "$cfg" execute-template <"$REPO/dot_config/shell/env.sh.tmpl")"
-assert_contains "$envsh" "[ -d /opt/uv/bin ] && [ -f /opt/dotfiles-shared/keys/24 ]" "env.sh: 揃っているときだけ足す"
+assert_contains "$envsh" "[ -d /opt/uv/bin ] && [ -f /opt/dotfiles-shared/keys/26 ]" "env.sh: 揃っているときだけ足す"
 uv_line="$(printf '%s\n' "$envsh" | grep -n '_path_prepend /opt/uv/bin' | cut -d: -f1)"
 # shellcheck disable=SC2016  # grep の固定文字列
 local_line="$(printf '%s\n' "$envsh" | grep -n '_path_prepend "$LOCAL_PREFIX/bin"' | cut -d: -f1)"
@@ -288,7 +305,7 @@ echo "PASS: env.sh: PATH では ~/.local/bin の後ろ"
 script="$tmp/run35.sh"
 chezmoi --source "$REPO" --config "$cfg" execute-template <"$REPO/.chezmoiscripts/run_after_35-uv-tools.sh.tmpl" |
 	sed -e "s#^SHARED_UV=/opt/uv#SHARED_UV=$tmp/shared/uv#" \
-		-e "s#^SHARED_UV_KEY=.*#SHARED_UV_KEY=$tmp/shared/keys/24#" >"$script"
+		-e "s#^SHARED_UV_KEY=.*#SHARED_UV_KEY=$tmp/shared/keys/26#" >"$script"
 grep -q "^SHARED_UV=$tmp/shared" "$script" || fail "共有側のパスの差し替えに失敗"
 bash -n "$script" || fail "描画したスクリプトの構文エラー"
 home="$tmp/home"
@@ -348,7 +365,7 @@ echo "PASS: 共有側なし: ユーザ単位に入れ、成功したときだけ
 
 # ---- 共有側が揃っている: 移したツールの symlink と実体だけ消す ----
 mkdir -p "$tmp/shared/uv/bin" "$tmp/shared/keys"
-echo k >"$tmp/shared/keys/24"
+echo k >"$tmp/shared/keys/26"
 echo stale >"$home/.cache/dotfiles/uv-user.key"
 # (a) リンクのパスだけが ps に出る（macOS 形式）→ 何も消さない
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "%s/.local/bin/ansible"\n' "$home" >"$stubs/ps"
@@ -414,7 +431,7 @@ run35 >/dev/null || fail "(d3) 失敗"
 [ -d "$d/python/cpython-3.11.2-x" ] || fail "(d3) ツールが残っているのに別の版を消した"
 rm -rf "$d/tools/mytool"
 # 共有側のキーだけ無ければ揃っていない扱い
-rm "$tmp/shared/keys/24"
+rm "$tmp/shared/keys/26"
 rm -rf "$d"
 mkuv
 run35 >/dev/null || fail "(e) 失敗"

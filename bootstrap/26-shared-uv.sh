@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # uv で入れる Python と CLI を共有ストア $SHARED_ROOT/uv に置く。root で実行する。
-#   24-shared-uv.sh --check   共有側がソースのピンと一致するか（0 一致 / 1 食い違い）。何も書かない。
-#   24-shared-uv.sh           $SHARED_ROOT/uv/<key> に入れ、current をそこへ向け、古い組を掃除して、キーを書く。
+#   26-shared-uv.sh --check   共有側がソースのピンと一致するか（0 一致 / 1 食い違い）。何も書かない。
+#   26-shared-uv.sh           $SHARED_ROOT/uv/<key> に入れ、current をそこへ向け、古い組を掃除して、キーを書く。
 # 環境変数: DOTFILES_SRC / SHARED_ROOT（既定 /opt）/ AQUA_BIN（呼び出しユーザの aqua の絶対パス）。
 #
+# 番号は 25（Rust）より後に置く。wheel の無い依存をソースからビルドするとき、25 が入れた共有の
+# toolchain を使うため（run-all.sh はステップを番号順に流す）。
+#
 # 配置:
-#   $SHARED_ROOT/uv/python/                    uv の Python の置き場（UV_PYTHON_INSTALL_DIR）。Python の版ごとの
+#   $SHARED_ROOT/uv/python/                   uv の Python の置き場（UV_PYTHON_INSTALL_DIR）。Python の版ごとの
 #                                              ディレクトリで、ツールの版が変わっても動かない。
 #   $SHARED_ROOT/uv/<key>/{tools,bin}          1 組。tools/<tool> はツールごとの venv、bin は python / python3 /
 #                                              python3.N と各ツールのコマンド（venv の中へのリンク）。
@@ -34,7 +37,7 @@ SHARED_ROOT="${SHARED_ROOT:-/opt}"
 DOTFILES_SRC="${DOTFILES_SRC:-$(dirname "$here")}"
 ROOT="$SHARED_ROOT/uv"
 PYDIR="$ROOT/python"
-KEYFILE="$SHARED_ROOT/dotfiles-shared/keys/24"
+KEYFILE="$SHARED_ROOT/dotfiles-shared/keys/26"
 AQUA_STORE="$SHARED_ROOT/aquaproj-aqua"
 
 # ツールごとのディレクトリ（requirements.in と requirements.txt）。用途は各 requirements.in のコメント。
@@ -143,6 +146,13 @@ install_set() {
 	# uv のキャッシュは一時ディレクトリに置き、終わったら消す（root が誰かのキャッシュに書かない）。
 	export UV_CACHE_DIR="$cache" UV_NO_CONFIG=1 UV_PYTHON_PREFERENCE=only-managed
 	export UV_PYTHON_INSTALL_DIR="$PYDIR" UV_PYTHON_BIN_DIR="$DEST/bin"
+	# wheel が無くソースからビルドする依存（Intel Mac の cryptography など）は cargo を使う。
+	# 25 が揃えた共有の toolchain を引き、呼び出し元の RUSTUP_HOME や PATH 上の別の rustup は拾わない。
+	# cargo のレジストリのキャッシュも一時ディレクトリに置く。
+	unset RUSTUP_TOOLCHAIN
+	if [ -x "$SHARED_ROOT/cargo/bin/cargo" ] && [ -d "$SHARED_ROOT/rustup/toolchains" ]; then
+		export PATH="$SHARED_ROOT/cargo/bin:$PATH" RUSTUP_HOME="$SHARED_ROOT/rustup" CARGO_HOME="$cache/cargo"
+	fi
 
 	# --default で python / python3 も置く。--default は experimental なので preview を明示する。
 	"$UV" python install "$PY_VERSION" --default --preview-features python-install-default || rc=$?

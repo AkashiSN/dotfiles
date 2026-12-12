@@ -175,7 +175,7 @@ once_step codegraph "$cg_key" register_codegraph
 # 取り込む知識グラフ生成ツール。CodeGraph が呼び出し関係の精密な追跡を担うのに対し、
 # graphify はプロジェクト全体の概念マップを作るので併用する(docs/knowledge-graph-cheatsheet.md)。
 # PyPI 上のパッケージ名は graphifyy、コマンド名は graphify。
-# 実体は uv で入る: 共有側が揃っていれば root が /opt/uv に置き（bootstrap/24-shared-uv.sh。extra の sql /
+# 実体は uv で入る: 共有側が揃っていれば root が /opt/uv に置き（bootstrap/26-shared-uv.sh。extra の sql /
 # terraform と版は bootstrap/uv/graphifyy/requirements.in で固定）、揃っていなければ run_after_35 がユーザ単位で入れる。
 # ここでは取得せず、ユーザ単位の登録だけを行う。
 # `graphify install`(グローバル)は ~/.claude/skills/graphify/SKILL.md を置き、
@@ -186,7 +186,7 @@ once_step codegraph "$cg_key" register_codegraph
 # グラフ本体と git フックはリポジトリごとに手動で入れる(`/graphify .` / `graphify hook install`)。
 # 共有の uv の bin は env.sh と同じ条件で PATH に足す（ここは env.sh を読まない）。
 SHARED_UV=/opt/uv
-SHARED_UV_KEY=/opt/dotfiles-shared/keys/24
+SHARED_UV_KEY=/opt/dotfiles-shared/keys/26
 if [ -d "$SHARED_UV/bin" ] && [ -f "$SHARED_UV_KEY" ]; then
 	export PATH="$SHARED_UV/bin:$PATH"
 fi
