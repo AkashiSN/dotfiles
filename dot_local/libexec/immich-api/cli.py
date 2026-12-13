@@ -11,6 +11,7 @@ import webbrowser
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import client  # noqa: E402
+import guard  # noqa: E402
 import session  # noqa: E402
 import timeutil  # noqa: E402
 
@@ -38,6 +39,7 @@ def _parse(argv):
     parser.add_argument("path", help="/albums や /api/albums")
     parser.add_argument("body", nargs="?", help="JSON、または - で標準入力から読む")
     parser.add_argument("-o", "--output", help="バイナリ応答の保存先")
+    parser.add_argument("--force", action="store_true", help="取り返しのつかない呼び出しのガードを外す")
     return parser.parse_args(argv)
 
 
@@ -49,18 +51,29 @@ def _raw_call(args, base_url):
             body = json.loads(text)
         except ValueError as e:
             return _usage_error("本体が JSON ではありません: %s" % e)
+    method = args.method.upper()
+    if not args.force:
+        reason = guard.check_raw(method, args.path, body)
+        if reason:
+            print("immich-api: %s。実行するなら --force を付けてください（何も送っていません）" % reason, file=sys.stderr)
+            return EXIT_ERROR
     state = session.load(base_url)
     if state and state["expired"]:
         print("immich-api: ログインの期限が切れています。`immich-api login` してください", file=sys.stderr)
         return EXIT_AUTH
     c = client.Client(base_url, _token_for(base_url))
     try:
-        payload = c.request(args.method.upper(), args.path, body, raw=True)
+        if not args.force and guard.needs_trash(method, args.path, body):
+            guard.ensure_trash_enabled(c)
+        payload = c.request(method, args.path, body, raw=True)
     except client.AuthError:
         print("HTTP 401: 未ログイン、または期限切れです。`immich-api login` してください", file=sys.stderr)
         return EXIT_AUTH
     except client.TransportError as e:
         print("immich-api: 接続できません: %s" % e, file=sys.stderr)
+        return EXIT_ERROR
+    except guard.TrashDisabled as e:
+        print("immich-api: %s。実行するなら --force を付けてください（何も送っていません）" % e, file=sys.stderr)
         return EXIT_ERROR
     except client.ApiError as e:
         print("HTTP %d: %s" % (e.status, e), file=sys.stderr)
