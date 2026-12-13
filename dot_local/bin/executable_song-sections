@@ -1,0 +1,1093 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11,<3.12"
+# dependencies = [
+#   "allin1==1.1.0",
+#   "madmom @ git+https://github.com/CPJKU/madmom",
+#   "torch>=2.4",
+#   "torchaudio>=2.4",
+#   "demucs>=4.0.1",
+#   "librosa>=0.10",
+#   "soundfile>=0.12",
+#   "scipy>=1.11",
+#   "numpy>=1.26",
+# ]
+# ///
+"""曲の構成（イントロ / Aメロ / サビ …）を解析し、指定したセクションを違和感なく削除する.
+
+（引数が曲だけ）  解析して HTML / JSON を書き出し、ローカルのサーバーで画面を開く（analyze + serve）。
+analyze  曲を解析して <出力先>/<曲名>.sections.json と、聴きながら確かめる <曲名>.sections.html を作る。
+           - allin1 で拍・小節の頭・セクション（intro / verse / chorus / bridge …）を推定
+           - Demucs で歌・ドラム・ベース・その他に分離
+           - 4 小節ごとのフレーズを似ているもの同士で同じ文字（a, b, c …）にまとめる
+serve    解析の画面に、セクションの「残す / 消す」の切り替え・プレビュー・保存を付けて開く。
+cut      小節の範囲を指定して削除し、つないだ音声を書き出す。つなぎ目ごとに
+           - 前後の小節の頭どうしで、和音と音色がいちばん似ている組を前後 1 小節から選ぶ
+           - 伴奏（元の音 − 歌）は小節の頭の直前で短くクロスフェードする
+           - 歌（BS-RoFormer で分離）は、前側を小節の頭までの声の途切れ目か言葉の切れ目で止め、
+             後ろ側を声の途切れ目から入れる（消した部分の言葉を残さず、次のフレーズの食い込みは残す）
+           - つなぎ目の前後だけ分離音源を合成し、それ以外は元の音をそのまま使う
+           - 前後の無音を削る。--mute で指定した小節の楽器を消せる
+         書き出しの名前には設定を全部入れる（名前から同じ物を作り直せる）。
+
+例:
+  song-sections song.flac                                     # 解析 → 画面を開く
+  song-sections cut song.flac --remove 8-16 --remove 48-56   # → analysis/song_削除8-16_48-56.wav
+    （小節番号は analyze の HTML / JSON の bar。範囲は「始まり-終わり」で終わりは含まない）
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import sys
+import types
+from pathlib import Path
+
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "song-sections"
+
+
+# --------------------------------------------------------------------------------------
+# allin1 は NATTEN 0.15 の関数 API を使うが、NATTEN は macOS でビルドできず新しい版には
+# その API が無い。同じ計算（近傍アテンション）を PyTorch だけで書いたものを差し込む。
+# --------------------------------------------------------------------------------------
+def _install_natten_shim():
+    import torch
+
+    def idx(n, k, dev):
+        start = (torch.arange(n, device=dev) - k // 2).clamp(0, n - k)
+        return start[:, None] + torch.arange(k, device=dev)
+
+    def groups(length, d, dev):
+        return [torch.arange(g, length, d, device=dev) for g in range(d)]
+
+    def qk1(q, k, rpb, K, dil):
+        B, h, L, D = q.shape
+        out = q.new_empty(B, h, L, K)
+        for pos in groups(L, dil, q.device):
+            n = len(pos)
+            ix = idx(n, K, q.device)
+            a = (q[:, :, pos].unsqueeze(3) * k[:, :, pos][:, :, ix]).sum(-1)
+            rel = ix - torch.arange(n, device=q.device)[:, None] + K - 1
+            out[:, :, pos] = a + rpb[:, rel].unsqueeze(0)
+        return out
+
+    def av1(attn, v, K, dil):
+        B, h, L, D = v.shape
+        out = v.new_empty(B, h, L, D)
+        for pos in groups(L, dil, v.device):
+            ix = idx(len(pos), K, v.device)
+            out[:, :, pos] = (attn[:, :, pos].unsqueeze(-1) * v[:, :, pos][:, :, ix]).sum(3)
+        return out
+
+    def qk2(q, k, rpb, K, dil):
+        B, h, H, W, D = q.shape
+        out = q.new_empty(B, h, H, W, K * K)
+        for pr in groups(H, dil, q.device):
+            for pc in groups(W, dil, q.device):
+                n, m = len(pr), len(pc)
+                ir, ic = idx(n, K, q.device), idx(m, K, q.device)
+                qg = q[:, :, pr][:, :, :, pc]
+                kk = k[:, :, pr][:, :, :, pc][:, :, ir][:, :, :, :, ic].permute(0, 1, 2, 4, 3, 5, 6)
+                a = (qg[:, :, :, :, None, None] * kk).sum(-1)
+                rr = ir - torch.arange(n, device=q.device)[:, None] + K - 1
+                rc = ic - torch.arange(m, device=q.device)[:, None] + K - 1
+                a = a + rpb[:, rr[:, None, :, None], rc[None, :, None, :]].unsqueeze(0)
+                sub = out[:, :, pr]
+                sub[:, :, :, pc] = a.reshape(B, h, n, m, K * K)
+                out[:, :, pr] = sub
+        return out
+
+    def av2(attn, v, K, dil):
+        B, h, H, W, D = v.shape
+        out = v.new_empty(B, h, H, W, D)
+        for pr in groups(H, dil, v.device):
+            for pc in groups(W, dil, v.device):
+                n, m = len(pr), len(pc)
+                ir, ic = idx(n, K, v.device), idx(m, K, v.device)
+                vv = v[:, :, pr][:, :, :, pc][:, :, ir][:, :, :, :, ic].permute(0, 1, 2, 4, 3, 5, 6)
+                ag = attn[:, :, pr][:, :, :, pc].reshape(B, h, n, m, K, K)
+                sub = out[:, :, pr]
+                sub[:, :, :, pc] = (ag.unsqueeze(-1) * vv).sum((4, 5))
+                out[:, :, pr] = sub
+        return out
+
+    mod = types.ModuleType("natten")
+    fn = types.ModuleType("natten.functional")
+    fn.natten1dqkrpb, fn.natten1dav, fn.natten2dqkrpb, fn.natten2dav = qk1, av1, qk2, av2
+    mod.functional = fn
+    sys.modules["natten"] = mod
+    sys.modules["natten.functional"] = fn
+
+
+STEMS = ("vocals", "drums", "bass", "other")
+STEMS6 = ("guitar", "piano")  # htdemucs_6s でだけ分けられる楽器（--mute で使うときに分離する）
+
+
+def _cache_dir(song: Path) -> Path:
+    h = hashlib.sha1()
+    with open(song, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    d = CACHE / h.hexdigest()[:16]
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _wav(song: Path, cache: Path) -> Path:
+    """allin1 / demucs は名前で成果物を探すので、ASCII 名の wav にして渡す."""
+    w = cache / "track.wav"
+    if not w.exists():
+        import subprocess
+
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(song), "-ar", "44100", str(w)], check=True)
+    return w
+
+
+def _device():
+    import torch
+
+    return "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+
+
+ROFORMER = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+
+
+def roformer_vocals(song: Path, cache: Path) -> Path:
+    """BS-RoFormer で歌だけを分離する（Demucs より歌が太く、楽器の混ざりが少ない）.
+
+    audio-separator は allin1 / Demucs と依存がぶつかりうるので、uv で別の環境を作って動かす。
+    """
+    out = cache / "roformer" / "vocals.wav"
+    if out.exists():
+        return out
+    import glob
+    import subprocess
+
+    print("BS-RoFormer で歌を分離しています…", file=sys.stderr)
+    d = cache / "roformer"
+    d.mkdir(exist_ok=True)
+    subprocess.run(["uv", "run", "-q", "--python", "3.11", "--with", "audio-separator[cpu]>=0.30", "audio-separator",
+                    str(_wav(song, cache)), "--model_filename", ROFORMER, "--model_file_dir", str(CACHE / "models"),
+                    "--output_dir", str(d), "--output_format", "WAV", "--single_stem", "Vocals"], check=True)
+    Path(glob.glob(str(d / "*Vocals*.wav"))[0]).rename(out)
+    return out
+
+
+def run_allin1(song: Path):
+    cache = _cache_dir(song)
+    out = cache / "allin1.json"
+    if out.exists():
+        return cache, json.loads(out.read_text())
+    _install_natten_shim()
+    import subprocess
+
+    import allin1
+
+    wav = _wav(song, cache)
+    stem_dir = cache / "demix" / "htdemucs" / "track"
+    if not all((stem_dir / f"{s}.wav").exists() for s in STEMS):
+        print("Demucs で音源を分離しています…", file=sys.stderr)
+        subprocess.run([sys.executable, "-m", "demucs", "-n", "htdemucs", "-d", _device(), "-o", str(cache / "demix"),
+                        str(wav)], check=True)
+    print("allin1 で構成を解析しています…", file=sys.stderr)
+    # 解析モデルは MPS の一部演算に未対応なので CPU で動かす（1 曲 1 分ほど）
+    r = allin1.analyze(str(wav), device="cpu", demix_dir=str(cache / "demix"), spec_dir=str(cache / "spec"),
+                       keep_byproducts=True, multiprocess=False)
+    data = dict(bpm=r.bpm, beats=r.beats, downbeats=r.downbeats, beat_positions=r.beat_positions,
+                segments=[dict(start=s.start, end=s.end, label=s.label) for s in r.segments])
+    out.write_text(json.dumps(data))
+    return cache, data
+
+
+def _load(path: Path, sr: int, mono=True):
+    import librosa
+
+    y, _ = librosa.load(str(path), sr=sr, mono=mono)
+    return y
+
+
+def phrase_groups(cache: Path, downbeats, section_bars, n_bars_per_phrase=4):
+    """小節ごとの和音の動き（歌と伴奏）で、似ているフレーズに同じ文字を付ける."""
+    import librosa
+    import numpy as np
+    from scipy.cluster.hierarchy import fcluster, linkage
+
+    sr, hop = 22050, 512
+    stem_dir = cache / "demix" / "htdemucs" / "track"
+    v = _load(stem_dir / "vocals.wav", sr)
+    acc = _load(stem_dir / "other.wav", sr) + _load(stem_dir / "bass.wav", sr)
+    fr = librosa.time_to_frames(np.asarray(downbeats), sr=sr, hop_length=hop)
+    sub = np.sort(np.r_[fr, (fr[:-1] + fr[1:]) // 2, (3 * fr[:-1] + fr[1:]) // 4, (fr[:-1] + 3 * fr[1:]) // 4])
+    nb = len(fr) - 1
+
+    def feat(y):
+        X = librosa.util.sync(librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop), sub, aggregate=np.mean)
+        return np.stack([X[:, 1 + 4 * i: 5 + 4 * i].T.ravel() for i in range(nb)])
+
+    vr = librosa.feature.rms(y=v, hop_length=hop)[0]
+    vox = np.array([vr[fr[i]:fr[i + 1]].mean() for i in range(nb)])
+    vox = vox / (vox.max() + 1e-9)
+    F = np.hstack([feat(v) * (vox[:, None] > 0.15), 0.7 * feat(acc)])
+    F = F - F.mean(1, keepdims=True)
+    F /= np.linalg.norm(F, axis=1, keepdims=True) + 1e-9
+    # セクションの頭から 4 小節ずつ区切る（イントロが 6 小節のような曲でもフレーズの頭がずれない）
+    spans = []
+    for b0, b1 in section_bars:
+        for s in range(b0, b1, n_bars_per_phrase):
+            spans.append((s, min(s + n_bars_per_phrase, b1)))
+    starts = [a for a, _ in spans]
+    blocks = [F[a:b].ravel() for a, b in spans]
+    L = max(len(b) for b in blocks)
+    B = np.stack([np.pad(b, (0, L - len(b))) for b in blocks])
+    lab = fcluster(linkage(B, "average", metric="cosine"), t=0.45, criterion="distance") if len(B) > 1 else [1]
+    names: dict[int, str] = {}
+    phrases = []
+    for (a, b), l in zip(spans, lab):
+        names.setdefault(int(l), "abcdefghijklmnopqrstuvwxyz"[len(names) % 26])
+        phrases.append(dict(bar0=a, bar1=b, group=names[int(l)]))
+    return phrases, vox.tolist()
+
+
+def analysis_data(song: Path):
+    import numpy as np
+    import soundfile as sf
+
+    cache, a1 = run_allin1(song)
+    db = list(a1["downbeats"])
+    dur = sf.info(str(song)).duration
+    if db[-1] < dur - 0.5:
+        db.append(dur)
+    beat = 60.0 / a1["bpm"]
+
+    def bar_of(t):
+        """t 以降で最初の小節の頭。歌の食い込み（アウフタクト）で拍の途中から始まるセクションは次の小節に属する."""
+        return int(np.searchsorted(db, t - 0.25 * beat))
+
+    sections = []
+    for i, s in enumerate(a1["segments"]):
+        b0, b1 = bar_of(s["start"]), min(bar_of(s["end"]), len(db) - 1)
+        sections.append(dict(index=i, label=s["label"], start=s["start"], end=s["end"], bar0=b0, bar1=b1,
+                             pickup=round(max(db[b0] - s["start"], 0), 3) if b0 < len(db) else 0))
+    sec_bars = [(s["bar0"], s["bar1"]) for s in sections if s["bar1"] > s["bar0"]]
+    phrases, vox = phrase_groups(cache, db, sec_bars)
+    bars = [dict(bar=i, start=db[i], end=db[i + 1], vox=round(vox[i], 3)) for i in range(len(db) - 1)]
+    return dict(song=str(song), duration=dur, bpm=a1["bpm"], beats=a1["beats"], downbeats=db, bars=bars,
+                sections=sections, phrases=phrases, cache=str(cache))
+
+
+def analyze(args):
+    song = Path(args.song).resolve()
+    out = analysis_data(song)
+    od = Path(args.out).resolve() if args.out else _default_dir(song)
+    od.mkdir(parents=True, exist_ok=True)
+    stem = song.stem
+    (od / f"{stem}.sections.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
+    _write_html(od / f"{stem}.sections.html", out, song)
+    for s in out["sections"]:
+        print(f"[{s['index']:2d}] bar {s['bar0']:3d}-{s['bar1']:3d}  {s['start']:7.2f}-{s['end']:7.2f}s  {s['label']}")
+    print("phrases: " + " ".join(f"{p['bar0']}:{p['group']}" for p in out["phrases"]))
+    print(f"→ {od / (stem + '.sections.html')}")
+    if args.cmd == "analyze":
+        print(f"  削除してつなぐ所を画面で試すなら: song-sections {args.song}")
+
+
+def _peaks_of(x, n=1600):
+    import numpy as np
+
+    seg = np.array_split(np.abs(x), n)
+    p = np.array([s.max() if len(s) else 0 for s in seg])
+    return (p / (p.max() + 1e-9)).round(3).tolist()
+
+
+def _peaks(song: Path, n=8000):
+    return _peaks_of(_load(song, 8000), n)
+
+
+def _page(data, song: Path, src: str, server=False):
+    payload = dict(data)
+    payload["peaks"] = _peaks(song)
+    payload["src"] = src
+    payload["server"] = server
+    payload["name"] = song.stem
+    return _HTML.replace("__TITLE__", html.escape(song.stem)).replace(
+        "__DATA__", json.dumps(payload, ensure_ascii=False).replace("</", "<\\/"))
+
+
+def _write_html(path: Path, data, song: Path):
+    path.write_text(_page(data, song, os.path.relpath(song, path.parent)), encoding="utf-8")
+
+
+_HTML = r"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__ の構成</title>
+<style>
+:root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff;--cut:rgba(220,38,38,.22);--mute:rgba(37,99,235,.2);--warn:#b45309}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#ededed;--mut:#9a9a9a;--line:#2c2c2c;--acc:#fb923c;--card:#1f1f1f;--cut:rgba(248,113,113,.25);--mute:rgba(96,165,250,.25);--warn:#fbbf24}}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"Hiragino Sans",sans-serif}
+main{max-width:1200px;margin:0 auto;padding:28px 24px 60px}
+h1{font-size:20px;margin:0 0 2px}h2{font-size:16px;margin:28px 0 8px}.sub{color:var(--mut);margin:0 0 18px}
+.lname{font-size:12px;color:var(--mut);margin:10px 0 3px;position:sticky;left:0;width:max-content;max-width:100vw}
+canvas{display:block;width:100%;height:90px}
+#scroller{overflow-x:auto;overflow-y:hidden;padding-bottom:4px}
+#wrap{width:100%}
+.band{position:relative;height:34px}
+.band div{position:absolute;top:0;bottom:0;border-radius:4px;font-size:12px;padding:2px 5px;overflow:hidden;white-space:nowrap;cursor:pointer;color:#111;box-sizing:border-box;border:1px solid rgba(0,0,0,.08)}
+.band div:hover{outline:2px solid var(--acc)}
+.band div.off{opacity:.35;text-decoration:line-through;background-image:repeating-linear-gradient(135deg,rgba(220,38,38,.45) 0 4px,transparent 4px 9px)}
+.band div.part{background-image:repeating-linear-gradient(135deg,rgba(220,38,38,.3) 0 3px,transparent 3px 12px)}
+.band .pl{display:inline-block;margin-right:4px;padding:0 3px;border-radius:3px;background:rgba(255,255,255,.6)}
+.band .pl:hover{background:#fff}
+#phr .pl{display:none}#phr div:hover .pl{display:inline-block}
+.bars{position:relative;height:16px;font-size:10px;color:var(--mut)}
+.bars span{position:absolute;transform:translateX(-50%)}
+.head{position:absolute;top:0;bottom:0;width:2px;background:var(--acc);pointer-events:none}
+.wrap{position:relative}
+.ov{position:absolute;top:0;bottom:0;pointer-events:none}
+.ov.cut{background:var(--cut);border-left:2px solid #dc2626;border-right:2px solid #dc2626}
+.ov.mute{background:var(--mute)}
+.ov.sel{background:rgba(127,127,127,.25)}
+.jm{position:absolute;top:0;bottom:0;width:2px;background:#dc2626;pointer-events:none}
+.jm.w{background:var(--warn)}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;font-variant-numeric:tabular-nums;vertical-align:top}
+th{font-weight:600;color:var(--mut);font-size:12px}#tb tr:hover td{background:rgba(127,127,127,.07);cursor:pointer}
+.ctl{display:flex;gap:10px;align-items:center;margin:8px 0 16px;flex-wrap:wrap}
+button,select,input{font:inherit;color:var(--fg)}
+button{padding:4px 12px;border-radius:6px;border:1px solid var(--line);background:transparent;cursor:pointer}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}button:disabled{opacity:.5;cursor:default}
+input[type=number]{width:64px;padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--card)}
+input[type=text]{padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--card);min-width:280px}
+select{padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--card)}
+code{background:rgba(127,127,127,.12);padding:1px 5px;border-radius:4px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-top:20px}
+.row{display:flex;gap:8px;align-items:center;margin:4px 0}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:20px}@media(max-width:800px){.cols{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:12px 0}
+.card h3{font-size:15px;margin:0 0 4px;display:flex;gap:10px;align-items:baseline}
+.warn{color:var(--warn)}.ok{color:var(--mut)}.err{color:#dc2626}
+.hint{font-size:12px;color:var(--mut)}
+</style>
+<main>
+<h1>__TITLE__</h1>
+<p class="sub" id="sub"></p>
+<div class="ctl"><button id="pp">▶ 再生</button><span id="now">0:00.0 / bar 0</span>
+<span style="margin-left:12px">表示</span><button id="zout" title="縮小">−</button><button id="zin" title="拡大">＋</button><button id="zfit">全体</button><span class="hint" id="zl">×1</span>
+<label style="margin-left:12px">音量 <input type="range" id="vol" min="0" max="1" step="0.01" value="0.8" style="vertical-align:middle;width:110px"></label>
+<span class="hint" id="hover"></span></div>
+<audio id="au" preload="auto"></audio>
+<div id="scroller"><div class="wrap" id="wrap">
+<div class="lname" id="wlabel">波形（クリックでその位置から再生）</div><canvas id="cv"></canvas>
+<div class="bars" id="bars"></div>
+<div class="lname">セクション（allin1 の推定。クリックで頭から再生）</div><div class="band" id="sec"></div>
+<div class="lname">4 小節ごとのフレーズ（同じ文字 = 似たメロディと和音）</div><div class="band" id="phr"></div>
+<div class="lname">歌の量（分離した歌の音量）</div><div class="band" id="vox"></div>
+<div id="ovs"></div>
+<div class="head" id="head"></div>
+</div></div>
+<div class="hint">⌘ / ctrl を押しながらスクロールで拡大縮小。拡大中は横にスクロールできる（再生中は再生位置を追う）。</div>
+
+<div class="panel" id="edit" hidden>
+<div class="cols">
+<div>
+<b>削除する範囲</b> <span class="hint">（小節番号。終わりは含まない。40.5 = 40 小節の 3 拍目の頭）</span>
+<div id="rm"></div>
+<button id="addrm">＋ 範囲を追加</button>
+</div>
+<div>
+<b>楽器を消す</b> <span class="hint">（その小節の間だけ。語尾を残してソロを抜くときなど）</span>
+<div id="mu"></div>
+<button id="addmu">＋ 追加</button>
+</div>
+</div>
+<div class="ctl" style="margin-top:14px">
+<label><input type="checkbox" id="search" checked> つなぎ位置を前後 1 小節から探す</label>
+<label><input type="checkbox" id="trim" checked> 前後の無音を削る</label>
+<button class="pri" id="go">プレビューを作る</button><span id="remain"></span><span id="status" class="hint"></span>
+</div>
+<div class="hint">セクションやフレーズの帯をクリックすると「残す / 消す」が切り替わる（帯の ▶ で再生）。波形をドラッグしても削除範囲を追加できる（小節単位。option を押しながらで半小節単位）。</div>
+</div>
+<div id="pvs"></div>
+
+<h2>セクション</h2>
+<table id="tb"><thead><tr><th>#</th><th>セクション</th><th>小節</th><th>時間</th><th>長さ</th></tr></thead><tbody></tbody></table>
+<p class="sub" style="margin-top:18px" id="foot"></p>
+</main>
+<audio id="pa" preload="auto"></audio>
+<script>
+const D=__DATA__;
+const $=id=>document.getElementById(id);
+const au=$('au');au.src=D.src;
+const T=D.duration, pct=t=>(100*t/T)+'%';
+const COL={intro:'#d6d3d1',outro:'#d6d3d1',verse:'#93c5fd',chorus:'#fca5a5',bridge:'#c4b5fd',solo:'#86efac',inst:'#86efac',break:'#fde68a',start:'#e7e5e4',end:'#e7e5e4'};
+const PAL=['#93c5fd','#fca5a5','#fde68a','#86efac','#c4b5fd','#f9a8d4','#67e8f9','#fdba74','#a5b4fc','#bef264'];
+const fmt=t=>Math.floor(t/60)+':'+(t%60).toFixed(1).padStart(4,'0');
+const DB=D.downbeats;
+const PV=[];  // 作ったプレビュー（tick から参照するので先に用意する）
+function pos(b){const i=Math.floor(b);if(i>=DB.length-1)return DB[DB.length-1];return DB[i]+(b-i)*(DB[i+1]-DB[i])}
+function barAt(t,half){let i=DB.findIndex(x=>x>t);if(i<0)i=DB.length;i-=1;if(i<0)return 0;const f=(t-DB[i])/((DB[i+1]||T)-DB[i]);return half?i+Math.round(f*2)/2:i+Math.round(f)}
+function barExact(t){let i=DB.findIndex(x=>x>t);if(i<0)i=DB.length;i-=1;if(i<0)return 0;return i+(t-DB[i])/((DB[i+1]||T)-DB[i])}
+$('sub').textContent=`${Math.round(D.bpm)} BPM ・ ${D.bars.length} 小節 ・ ${fmt(T)}`;
+const TOG=[];  // クリックで「残す / 消す」を切り替える帯（serve で開いたとき）
+function block(el,t0,t1,txt,col,cb,bars){const d=document.createElement('div');d.style.left=pct(t0);d.style.width=`calc(${pct(t1-t0)} - 2px)`;d.style.background=col;d.title=txt+` (${fmt(t0)}–${fmt(t1)})`;
+if(D.server&&bars){const pl=document.createElement('span');pl.className='pl';pl.textContent='▶';pl.title='ここから再生';pl.onclick=e=>{e.stopPropagation();cb()};d.append(pl,txt);d.title+=`・bar ${bars[0]}–${bars[1]}。クリックで残す / 消すを切り替え`;d.onclick=()=>toggle(bars[0],bars[1]);TOG.push({d,b0:bars[0],b1:bars[1]})}
+else{d.textContent=txt;d.onclick=cb}el.appendChild(d)}
+// セクションは小節の頭で描く（削除も小節の頭で切るので揃う）。拍の途中からの歌い出しは説明に出す
+const secT=s=>{if(!(s.bar1>s.bar0))return[s.start,s.end];const last=s.index===D.sections.length-1;return[s.index===0?0:pos(s.bar0),last?Math.max(pos(s.bar1),s.end):pos(s.bar1)]};
+const pickup=s=>s.index>0&&s.pickup>0.1;
+D.sections.forEach(s=>{const[t0,t1]=secT(s);const pk=pickup(s)?`（${(s.pickup).toFixed(2)} 秒前の ${fmt(s.start)} から歌い出し）`:'';block($('sec'),t0,t1,`${s.index} ${s.label}`,COL[s.label]||'#e5e7eb',()=>play(au,s.start),s.bar1>s.bar0?[s.bar0,s.bar1]:null);$('sec').lastChild.title+=pk});
+const gi={};
+D.phrases.forEach(p=>{const b0=D.bars[p.bar0],b1=D.bars[p.bar1-1];if(!b0)return;if(!(p.group in gi))gi[p.group]=Object.keys(gi).length;block($('phr'),b0.start,b1.end,p.group,PAL[gi[p.group]%PAL.length],()=>play(au,b0.start),[p.bar0,p.bar1])});
+D.bars.forEach(b=>{const d=document.createElement('div');d.style.left=pct(b.start);d.style.width=`calc(${pct(b.end-b.start)} - 1px)`;d.style.top=(34*(1-b.vox))+'px';d.style.background='#a8a29e';d.style.border='0';d.style.borderRadius='1px';d.title=`bar ${b.bar}`;d.onclick=()=>play(au,b.start);$('vox').appendChild(d)});
+let Z=1;
+const barStep=()=>Z>=6?1:Z>=3?2:4;
+function barLabels(){const el=$('bars');el.innerHTML='';const st=barStep();D.bars.forEach(b=>{if(b.bar%st)return;const s=document.createElement('span');s.style.left=pct(b.start);s.textContent=b.bar;el.appendChild(s)})}
+barLabels();
+D.sections.forEach(s=>{const[t0,t1]=secT(s);const tr=document.createElement('tr');tr.innerHTML=`<td>${s.index}</td><td>${s.label}</td><td>${s.bar0}–${s.bar1}（${s.bar1-s.bar0} 小節）</td><td>${fmt(t0)}–${fmt(t1)}${pickup(s)?`<span class="hint">（歌い出し ${fmt(s.start)}）</span>`:''}</td><td>${(t1-t0).toFixed(1)}s</td>`;tr.onclick=()=>play(au,s.start);$('tb').querySelector('tbody').appendChild(tr)});
+function drawWave(cv,peaks,dur,marks){let r=devicePixelRatio||1;if(cv.clientWidth*r>30000)r=30000/cv.clientWidth;cv.width=cv.clientWidth*r;cv.height=(cv.clientHeight||90)*r;const c=cv.getContext('2d');c.clearRect(0,0,cv.width,cv.height);c.fillStyle=getComputedStyle(document.body).color;c.globalAlpha=.55;const n=peaks.length,w=cv.width/n;peaks.forEach((p,i)=>{const h=p*cv.height*.9;c.fillRect(i*w,(cv.height-h)/2,Math.max(w,1),h)});c.globalAlpha=.25;(marks||[]).forEach(t=>c.fillRect(cv.width*t/dur,0,r,cv.height))}
+const cv=$('cv');
+const draw=()=>drawWave(cv,D.peaks,T,D.bars.filter(b=>b.bar%barStep()==0).map(b=>b.start));
+draw();addEventListener('resize',()=>{draw();redrawPreviews()});
+const sc=$('scroller');
+function setZoom(z,anchorT,anchorX){z=Math.max(1,Math.min(24,z));const w0=$('wrap').clientWidth;if(anchorT===undefined){anchorT=T*(sc.scrollLeft+sc.clientWidth/2)/w0;anchorX=sc.clientWidth/2}Z=z;$('wrap').style.width=(Z*100)+'%';$('zl').textContent='×'+(Math.round(Z*10)/10);barLabels();draw();sc.scrollLeft=anchorT/T*$('wrap').clientWidth-anchorX}
+$('zin').onclick=()=>setZoom(Z*1.6);$('zout').onclick=()=>setZoom(Z/1.6);$('zfit').onclick=()=>setZoom(1);
+sc.addEventListener('wheel',e=>{if(!(e.metaKey||e.ctrlKey))return;e.preventDefault();const r=sc.getBoundingClientRect();const x=e.clientX-r.left;const t=T*(sc.scrollLeft+x)/$('wrap').clientWidth;setZoom(Z*Math.exp(-e.deltaY*0.004),t,x)},{passive:false});
+const vol=$('vol');vol.value=localStorage.getItem('song-sections-vol')||0.8;
+function setVol(){[au,$('pa')].forEach(a=>a.volume=+vol.value);localStorage.setItem('song-sections-vol',vol.value)}
+vol.oninput=setVol;setVol();
+function follow(t){if(au.paused||Z<=1)return;const x=t/T*$('wrap').clientWidth;if(x<sc.scrollLeft||x>sc.scrollLeft+sc.clientWidth*0.9)sc.scrollLeft=x-sc.clientWidth*0.1}
+function play(a,t){[au,$('pa')].forEach(x=>{if(x!==a)x.pause()});a.currentTime=Math.max(0,t);a.play()}
+$('pp').onclick=()=>au.paused?play(au,au.currentTime):au.pause();
+au.onplay=()=>$('pp').textContent='❚❚ 停止';au.onpause=()=>$('pp').textContent='▶ 再生';
+(function tick(){const t=au.currentTime;$('head').style.left=pct(t);follow(t);const b=D.bars.findIndex(b=>t<b.end);$('now').textContent=`${fmt(t)} / bar ${b<0?D.bars.length:b}`;tickPreviews();requestAnimationFrame(tick)})();
+cv.addEventListener('mousemove',e=>{const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;$('hover').textContent=`カーソル ${fmt(t)} ・ bar ${barExact(t).toFixed(2)}`});
+cv.addEventListener('mouseleave',()=>$('hover').textContent='');
+$('foot').innerHTML=D.server?'':'削除してつなぐ所を画面で試すなら: <code>song-sections 曲</code>（解析してこの画面をサーバーで開く）';
+
+// ---------- 編集とプレビュー（song-sections serve で開いたときだけ） ----------
+const rmRows=[],muRows=[];
+const INSTR=['guitar','piano','vocals','drums','bass','other'];
+function numInput(v,cb){const i=document.createElement('input');i.type='number';i.step='0.5';i.min='0';i.value=v;i.oninput=cb;return i}
+function addRm(a,b,noRefresh){const row=document.createElement('div');row.className='row';const A=numInput(a,ovs),B=numInput(b,ovs);const x=document.createElement('button');x.textContent='×';x.onclick=()=>{row.remove();rmRows.splice(rmRows.indexOf(o),1);ovs()};const lab=document.createElement('span');lab.className='hint';const o={A,B,lab};row.append('bar',A,'〜',B,x,lab);$('rm').appendChild(row);rmRows.push(o);if(!noRefresh)ovs()}
+function addMu(n,a,b){const row=document.createElement('div');row.className='row';const S=document.createElement('select');INSTR.forEach(k=>{const op=document.createElement('option');op.value=op.textContent=k;S.appendChild(op)});S.value=n;S.onchange=ovs;const A=numInput(a,ovs),B=numInput(b,ovs);const x=document.createElement('button');x.textContent='×';const o={S,A,B};x.onclick=()=>{row.remove();muRows.splice(muRows.indexOf(o),1);ovs()};row.append(S,'bar',A,'〜',B,x);$('mu').appendChild(row);muRows.push(o);ovs()}
+function spec(){return{remove:rmRows.filter(o=>o.A.value!==''&&o.B.value!=='').map(o=>`${+o.A.value}-${+o.B.value}`),mute:muRows.filter(o=>o.A.value!==''&&o.B.value!=='').map(o=>`${o.S.value}:${+o.A.value}-${+o.B.value}`),search:$('search').checked,trim:$('trim').checked}}
+function intervals(){const iv=rmRows.map(o=>[+o.A.value,+o.B.value]).filter(([a,b])=>o_ok(a,b)).sort((x,y)=>x[0]-y[0]);const m=[];iv.forEach(([a,b])=>{if(m.length&&a<=m[m.length-1][1])m[m.length-1][1]=Math.max(m[m.length-1][1],b);else m.push([a,b])});return m}
+function o_ok(a,b){return Number.isFinite(a)&&Number.isFinite(b)&&b>a}
+function setIntervals(iv){$('rm').innerHTML='';rmRows.length=0;iv.forEach(([a,b])=>addRm(a,b,true));ovs()}
+function covered(a,b){return intervals().some(([x,y])=>x<=a&&b<=y)}
+function toggle(a,b){let iv=intervals();if(covered(a,b)){const out=[];iv.forEach(([x,y])=>{if(y<=a||x>=b)out.push([x,y]);else{if(x<a)out.push([x,a]);if(y>b)out.push([b,y])}});iv=out}else iv.push([a,b]);
+iv.sort((x,y)=>x[0]-y[0]);const m=[];iv.forEach(([x,y])=>{if(m.length&&x<=m[m.length-1][1])m[m.length-1][1]=Math.max(m[m.length-1][1],y);else m.push([x,y])});setIntervals(m)}
+function ovs(){const el=$('ovs');el.innerHTML='';
+const iv=intervals();TOG.forEach(t=>{const full=iv.some(([x,y])=>x<=t.b0&&t.b1<=y);const part=!full&&iv.some(([x,y])=>x<t.b1&&y>t.b0);t.d.classList.toggle('off',full);t.d.classList.toggle('part',part)});
+if(D.server){const cutT=iv.reduce((s,[a,b])=>s+pos(b)-pos(a),0);$('remain').textContent=iv.length?`残り ${fmt(T-cutT)}（元 ${fmt(T)}、${fmt(cutT)} 削除）`:''}rmRows.forEach(o=>{const a=+o.A.value,b=+o.B.value;if(!(b>a)){o.lab.textContent='';return}const t0=pos(a),t1=pos(b);o.lab.textContent=`${fmt(t0)}〜${fmt(t1)}（${(t1-t0).toFixed(1)} 秒）`;const d=document.createElement('div');d.className='ov cut';d.style.left=pct(t0);d.style.width=pct(t1-t0);el.appendChild(d)});muRows.forEach(o=>{const a=+o.A.value,b=+o.B.value;if(!(b>a))return;const d=document.createElement('div');d.className='ov mute';d.style.left=pct(pos(a));d.style.width=pct(pos(b)-pos(a));d.title=o.S.value+' を消す';el.appendChild(d)})}
+let drag=null;
+cv.addEventListener('mousedown',e=>{const r=cv.getBoundingClientRect();drag={x:e.clientX,t:T*(e.clientX-r.left)/r.width,half:e.altKey}});
+addEventListener('mousemove',e=>{if(!drag||!D.server)return;if(Math.abs(e.clientX-drag.x)<6)return;const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;let s=$('selov');if(!s){s=document.createElement('div');s.id='selov';s.className='ov sel';$('wrap').appendChild(s)}const a=pos(barAt(Math.min(t,drag.t),drag.half||e.altKey)),b=pos(barAt(Math.max(t,drag.t),drag.half||e.altKey));s.style.left=pct(a);s.style.width=pct(b-a)});
+addEventListener('mouseup',e=>{if(!drag)return;const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;const s=$('selov');if(s)s.remove();if(Math.abs(e.clientX-drag.x)<6||!D.server){play(au,drag.t)}else{const h=drag.half||e.altKey;const a=barAt(Math.min(t,drag.t),h),b=barAt(Math.max(t,drag.t),h);if(b>a){const iv=intervals();iv.push([a,b]);iv.sort((x,y)=>x[0]-y[0]);const m=[];iv.forEach(([x,y])=>{if(m.length&&x<=m[m.length-1][1])m[m.length-1][1]=Math.max(m[m.length-1][1],y);else m.push([x,y])});setIntervals(m)}}drag=null});
+function redrawPreviews(){PV.forEach(p=>drawWave(p.cv,p.r.peaks,p.r.duration,[]))}
+function tickPreviews(){const pa=$('pa');PV.forEach(p=>{p.head.style.display=pa.dataset.id===p.r.id?'block':'none';if(pa.dataset.id===p.r.id)p.head.style.left=(100*pa.currentTime/p.r.duration)+'%'})}
+function playPv(r,t){const pa=$('pa');if(pa.dataset.id!==r.id){pa.src=r.url;pa.dataset.id=r.id;pa.addEventListener('loadedmetadata',()=>play(pa,t),{once:true});pa.load()}else play(pa,t)}
+function card(r,sp){const c=document.createElement('div');c.className='card';const nw=r.joins.filter(j=>j.warnings.length).length;
+c.innerHTML=`<h3>版 ${r.id}<span class="hint">${fmt(r.duration)}（元 ${fmt(T)}）・ 削除 ${sp.remove.join(', ')||'なし'}${sp.mute.length?' ・ 楽器を消す '+sp.mute.join(', '):''}${sp.search?'':' ・ 探索なし'}${r.trimmed&&(r.trimmed[0]||r.trimmed[1])?` ・ 無音を削除（前 ${r.trimmed[0].toFixed(2)} 秒・後ろ ${r.trimmed[1].toFixed(2)} 秒）`:''}</span><span class="${nw?'warn':'ok'}">${nw?'⚠ 警告 '+nw+' 件':'警告なし'}</span></h3>`;
+const ctl=document.createElement('div');ctl.className='ctl';const pb=document.createElement('button');pb.textContent='▶ 頭から';pb.onclick=()=>playPv(r,0);const st=document.createElement('button');st.textContent='❚❚ 停止';st.onclick=()=>$('pa').pause();ctl.append(pb,st);
+const back=document.createElement('button');back.textContent='この設定を編集に戻す';back.onclick=()=>{[...rmRows].forEach(()=>{});$('rm').innerHTML='';rmRows.length=0;$('mu').innerHTML='';muRows.length=0;sp.remove.forEach(x=>{const[a,b]=x.split('-');addRm(+a,+b)});sp.mute.forEach(x=>{const[n,rg]=x.split(':');const[a,b]=rg.split('-');addMu(n,+a,+b)});$('search').checked=sp.search;$('trim').checked=sp.trim!==false;$('edit').scrollIntoView({behavior:'smooth'})};ctl.append(back);
+const sv=document.createElement('button');sv.textContent='保存';sv.title='設定が分かる名前で書き出す（名前から同じ物を作り直せる）';const msg=document.createElement('span');msg.className='hint';msg.textContent=r.name+'.wav';
+sv.onclick=async()=>{sv.disabled=true;const res=await fetch('/api/save',{method:'POST',body:JSON.stringify({id:r.id})}).then(x=>x.json());sv.disabled=false;msg.textContent=res.error?res.error:'保存しました: '+res.path};ctl.append(sv,msg);c.appendChild(ctl);
+const w=document.createElement('div');w.className='wrap';const pcv=document.createElement('canvas');pcv.style.height='70px';w.appendChild(pcv);
+r.joins.forEach(j=>{const m=document.createElement('div');m.className='jm'+(j.warnings.length?' w':'');m.style.left=(100*j.t_out/r.duration)+'%';w.appendChild(m)});
+const head=document.createElement('div');head.className='head';head.style.display='none';w.appendChild(head);c.appendChild(w);
+pcv.onclick=e=>{const b=pcv.getBoundingClientRect();playPv(r,r.duration*(e.clientX-b.left)/b.width)};
+const tb=document.createElement('table');tb.innerHTML='<thead><tr><th>つなぎ目（この版の時刻）</th><th>小節</th><th>元の曲の時刻</th><th>歌</th><th>確認</th></tr></thead>';const bd=document.createElement('tbody');
+r.joins.forEach(j=>{const tr=document.createElement('tr');const b1=document.createElement('button');b1.textContent=`▶ ${fmt(j.t_out)} の 3 秒前から`;b1.onclick=()=>playPv(r,j.t_out-3);const b2=document.createElement('button');b2.textContent='元の曲で聴く';b2.title='元の曲のつなぎ目の前（消す前の流れ）';b2.onclick=()=>play(au,j.t_from-3);
+const td=x=>{const t=document.createElement('td');if(typeof x==='string')t.innerHTML=x;else t.append(...x);return t};
+tr.append(td([b1]),td(`${j.bar_from} → ${j.bar_to}${j.bar_from!==j.bar_from_req?'':''}`),td([`${fmt(j.t_from)} → ${fmt(j.t_to)} `,b2]),td(`${(j.vocal_out*1000).toFixed(0)}ms で止めて ${(j.vocal_in*1000).toFixed(0)}ms から`),td(j.warnings.length?`<span class="warn">⚠ ${j.warnings.join('、')}</span>`:'<span class="ok">問題なし</span>'));bd.appendChild(tr)});
+tb.appendChild(bd);c.appendChild(tb);
+$('pvs').prepend(c);const p={r,cv:pcv,head};PV.push(p);requestAnimationFrame(()=>drawWave(pcv,r.peaks,r.duration,[]))}
+if(D.server){$('edit').hidden=false;$('wlabel').textContent='波形（クリックで再生・ドラッグで削除範囲を追加）';
+document.querySelectorAll('.lname').forEach(l=>{if(l.textContent.startsWith('セクション'))l.textContent='セクション（allin1 の推定。クリックで残す / 消す、▶ で再生）';if(l.textContent.startsWith('4 小節'))l.textContent='4 小節ごとのフレーズ（同じ文字 = 似たメロディと和音。クリックで残す / 消す）'});
+$('addrm').onclick=()=>addRm('','');$('addmu').onclick=()=>addMu('guitar','','');
+$('go').onclick=async()=>{const sp=spec();if(!sp.remove.length&&!sp.trim){$('status').innerHTML='<span class="err">削除する範囲を入れてください</span>';return}$('go').disabled=true;$('status').textContent='作っています…（初めて使う楽器の分離は数分かかる）';const t0=performance.now();
+try{const res=await fetch('/api/cut',{method:'POST',body:JSON.stringify(sp)}).then(x=>x.json());if(res.error){$('status').innerHTML=`<span class="err">${res.error}</span>`}else{$('status').textContent=`版 ${res.id} を作りました（${((performance.now()-t0)/1000).toFixed(1)} 秒）`;card(res,sp)}}catch(e){$('status').innerHTML=`<span class="err">サーバーに繋がりません（song-sections serve は動いていますか）</span>`}$('go').disabled=false}}
+</script>
+"""
+
+
+# --------------------------------------------------------------------------------------
+# cut
+# --------------------------------------------------------------------------------------
+def _parse_ranges(specs):
+    out = []
+    for s in specs:
+        a, b = s.split("-")
+        a, b = float(a), float(b)
+        if not a < b:
+            raise ValueError(f"範囲の始まりが終わりより後ろです: {s}")
+        out.append((a, b))
+    out.sort()
+    for (a0, b0), (a1, b1) in zip(out, out[1:]):
+        if a1 < b0:
+            raise ValueError(f"範囲が重なっています: {a0:g}-{b0:g} と {a1:g}-{b1:g}")
+    return out
+
+
+def _mmss(t):
+    return f"{int(t // 60)}:{t % 60:04.1f}"
+
+
+class Cutter:
+    """曲・歌の分離結果・特徴量を読み込んでおき、削除範囲を変えながら何度でもつなぎ直す."""
+
+    def __init__(self, song: Path):
+        import librosa
+        import numpy as np
+        import soundfile as sf
+
+        self.song = song
+        self.cache, a1 = run_allin1(song)
+        y, sr = sf.read(str(song), always_2d=True)
+        self.y = y.T.astype(np.float64)  # (ch, n)
+        self.sr = sr
+        self.voc = self.read_stem(roformer_vocals(song, self.cache))
+        db = list(a1["downbeats"])
+        self.dur = self.y.shape[1] / sr
+        if db[-1] < self.dur - 0.5:
+            db.append(self.dur)
+        self.db = db
+        self.beat = 60.0 / a1["bpm"]
+        self._parts = {}
+
+        # 和音と音色の特徴（つなぐ 2 点の前後が似ているかを測る）
+        self.hop = 512
+        mono = librosa.resample(self.y.mean(0), orig_sr=sr, target_sr=22050)
+        self.C = librosa.feature.chroma_cqt(y=mono, sr=22050, hop_length=self.hop)
+        M = librosa.feature.mfcc(y=mono, sr=22050, hop_length=self.hop, n_mfcc=20)
+        self.Mz = (M - M.mean(1, keepdims=True)) / (M.std(1, keepdims=True) + 1e-9)
+        # 歌の音量の包絡（声の途切れ目・言葉の切れ目を探す）
+        self.vr = librosa.feature.rms(y=librosa.resample(self.voc.mean(0), orig_sr=sr, target_sr=22050),
+                                      frame_length=1024, hop_length=128)[0]
+        self.vref = np.percentile(self.vr, 95) + 1e-9
+        # 曲の中で普通に出てくる、隣り合うサンプルの差の大きさ（打撃音の立ち上がりなど）
+        self.jump_p9999 = float(np.percentile(np.abs(np.diff(self.y.mean(0))), 99.99))
+
+    def read_stem(self, path):
+        import librosa
+        import numpy as np
+        import soundfile as sf
+
+        x, ssr = sf.read(str(path), always_2d=True)
+        x = x.T
+        if ssr != self.sr:
+            x = librosa.resample(x, orig_sr=ssr, target_sr=self.sr)
+        if x.shape[0] != self.y.shape[0]:
+            x = np.repeat(x.mean(0, keepdims=True), self.y.shape[0], 0)
+        return np.pad(x, ((0, 0), (0, max(0, self.y.shape[1] - x.shape[1]))))[:, : self.y.shape[1]]
+
+    def pos(self, b):
+        """小節番号（40.5 = 40 小節の真ん中 = 3 拍目の頭）を秒にする."""
+        import numpy as np
+
+        db = self.db
+        i = int(np.floor(b))
+        if i >= len(db) - 1:
+            return db[-1]
+        return db[i] + (b - i) * (db[i + 1] - db[i])
+
+    def vox_at(self, t, w=0.06):
+        import librosa
+
+        f0, f1 = librosa.time_to_frames([max(t - w, 0), t + w], sr=22050, hop_length=128)
+        return float(self.vr[f0:max(f1, f0 + 1)].max() / self.vref)
+
+    def parts(self, model, names):
+        if model not in self._parts:
+            dm = self.cache / "demix" / model / "track"
+            if not all((dm / f"{n}.wav").exists() for n in names):
+                import subprocess
+
+                print(f"Demucs（{model}）で音源を分離しています…", file=sys.stderr)
+                subprocess.run([sys.executable, "-m", "demucs", "-n", model, "-d", _device(), "-o",
+                                str(self.cache / "demix"), str(_wav(self.song, self.cache))], check=True)
+            self._parts[model] = {n: self.read_stem(dm / f"{n}.wav") for n in names}
+        return self._parts[model]
+
+    def render(self, remove, mute=(), search=True, xfade_ms=20.0, trim_silence=True):
+        """削除範囲（"8-24" の並び）と楽器を消す指定（"guitar:40-40.5"）から、つないだ音とつなぎ目の情報を返す."""
+        import librosa
+        import numpy as np
+
+        y, voc, sr, db, beat, pos, vox_at = self.y, self.voc, self.sr, self.db, self.beat, self.pos, self.vox_at
+        dur = self.dur
+
+        # 指定した小節で楽器を 1 つ消す（例: ギターソロの頭だけ残して歌の語尾を伸ばすときにギターを抜く）。
+        # 元の音からその楽器を引くと分離の誤差が残るので、その区間はほかの楽器の分離結果を足し合わせて作る
+        for spec in mute or []:
+            name, rng = spec.split(":")
+            b0, b1 = (float(x) for x in rng.split("-"))
+            if name in STEMS:
+                parts = self.parts("htdemucs", STEMS)
+            elif name in STEMS6:
+                parts = self.parts("htdemucs_6s", ("vocals", "drums", "bass", "other") + STEMS6)
+            else:
+                raise ValueError(f"消せる楽器は {', '.join(STEMS + STEMS6)} のどれか: {name}")
+            t0, t1 = pos(b0), pos(b1)
+            # ほかのパートにもその楽器の音がにじんでいるので、その楽器が強い時間・周波数の成分を抑える
+            w0, w1 = max(int((t0 - 0.3) * sr), 0), min(int((t1 + 0.3) * sr), y.shape[1])
+            Gm = np.abs(librosa.stft(parts[name][:, w0:w1], n_fft=2048, hop_length=512)) ** 2
+
+            def suppress(x):
+                X = librosa.stft(x[:, w0:w1], n_fft=2048, hop_length=512)
+                P = np.abs(X) ** 2
+                out = x.copy()
+                out[:, w0:w1] = librosa.istft(X * (P / (P + 2.0 * Gm + 1e-12)), hop_length=512, length=w1 - w0)
+                return out
+
+            # 歌のパートは抑えない（歌と楽器は同じ音域で重なるので、抑えると歌が痩せる。分離した歌には、
+            # 歌っていない所で楽器がほとんど混ざっていないので、そのまま使ってよい）
+            cleaned = {n: (x if n == "vocals" else suppress(x)) for n, x in parts.items() if n != name}
+            rest = sum(cleaned.values())
+            if name != "vocals":
+                # 歌はつなぎ目と同じ BS-RoFormer の分離結果を使う
+                rest = rest - cleaned["vocals"] + voc
+                rest_voc = voc
+            else:
+                rest_voc = np.zeros_like(voc)
+            g = np.zeros(y.shape[1])
+            fade = int(0.03 * sr)
+            i0, i1 = int(round(t0 * sr)), int(round(t1 * sr))
+            g[i0:i1] = 1
+            g[max(i0 - fade, 0):i0] = np.linspace(0, 1, i0 - max(i0 - fade, 0), endpoint=False)
+            g[i1:i1 + fade] = np.linspace(1, 0, len(g[i1:i1 + fade]), endpoint=False)
+            y = y * (1 - g) + rest * g
+            voc = voc * (1 - g) + rest_voc * g
+
+        # 伴奏 = 元の音 − 歌。分離の誤差も伴奏側に入るので、歌 + 伴奏 は元の音と完全に一致する
+        inst = y - voc
+
+        C, Mz, hop = self.C, self.Mz, self.hop
+
+        def ctx(t, sign):
+            """t の直前（sign=-1）または直後（+1）の 2 拍の特徴."""
+            a, b = (t - 2 * beat, t) if sign < 0 else (t, t + 2 * beat)
+            f0, f1 = librosa.time_to_frames([max(a, 0), max(b, 0.05)], sr=22050, hop_length=hop)
+            f1 = max(f1, f0 + 1)
+            c = C[:, f0:f1].mean(1)
+            return np.r_[c / (np.linalg.norm(c) + 1e-9), 0.3 * Mz[:, f0:f1].mean(1) / 20]
+
+        def sim(u, v):
+            return float(u @ v / (np.linalg.norm(u) * np.linalg.norm(v) + 1e-9))
+
+        # 後ろ側の歌を入れる位置の候補: つなぎ目の 2.5 拍前〜2.5 拍後。前は 2 拍前から歌い出すアウフタクト、
+        # 後ろは消す部分の語尾が小節の頭を越えて伸びている分を待てる範囲
+        vcands = np.arange(-2.5 * beat, 2.5 * beat + 1e-9, beat / 8)
+
+        def best_vocal(ta, tb):
+            """前側の歌を止める位置 ra と、後ろ側の歌を入れる位置 rb を選ぶ.
+
+            どちらも声が途切れている瞬間を選ぶ。両側で同時に途切れる瞬間が無いとき（前側は次のフレーズの
+            食い込みが始まり、後ろ側は消す部分の語尾がまだ鳴っている）は ra < rb にし、間は伴奏だけにする。
+            """
+            vB = np.array([vox_at(tb + r) for r in vcands])
+            # 前側の歌は小節の頭までに止める。頭の後の歌（頭で歌い出す言葉や、頭を越えて伸びる音）は消す部分の
+            # 歌として聞こえる。止める位置は声の谷（言葉と言葉の切れ目）を 1/32 拍刻みで探す
+            racs = np.arange(-2.5 * beat, 0.03 + 1e-9, beat / 32)
+            vAs = [vox_at(ta + r, w=0.025) for r in racs]
+            best = None
+            for ra, va in zip(racs, vAs):
+                for k in range(len(vcands)):
+                    rb = vcands[k]
+                    if rb < ra:
+                        continue
+                    c = max(va, vB[k]) + 0.02 * (abs(ra) + abs(rb)) / beat + 0.03 * (rb - ra) / beat
+                    if best is None or c < best[0]:
+                        best = (c, float(ra), float(rb))
+            return best
+
+        joins = []
+        for a, b in _parse_ranges(remove):
+            best = None
+            for da in (-1, 0, 1) if search else (0,):
+                for dbb in (-1, 0, 1) if search else (0,):
+                    ia, ib = a + da, b + dbb
+                    if not (0 < ia < ib < len(db) - 1 + 1e-9):
+                        continue
+                    ta, tb = pos(ia), pos(ib)
+                    # 「つなぎ目の前 = 本来 tb の前に来る音」「つなぎ目の後 = 本来 ta の後に来る音」が似ているほど自然
+                    sc = sim(ctx(ta, -1), ctx(tb, -1)) + sim(ctx(ta, +1), ctx(tb, +1))
+                    vc = best_vocal(ta, tb)
+                    # 指定どおりの位置を優先し、歌が鳴ったまま切り替わる組は避ける
+                    total = sc - 0.3 * (abs(da) + abs(dbb)) - 0.5 * vc[0]
+                    if best is None or total > best[0]:
+                        best = (total, sc, ia, ib, vc)
+            if best is None:
+                raise ValueError(f"範囲 {a:g}-{b:g} は曲の外です（小節は 1〜{len(db) - 2}）")
+            _, sc, ia, ib, (vcost, ra, rb) = best
+            ta, tb = pos(ia), pos(ib)
+            joins.append(dict(bar_from=ia, bar_to=ib, t_from=ta, t_to=tb, score=round(sc, 3), vocal_out=round(ra, 3),
+                              vocal_in=round(rb, 3), vocal_level=round(vcost, 3)))
+
+        # 出力を組み立てる: 元の音を区間ごとにつなぎ、つなぎ目の前後 W 秒だけ分離音源から合成する
+        W = max(3.5 * beat, 1.5)  # 歌の切り替え（最大 2.5 拍前）とフェードが収まる長さ
+        keep = []
+        cur = 0.0
+        for j in joins:
+            keep.append((cur, j["t_from"]))
+            cur = j["t_to"]
+        keep.append((cur, dur))
+
+        def S(t):
+            return int(round(t * sr))
+
+        xf_inst = int(xfade_ms / 1000 * sr)
+        xf_voc = int(0.04 * sr)
+        xf_mix = int(0.08 * sr)
+
+        def limit(x, ceil=0.98):
+            """つなぎ目で歌と伴奏が別の場所から重なると音圧が元より上がるので、そこだけ抑える."""
+            from scipy.ndimage import maximum_filter1d, uniform_filter1d
+
+            env = maximum_filter1d(np.abs(x).max(0), size=int(0.012 * sr))
+            env = uniform_filter1d(maximum_filter1d(env, size=int(0.03 * sr)), size=int(0.03 * sr))
+            return x * np.minimum(1.0, ceil / np.maximum(env, 1e-9))
+
+        def ramp(n):
+            x = np.linspace(0, 1, n, endpoint=False)
+            return np.sin(0.5 * np.pi * x) ** 2  # sum-to-one fade for correlated (same-song) audio
+
+        out = y[:, S(keep[0][0]): S(keep[0][1])].copy()
+        for j, (k0, k1) in zip(joins, keep[1:]):
+            ta, tb = j["t_from"], j["t_to"]
+            # 合成区間: 出力上で ta-W .. ta+W。前半は A 側（ta の前）、後半は B 側（tb の後）
+            nA = S(W)
+            pre_orig = out[:, -nA:]  # 置き換える前の元の音（A 側）
+            out = out[:, :-nA]
+
+            def seg(arr, t0, t1):
+                return arr[:, S(t0): S(t1)]
+
+            def pair(arr):
+                A = seg(arr, ta - W, ta + W)
+                B = seg(arr, tb - W, tb + W)
+                n = min(A.shape[1], B.shape[1])
+                return A[:, :n], B[:, :n], n
+
+            def switch(arr, r, xf):
+                """arr を出力上 ta+r で A→B に切り替えた 2W 秒の信号."""
+                A, B, n = pair(arr)
+                c = nA + int(round(r * sr))
+                g = np.zeros(n)
+                g[c:] = 1
+                s0 = max(c - xf, 0)
+                g[s0:c] = ramp(c - s0)
+                return A * (1 - g) + B * g
+
+            def switch_gap(arr, ra, rb, xf):
+                """前側を ta+ra で止め、後ろ側を ta+rb から入れる（ra < rb の間は無音）."""
+                A, B, n = pair(arr)
+                ca, cb = nA + int(round(ra * sr)), nA + int(round(rb * sr))
+                gA = np.ones(n)
+                gA[ca + xf:] = 0
+                gA[ca:ca + xf] = 1 - ramp(len(gA[ca:ca + xf]))
+                gB = np.zeros(n)
+                gB[cb:] = 1
+                s0 = max(cb - xf, 0)
+                gB[s0:cb] = ramp(cb - s0)
+                return A * gA + B * gB
+
+            inst_r = -xfade_ms / 1000 * 0.5 - 0.005  # 小節の頭の打撃音の手前で終える
+            mixw = switch(inst, inst_r + xfade_ms / 2000, xf_inst) + switch_gap(voc, j["vocal_out"] - xf_voc / sr,
+                                                                                j["vocal_in"] + xf_voc / sr / 2, xf_voc)
+            postB = seg(y, tb + W, k1)
+            # 元の音 → 合成 → 元の音 の切り替えは、両者がほぼ同じ音なので短いフェードで聞こえない
+            g = np.ones(mixw.shape[1])
+            g[:xf_mix] = ramp(xf_mix)
+            g[-xf_mix:] = 1 - ramp(xf_mix)
+            head = pre_orig[:, :xf_mix] * (1 - g[:xf_mix])
+            tailB = seg(y, tb + W - xf_mix / sr, tb + W)
+            tail = tailB[:, : xf_mix] * (1 - g[-xf_mix:])[: tailB.shape[1]]
+            mixw = limit(mixw) * g
+            mixw[:, :xf_mix] += head
+            mixw[:, -tail.shape[1]:] += tail
+            out = np.concatenate([out, mixw, postB], axis=1)
+
+        peak = np.abs(out).max()
+        if peak > 1.0:
+            out *= 1.0 / peak
+
+        # 前後の無音を削る: -60dBFS を超える最初と最後の音の手前・後ろで切り、短いフェードで切れ目を消す
+        head_cut = tail_cut = 0.0
+        if trim_silence:
+            env = np.abs(out).max(0)
+            loud = np.flatnonzero(env > 10 ** (-60 / 20))
+            if len(loud):
+                i0 = max(int(loud[0]) - int(0.005 * sr), 0)
+                i1 = min(int(loud[-1]) + int(0.05 * sr), out.shape[1])
+                head_cut, tail_cut = i0 / sr, (out.shape[1] - i1) / sr
+                out = out[:, i0:i1].copy()
+                fi, fo = min(int(0.005 * sr), out.shape[1]), min(int(0.05 * sr), out.shape[1])
+                out[:, :fi] *= np.linspace(0, 1, fi)
+                out[:, out.shape[1] - fo:] *= np.linspace(1, 0, fo)
+        self.trimmed = (round(head_cut, 3), round(tail_cut, 3))
+
+        # つなぎ目の前後 0.5 秒で、隣り合うサンプルの差がいちばん大きい所を、元の曲の同じ音の所と比べる。
+        # 元の曲より大きく、しかも曲の中で普通に出てくる差（打撃音の立ち上がりなど）も超えていれば、
+        # つなぎ目で生まれた段差（プチッという音）
+        mo, my = out.mean(0), self.y.mean(0)
+        t_out = 0.0
+
+        def cut_mid_note(t):
+            """歌を切り替える所が、声の途切れ目でも言葉の切れ目（前後 0.15 秒の声の半分以下の谷）でもない."""
+            lv = vox_at(t, w=0.02)
+            around = max(vox_at(t + dt, w=0.02) for dt in np.linspace(-0.15, 0.15, 13))
+            return lv > 0.15 and lv > 0.5 * around
+
+        for j, (k0, k1) in zip(joins, keep):
+            t_out += k1 - k0
+            j["t_out"] = round(t_out - head_cut, 3)
+            i, w = int(round(j["t_out"] * sr)), int(0.5 * sr)
+            d = np.abs(np.diff(mo[max(i - w, 0): i + w]))
+            k = int(np.argmax(d))
+            rel = (k - min(w, i)) / sr
+            src = (j["t_to"] if rel >= 0 else j["t_from"]) + rel
+            si = int(round(src * sr))
+            ref = np.abs(np.diff(my[max(si - 200, 0): si + 200])).max()
+            j["click"] = bool(d[k] > ref * 1.2 + 0.02 and d[k] > self.jump_p9999)
+            j["mid_note"] = bool(cut_mid_note(j["t_from"] + j["vocal_out"]) or cut_mid_note(j["t_to"] + j["vocal_in"]))
+            j["warnings"] = (["歌を音の途中で切り替えている"] if j["mid_note"] else []) + (
+                ["つなぎ目に音の段差がある"] if j["click"] else [])
+        return out, joins, keep
+
+    def write(self, out, dst: Path):
+        import soundfile as sf
+
+        sf.write(str(dst), out.T, self.sr, subtype="PCM_24" if dst.suffix.lower() in (".wav", ".flac") else None)
+
+
+def _join_line(j):
+    return (f"  {_mmss(j['t_out'])}  bar {j['bar_from']:g} → {j['bar_to']:g}（元 {_mmss(j['t_from'])} → "
+            f"{_mmss(j['t_to'])}）  似ている度 {j['score']:.2f} / 2  歌 {j['vocal_out']*1000:+.0f}ms で止めて "
+            f"{j['vocal_in']*1000:+.0f}ms から（声の残り {j['vocal_level']:.2f}）"
+            + ("  ⚠ " + "、".join(j["warnings"]) if j["warnings"] else ""))
+
+
+def cut(args):
+    if not args.remove and not args.trim:
+        sys.exit("--remove を指定してください")
+    c = Cutter(Path(args.song).resolve())
+    try:
+        out, joins, keep = c.render(args.remove, args.mute or [], args.search, args.xfade_ms, args.trim)
+    except ValueError as e:
+        sys.exit(str(e))
+    name = _default_name(c.song.stem, args.remove, args.mute or [], args.search, args.trim, args.xfade_ms) + ".wav"
+    dst = Path(args.output) if args.output else _default_dir(c.song)
+    if dst.is_dir() or not dst.suffix:
+        dst = dst / name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    c.write(out, dst)
+    h, t = c.trimmed
+    print(f"{dst}  {_mmss(out.shape[1] / c.sr)}（元 {_mmss(c.dur)}）" + (f"  前の無音 {h:.2f} 秒・後ろの無音 {t:.2f} 秒を削除" if h or t else ""))
+    for j in joins:
+        print(_join_line(j))
+    if args.report:
+        Path(args.report).write_text(json.dumps(dict(joins=joins, kept=keep), ensure_ascii=False, indent=1))
+
+
+def _default_name(stem, remove, mute=(), search=True, trim=True, xfade_ms=20.0):
+    """書き出すファイル名の既定。作ったときの設定を全部入れ、名前から同じ物を作り直せるようにする.
+
+    曲名_削除8-24_40-56[_guitar40-40.5抜き][_探索なし][_無音残し][_xfade40ms]。範囲が無ければ 曲名_無音削除。
+    既定どおりの設定（探索あり・無音を削る・xfade 20ms）は名前に入れない。
+    """
+    name = f"{stem}_削除" + "_".join(remove) if remove else f"{stem}_無音削除"
+    for m in mute or []:
+        name += "_" + m.replace(":", "") + "抜き"
+    if not search:
+        name += "_探索なし"
+    if not trim:
+        name += "_無音残し"
+    if float(xfade_ms) != 20.0:
+        name += f"_xfade{float(xfade_ms):g}ms"
+    return name
+
+
+def _default_dir(song: Path) -> Path:
+    """解析結果と書き出しの既定の置き場所: 曲と同じフォルダの analysis/."""
+    return song.parent / "analysis"
+
+
+def serve(args):
+    """解析の画面に削除範囲の編集とプレビューを付けて、ローカルの HTTP サーバーで開く."""
+    import shutil
+    import tempfile
+    import threading
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    song = Path(args.song).resolve()
+    outdir = Path(args.out).resolve() if args.out else _default_dir(song)
+    print("解析結果を読み込んでいます…", file=sys.stderr)
+    data = analysis_data(song)
+    cutter = Cutter(song)
+    page = _page(data, song, "/audio/original", server=True).encode()
+    tmp = Path(tempfile.mkdtemp(prefix="song-sections-"))
+    previews = {}
+    lock = threading.Lock()
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body: bytes, ctype):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj, code=200):
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+        def _file(self, path: Path, ctype):
+            # <audio> のシークには Range 要求への応答が要る
+            size = path.stat().st_size
+            rng = self.headers.get("Range")
+            start, end = 0, size - 1
+            if rng and rng.startswith("bytes="):
+                a, _, b = rng[6:].partition("-")
+                start = int(a) if a else max(size - int(b), 0)
+                end = int(b) if a and b else size - 1
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            with open(path, "rb") as f:
+                f.seek(start)
+                remain = end - start + 1
+                while remain > 0:
+                    chunk = f.read(min(1 << 20, remain))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    remain -= len(chunk)
+
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                self._send(200, page, "text/html; charset=utf-8")
+            elif self.path == "/audio/original":
+                ext = song.suffix.lower().lstrip(".")
+                self._file(song, {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}.get(ext, "audio/" + ext))
+            elif self.path.startswith("/preview/"):
+                pid = self.path.split("/")[-1].split(".")[0]
+                if pid in previews:
+                    self._file(previews[pid]["path"], "audio/wav")
+                else:
+                    self._send(404, b"not found", "text/plain")
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            try:
+                if self.path == "/api/cut":
+                    remove = [r for r in body.get("remove", []) if r]
+                    mute = [m for m in body.get("mute", []) if m]
+                    if not remove and not body.get("trim", True):
+                        raise ValueError("削除する範囲がありません")
+                    with lock:
+                        out, joins, keep = cutter.render(remove, mute, bool(body.get("search", True)),
+                                                         float(body.get("xfade_ms", 20)), bool(body.get("trim", True)))
+                        trimmed = cutter.trimmed
+                        pid = str(len(previews) + 1)
+                        path = tmp / f"{pid}.wav"
+                        cutter.write(out, path)
+                    name = _default_name(song.stem, remove, mute, bool(body.get("search", True)),
+                                         bool(body.get("trim", True)), float(body.get("xfade_ms", 20)))
+                    previews[pid] = dict(path=path, name=name)
+                    self._json(dict(id=pid, url=f"/preview/{pid}.wav", duration=out.shape[1] / cutter.sr,
+                                    joins=joins, kept=keep, peaks=_peaks_of(out.mean(0)[::5]), trimmed=trimmed,
+                                    name=name))
+                elif self.path == "/api/save":
+                    pv = previews[str(body["id"])]
+                    name = pv["name"] + ".wav"
+                    outdir.mkdir(parents=True, exist_ok=True)
+                    dst = outdir / name
+                    shutil.copyfile(pv["path"], dst)
+                    print(f"保存: {dst}", file=sys.stderr)
+                    self._json(dict(path=str(dst)))
+                else:
+                    self._send(404, b"not found", "text/plain")
+            except (ValueError, KeyError) as e:
+                self._json(dict(error=str(e)), 400)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), H)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    print(f"→ {url}（Ctrl-C で終了。保存先 {outdir}）", file=sys.stderr)
+    if not args.no_open:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def open_(args):
+    """解析して HTML と JSON を書き出し、そのまま画面（サーバー）を開く."""
+    analyze(args)
+    serve(args)
+
+
+COMMANDS = ("open", "analyze", "cut", "serve")
+
+
+def main():
+    # 「song-sections 曲」だけなら open（解析 → 画面を開く）
+    if len(sys.argv) > 1 and sys.argv[1] not in COMMANDS and not sys.argv[1].startswith("-"):
+        sys.argv.insert(1, "open")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = p.add_subparsers(dest="cmd", required=True)
+    o = sp.add_parser("open", help="解析して HTML を書き出し、画面（ローカルのサーバー）を開く。「song-sections 曲」と同じ")
+    o.add_argument("song")
+    o.add_argument("-o", "--out", help="解析結果と「保存」の書き出し先（既定: 曲のフォルダの analysis/）")
+    o.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
+    o.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
+    o.set_defaults(fn=open_)
+    a = sp.add_parser("analyze", help="構成を解析して JSON と確認用 HTML を作る")
+    a.add_argument("song")
+    a.add_argument("-o", "--out", help="出力先ディレクトリ（既定: 曲のフォルダの analysis/）")
+    a.set_defaults(fn=analyze)
+    c = sp.add_parser("cut", help="小節の範囲を削除してつなぐ")
+    c.add_argument("song")
+    c.add_argument("--remove", action="append", default=[], metavar="BAR0-BAR1",
+                   help="削除する小節（終わりは含まない）。40.5 のように半端も可（3 拍目の頭）。複数指定可")
+    c.add_argument("-o", "--output", help="書き出す先。ディレクトリならその中に既定の名前で（既定: 曲のフォルダの analysis/。"
+                                          "名前は 曲名_削除8-24_40-56 のように設定が分かるもの）")
+    c.add_argument("--no-search", dest="search", action="store_false",
+                   help="つなぎ位置を前後 1 小節から探さず、指定した小節の頭で切る")
+    c.add_argument("--xfade-ms", type=float, default=20, help="伴奏のクロスフェードの長さ（既定 20ms）")
+    c.add_argument("--mute", action="append", metavar="STEM:BAR0-BAR1",
+                   help="指定した小節で楽器を消す（vocals / drums / bass / other / guitar / piano）。複数指定可")
+    c.add_argument("--keep-silence", dest="trim", action="store_false", help="前後の無音を削らない（既定は削る）")
+    c.add_argument("--report", help="つなぎ目の情報を JSON で書き出す")
+    c.set_defaults(fn=cut)
+    v = sp.add_parser("serve", help="解析の画面で削除範囲を選び、つないだ音をその場で聴く（ローカルのサーバー）")
+    v.add_argument("song")
+    v.add_argument("-o", "--out", help="「保存」で書き出す先（既定: 曲のフォルダの analysis/）")
+    v.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
+    v.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
+    v.set_defaults(fn=serve)
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
