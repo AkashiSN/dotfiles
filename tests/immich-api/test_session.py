@@ -314,6 +314,21 @@ class LogoutStatusTest(StateTestCase):
             self.assertEqual(session.logout(f.url), "expired")
             self.assertFalse(self.state_file.exists())
 
+    def test_logout_when_parent_is_gone_removes_state(self):
+        with FakeImmich() as f:
+            f.routes[("DELETE", "/api/sessions/old-parent")] = (404, {"message": "Not found"})
+            self.put_state(f.url)
+            self.assertEqual(session.logout(f.url), "gone")
+            self.assertFalse(self.state_file.exists())
+
+    def test_logout_other_error_keeps_state(self):
+        with FakeImmich() as f:
+            f.routes[("DELETE", "/api/sessions/old-parent")] = (500, {"message": "x"})
+            self.put_state(f.url)
+            with self.assertRaises(client.ApiError):
+                session.logout(f.url)
+            self.assertTrue(self.state_file.exists())
+
     def test_logout_without_state(self):
         self.assertEqual(session.logout("http://127.0.0.1:1"), "none")
 
@@ -461,6 +476,15 @@ class CliSessionTest(StateTestCase):
             self.assertEqual(code, 0)
             self.assertIn("ログアウト", out)
             self.assertFalse(self.state_file.exists())
+
+    def test_logout_gone_command_explains(self):
+        with FakeImmich() as f:
+            f.routes[("DELETE", "/api/sessions/old-parent")] = (404, {"message": "Not found"})
+            self.put_state(f.url)
+            code, out, _ = self.run_cli(["logout"], f.url)
+        self.assertEqual(code, 0)
+        self.assertIn("見つかりませんでした", out)
+        self.assertFalse(self.state_file.exists())
 
     def test_logout_expired_mentions_settings(self):
         with FakeImmich() as f:

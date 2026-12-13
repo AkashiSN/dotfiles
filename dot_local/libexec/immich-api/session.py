@@ -215,7 +215,10 @@ def login(url, *, duration_s, port, open_browser, timeout_s=180):
 
 
 def logout(url):
-    """親セッションを消して state を捨てる。"deleted" / "expired"（親を消せなかった） / "none"。"""
+    """親セッションを消して state を捨てる。
+
+    "deleted" / "expired"（期限切れか 401 で親を消せなかった） / "gone"（サーバに親が無い 404） / "none"。
+    """
     state = load(url)
     if state is None:
         return "none"
@@ -226,6 +229,10 @@ def logout(url):
             result = "deleted"
         except client.AuthError:
             pass
+        except client.ApiError as e:
+            if e.status != 404:
+                raise
+            result = "gone"
     _remove_state()
     return result
 

@@ -164,6 +164,8 @@ def _logout(base_url):
         return EXIT_ERROR
     if result == "none":
         print("ログインしていません")
+    elif result == "gone":
+        print("サーバにこのログインのセッションが見つかりませんでした（既に消えています）。保存した情報だけを消しました")
     elif result == "expired":
         print(
             "期限が切れていたため、保存した情報だけを消しました。"
