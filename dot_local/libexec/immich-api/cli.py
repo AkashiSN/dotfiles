@@ -444,7 +444,11 @@ def _dupes_list(argv, base_url):
     args = parser.parse_args(argv)
 
     def work(c):
-        index = takeout.load_index()
+        try:
+            index = takeout.load_index()
+        except (OSError, ValueError, KeyError) as e:
+            print("immich-api: Takeout の索引を読めないため、Takeout の印は付けません: %s" % e, file=sys.stderr)
+            index = None
         groups = c.request("GET", "/duplicates") or []
         _fill_stacks(c, groups)
         summaries = [dupes.summarize(g, index) for g in groups]
@@ -562,10 +566,12 @@ def _takeout_index(argv):
     return takeout.index_cmd(args.host, args.src)
 
 
-def _print_fix_plan(plan, by_id):
+def _print_fix_plan(plan, by_id, n_partners):
     n_date = sum(1 for e in plan if "dateTimeOriginal" in e)
     n_geo = sum(1 for e in plan if "latitude" in e)
     print("撮影日時を直す: %d 件 / 位置を入れる: %d 件（表示だけです。書くなら --apply）" % (n_date, n_geo))
+    if n_partners:
+        print("スタックの仲間も日時を合わせる: %d 件" % n_partners)
     shown = sorted((e for e in plan if "diff_s" in e), key=lambda e: -e["diff_s"])
     for e in shown[:TIME_EXAMPLES]:
         a = by_id[e["id"]]
@@ -606,23 +612,27 @@ def _takeout_fix(argv, base_url):
         assets = library.search_all(c, {})
         plan = takeout.fix_plan(assets, index, min_diff, not args.no_dates, not args.no_geo)
         by_id = {a["id"]: a for a in assets}
+        movers = [e["id"] for e in plan if "dateTimeOriginal" in e and (by_id[e["id"]].get("stack") or {}).get("id")]
+        members = {}  # スタック id → 仲間を含む資産 id（GET /stacks は読むだけ）
+        partners = {}
+        for aid in movers:
+            sid = by_id[aid]["stack"]["id"]
+            if sid not in members:
+                members[sid] = [m["id"] for m in (c.request("GET", "/stacks/%s" % sid) or {}).get("assets") or []]
+            partners[aid] = [m for m in members[sid] if m != aid]
+        n_partners = len(takeout.partner_dates(plan, partners))
         if args.json:
             print(json.dumps(plan, ensure_ascii=False, indent=2))
-            if not args.apply:
-                return EXIT_OK
-        elif not args.apply:
-            _print_fix_plan(plan, by_id)
+        if not args.apply:
+            if not args.json:
+                _print_fix_plan(plan, by_id, n_partners)
             return EXIT_OK
-        movers = [by_id[e["id"]] for e in plan if "dateTimeOriginal" in e and by_id[e["id"]].get("stack")]
-        partners = {}
-        if movers:
-            members = {m["id"]: m for m in library.expand_stacks(c, movers)}
-            for a in movers:
-                sid = a["stack"].get("id")
-                partners[a["id"]] = [m["id"] for m in members.values()
-                                     if m["id"] != a["id"] and (m.get("stack") or {}).get("id") == sid]
+        # --json の標準出力は JSON だけに保つ
+        log = sys.stderr if args.json else sys.stdout
+        if n_partners:
+            print("スタックの仲間も日時を合わせる: %d 件" % n_partners, file=log)
         ok, bad = takeout.apply_fix(c, plan, partners)
-        print("書きました: %d 件（失敗 %d 件）" % (ok, bad))
+        print("書きました: %d 件（失敗 %d 件）" % (ok, bad), file=log)
         return EXIT_ERROR if bad else EXIT_OK
 
     return _run_with_client(base_url, work)

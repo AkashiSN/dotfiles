@@ -437,6 +437,73 @@ class FixCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([a["takeout"] for a in json.loads(out)[0]["assets"]], [False, True])
 
+    def stacked_pair(self):
+        stack = {"id": "s", "assetCount": 2, "primaryAssetId": "a"}
+        a = fx("a", sha("a"), created="2020-01-01T00:00:00.000Z", stack=stack)
+        b = fx("b", sha("b"), created="2019-08-12T05:03:00.000Z", stack=stack)
+        return a, b
+
+    def serve_stack(self, srv, a, b, strip=False):
+        # 仲間の stack を欠いた応答でも、stacks の資産 id だけで仲間を決められる
+        members = [{"id": a["id"]}, {"id": b["id"]}] if strip else [a, b]
+        srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": members})
+        srv.routes[("PUT", "/api/assets/a")] = (204, None)
+        srv.routes[("PUT", "/api/assets/b")] = (204, None)
+
+    def test_geo_only_partner_gets_date_in_single_put(self):
+        a, b = self.stacked_pair()
+        geo = [35.0, 139.0, 1.0]
+        with FakeImmich() as srv:
+            self.serve(srv, [a, b])
+            self.serve_stack(srv, a, b)
+            code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(), sha("b"): entry(geo=geo)})
+            puts = self.puts(srv)
+        self.assertEqual(code, 0)
+        self.assertEqual({r.path: r.body for r in puts}["/api/assets/b"],
+                         {"dateTimeOriginal": "2019-08-12T14:03:00.000+09:00", "latitude": 35.0, "longitude": 139.0})
+        self.assertEqual(sorted(r.path for r in puts), ["/api/assets/a", "/api/assets/b"])
+
+    def test_dry_run_counts_stack_partners(self):
+        a, b = self.stacked_pair()
+        with FakeImmich() as srv:
+            self.serve(srv, [a, b])
+            self.serve_stack(srv, a, b)
+            code, out, _ = self.run_cli(["takeout", "fix"], srv.url, {sha("a"): entry()})
+            puts = self.puts(srv)
+        self.assertEqual(code, 0)
+        self.assertEqual(puts, [])
+        self.assertIn("スタックの仲間も日時を合わせる: 1 件", out)
+
+    def test_partners_from_stacks_response_ids(self):
+        a, b = self.stacked_pair()
+        with FakeImmich() as srv:
+            self.serve(srv, [a])
+            self.serve_stack(srv, a, b, strip=True)
+            code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry()})
+            paths = [r.path for r in self.puts(srv)]
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(paths), ["/api/assets/a", "/api/assets/b"])
+
+    def test_json_apply_keeps_stdout_json(self):
+        with FakeImmich() as srv:
+            self.serve(srv, [fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")])
+            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            code, out, err = self.run_cli(["takeout", "fix", "--json", "--apply"], srv.url, {sha("a"): entry()})
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)[0]["id"], "a")
+        self.assertIn("書きました", err)
+
+    def test_dupes_list_survives_corrupt_index(self):
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/duplicates")] = (200, [])
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name}):
+                takeout.state_dir().mkdir(parents=True, exist_ok=True)
+                (takeout.state_dir() / takeout.INDEX_NAME).write_text("{broken\n")
+            code, out, err = self.run_cli(["dupes", "list", "--json"], srv.url)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), [])
+        self.assertIn("索引", err)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -221,25 +221,33 @@ def fix_plan(assets, index, min_diff_s, dates, geo):
     return plan
 
 
-def apply_fix(c, plan, stack_partners):
-    """計画を 1 件ずつ PUT /assets/{id} で書く。(成功数, 失敗数) を返す。401 は呼び出し側へ上げる。
+def partner_dates(plan, stack_partners):
+    """日時を変える資産のスタックの仲間へ送る日時を {仲間の id: 日時} で返す。
 
-    日時を変える資産のスタックの仲間には同じ日時だけを書く（計画に自分の項目がある仲間は除く）。
+    計画の項目が自分の日時を持つ仲間は除く（その項目で書く）。
     """
-    puts = []
-    in_plan = {e["id"] for e in plan}
-    for e in plan:
-        puts.append((e["id"], {k: v for k, v in e.items() if k not in ("id", "diff_s")}))
-    sent = set()
+    own = {e["id"] for e in plan if "dateTimeOriginal" in e}
+    out = {}
     for e in plan:
         if "dateTimeOriginal" not in e:
             continue
         for pid in stack_partners.get(e["id"], []):
-            if pid not in in_plan and pid not in sent:
-                sent.add(pid)
-                puts.append((pid, {"dateTimeOriginal": e["dateTimeOriginal"]}))
+            if pid not in own and pid not in out:
+                out[pid] = e["dateTimeOriginal"]
+    return out
+
+
+def apply_fix(c, plan, stack_partners):
+    """計画を 1 件ずつ PUT /assets/{id} で書く。(成功数, 失敗数) を返す。401 は呼び出し側へ上げる。
+
+    日時を変える資産のスタックの仲間には同じ日時を書く。仲間が計画に位置だけの項目を
+    持つなら、その項目の PUT に日時を足し、1 つの資産へ PUT は 1 回に保つ。
+    """
+    bodies = {e["id"]: {k: v for k, v in e.items() if k not in ("id", "diff_s")} for e in plan}
+    for pid, when in partner_dates(plan, stack_partners).items():
+        bodies.setdefault(pid, {})["dateTimeOriginal"] = when
     ok = bad = 0
-    for aid, body in puts:
+    for aid, body in bodies.items():
         try:
             c.request("PUT", "/assets/%s" % aid, body)
             ok += 1
