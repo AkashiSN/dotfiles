@@ -12,6 +12,7 @@ import webbrowser
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import client  # noqa: E402
+import dupes  # noqa: E402
 import guard  # noqa: E402
 import library  # noqa: E402
 import session  # noqa: E402
@@ -407,7 +408,121 @@ def _shift_time(argv, base_url):
     return _run_with_client(base_url, work)
 
 
-COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time}
+SYNC_NOTE = "解消すると、アルバム・タグ・お気に入りなどが残す側へ同期されることがあります"
+
+
+def _print_dupe_group(s):
+    mark = "  ※撮影日時が食い違っています" if s["dateMismatch"] else ""
+    print("[%s]%s" % (s["duplicateId"], mark))
+    for a in s["assets"]:
+        flags = [f for f, on in (("提案:残す", a["suggested"]), ("スタック", a["stacked"]), ("Takeout", a["takeout"])) if on]
+        print("  %s  %s  %s  %s  %s%s" % (a["id"], a["name"], dupes.format_size(a["size"]), a["resolution"] or "?",
+                                         a["takenJst"] or "不明", ("  (" + ", ".join(flags) + ")") if flags else ""))
+
+
+def _dupes_list(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api dupes list", description="重複の組を一覧する")
+    parser.add_argument("--json", action="store_true", help="JSON で出す")
+    args = parser.parse_args(argv)
+
+    def work(c):
+        groups = c.request("GET", "/duplicates") or []
+        summaries = [dupes.summarize(g, None) for g in groups]
+        if args.json:
+            print(json.dumps(summaries, ensure_ascii=False, indent=2))
+            return EXIT_OK
+        print("重複の組: %d 組" % len(summaries))
+        for s in summaries:
+            _print_dupe_group(s)
+        print(SYNC_NOTE)
+        return EXIT_OK
+
+    return _run_with_client(base_url, work)
+
+
+def _dupes_resolve(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api dupes resolve", description="重複の組を解消する（残す以外はゴミ箱へ。既定は表示だけ）")
+    parser.add_argument("duplicate_id", nargs="?", metavar="DUPLICATE_ID", help="解消する組")
+    parser.add_argument("--keep", nargs="+", default=[], metavar="ID", help="残す資産")
+    parser.add_argument("--suggested", action="store_true", help="全組をサーバの提案どおりに解消する")
+    parser.add_argument("--date-from", metavar="ID", help="解消の前に、この資産の撮影日時を残す側へ写す")
+    parser.add_argument("--apply", action="store_true", help="実際に解消する")
+    parser.add_argument("--force", action="store_true", help="ゴミ箱が無効でも実行する（完全に削除される）")
+    args = parser.parse_args(argv)
+    if bool(args.duplicate_id) == args.suggested:
+        return _usage_error("組の id か --suggested のどちらか一方を指定してください")
+    if args.duplicate_id and not args.keep:
+        return _usage_error("--keep で残す資産を指定してください")
+    if args.suggested and args.keep:
+        return _usage_error("--suggested と --keep は一緒に使えません")
+    if args.date_from and args.suggested:
+        return _usage_error("--date-from は組を 1 つ指定したときだけ使えます")
+
+    def work(c):
+        groups = c.request("GET", "/duplicates") or []
+        try:
+            plan, skipped = dupes.resolve_plan(groups, {args.duplicate_id: args.keep} if args.duplicate_id else None, args.suggested)
+        except ValueError as e:
+            return _usage_error(str(e))
+        names = {a["id"]: a.get("originalFileName") or a["id"] for g in groups for a in g.get("assets") or []}
+        date_ids, when = [], None
+        if args.date_from:
+            group = next(g for g in groups if g["duplicateId"] == args.duplicate_id)
+            by_id = {a["id"]: a for a in group["assets"]}
+            if args.date_from not in by_id:
+                return _usage_error("--date-from の %s は組 %s の資産ではありません" % (args.date_from, args.duplicate_id))
+        if args.date_from and plan:
+            when = timefix._instant_of(by_id[args.date_from])
+            if when is None:
+                print("immich-api: %s の撮影日時を読めません（オフセット付きの値がありません）" % args.date_from, file=sys.stderr)
+                return EXIT_ERROR
+            kept = [by_id[i] for i in plan[0]["keepAssetIds"]]
+            date_ids = [a["id"] for a in library.expand_stacks(c, kept)]
+        if args.apply and plan and not args.force:
+            try:
+                guard.ensure_trash_enabled(c)
+            except guard.TrashDisabled as e:
+                print("immich-api: %s。実行するなら --force を付けてください（何も送っていません）" % e, file=sys.stderr)
+                return EXIT_ERROR
+        for dup_id, reason in skipped:
+            print("飛ばしました [%s]: %s" % (dup_id, reason))
+        if not args.apply:
+            print("解消する組: %d 組（表示だけです。解消するなら --apply）" % len(plan))
+            for p in plan:
+                print("  [%s] 残す: %s / ゴミ箱へ: %s" % (p["duplicateId"], ", ".join(names.get(i, i) for i in p["keepAssetIds"]),
+                                                        ", ".join(names.get(i, i) for i in p["trashAssetIds"])))
+            if when:
+                print("  撮影日時を %s にする: %d 件" % (timeutil.to_jst_str(when), len(date_ids)))
+            print(SYNC_NOTE)
+            return EXIT_OK
+        if not plan:
+            print("解消する組はありません")
+            return EXIT_OK
+        if when:
+            failed = timefix.apply_set_time(c, date_ids, when)
+            for n, msg in failed:
+                print("immich-api: %d 件の撮影日時を書けません: %s" % (n, msg), file=sys.stderr)
+            if failed:
+                return EXIT_ERROR
+        results = c.request("POST", "/duplicates/resolve", {"groups": plan})
+        results = results if isinstance(results, list) else []
+        bad = [r for r in results if not r.get("success")]
+        print("解消しました: %d 組（失敗 %d 組）" % (len(plan) - len(bad), len(bad)))
+        for r in bad:
+            print("immich-api: 組 %s を解消できません: %s" % (r.get("id"), r.get("error") or "不明"), file=sys.stderr)
+        print(SYNC_NOTE)
+        return EXIT_ERROR if bad else EXIT_OK
+
+    return _run_with_client(base_url, work)
+
+
+def _dupes(argv, base_url):
+    if argv and argv[0] == "resolve":
+        return _dupes_resolve(argv[1:], base_url)
+    return _dupes_list(argv[1:] if argv and argv[0] == "list" else argv, base_url)
+
+
+COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time, "dupes": _dupes}
 
 
 def main(argv):
