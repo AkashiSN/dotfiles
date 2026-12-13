@@ -17,6 +17,7 @@ import guard  # noqa: E402
 import library  # noqa: E402
 import session  # noqa: E402
 import stacking  # noqa: E402
+import takeout  # noqa: E402
 import timefix  # noqa: E402
 import timeutil  # noqa: E402
 
@@ -547,7 +548,25 @@ def _dupes(argv, base_url):
 COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time, "dupes": _dupes}
 
 
+def _takeout(argv):
+    """takeout サブコマンド。NAS へ ssh するだけで、Immich へのログインは要らない。"""
+    if not argv or argv[0] != "index":
+        return _usage_error("使い方: immich-api takeout index [--host HOST] [--src DIR]")
+    parser = argparse.ArgumentParser(prog="immich-api takeout index", description="NAS で Takeout の索引を作る・進捗を見る・回収する")
+    parser.add_argument("--host", default=os.environ.get("IMMICH_TAKEOUT_HOST") or "truenas", help="ssh 先（既定: $IMMICH_TAKEOUT_HOST、無ければ truenas）")
+    parser.add_argument("--src", default=os.environ.get("IMMICH_TAKEOUT_SRC"), help="NAS 上の takeout-*.tgz のあるフォルダ（既定: $IMMICH_TAKEOUT_SRC）")
+    try:
+        args = parser.parse_args(argv[1:])
+    except SystemExit as e:
+        return EXIT_OK if e.code in (0, None) else EXIT_USAGE
+    if not args.src:
+        return _usage_error("--src（または IMMICH_TAKEOUT_SRC）で NAS 上の Takeout のフォルダを指定してください")
+    return takeout.index_cmd(args.host, args.src)
+
+
 def main(argv):
+    if argv and argv[0] == "takeout":
+        return _takeout(argv[1:])
     if argv and argv[0] in COMMANDS:
         base_url = _base_url()
         if base_url is None:
