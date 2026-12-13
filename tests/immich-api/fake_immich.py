@@ -1,6 +1,7 @@
 """試験用の偽 Immich サーバ。127.0.0.1 の空きポートで待ち受ける。
 
 routes[(METHOD, path)] = (status, body) または (status, body, headers)。
+route が callable なら (request) を渡して同じ形の組を返させる（ページ送りなど要求ごとに変える応答用）。
 body は dict/list なら JSON、bytes ならそのまま、None なら空で返す。
 """
 
@@ -33,6 +34,8 @@ class FakeImmich:
                 route = outer.routes.get((self.command, self.path))
                 if route is None:
                     route = (404, {"message": "not found"})
+                if callable(route):
+                    route = route(outer.requests[-1])
                 status, payload, *rest = route
                 extra = rest[0] if rest else {}
                 if isinstance(payload, (bytes, bytearray)):
