@@ -13,6 +13,7 @@ import re
 import sys
 import tarfile
 import time
+import zlib
 
 MEDIA_EXTS = frozenset(
     "jpg jpeg png gif heic heif webp bmp tif tiff dng cr2 cr3 nef arw raf orf rw2 "
@@ -27,6 +28,8 @@ CHUNK = 1024 * 1024
 JSON_MAX_BYTES = 16 * 1024 * 1024
 PROGRESS_INTERVAL = 3.0
 EXAMPLE_LIMIT = 20
+# tgz 1 本の読み込みで起こりうる失敗。1 本が壊れていても他の本は続ける
+PART_ERRORS = (tarfile.TarError, EOFError, zlib.error, OSError)
 
 _NUMBERED = re.compile(r"^(.*)\((\d+)\)(\.[^./]*)$")
 
@@ -72,7 +75,8 @@ def _parse_sidecar(path, raw):
     except (ValueError, KeyError, TypeError):
         return None
     geo = _geo_triplet(doc.get("geoData")) or _geo_triplet(doc.get("geoDataExif"))
-    return {"path": path, "title": doc.get("title"), "taken": taken, "geo": geo}
+    title = doc.get("title")
+    return {"path": path, "title": title if isinstance(title, str) else None, "taken": taken, "geo": geo}
 
 
 def _sha1_b64(f):
@@ -113,11 +117,11 @@ def scan_tgz(path, out_dir, progress):
                 if is_media(base):
                     f = tar.extractfile(member)
                     rec = {"path": member.name, "size": member.size, "sha1": _sha1_b64(f)}
-                    mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    mf.write(json.dumps(rec) + "\n")
                 elif base.lower().endswith(".json") and member.size <= JSON_MAX_BYTES:
                     rec = _parse_sidecar(member.name, tar.extractfile(member).read())
                     if rec is not None:
-                        tf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        tf.write(json.dumps(rec) + "\n")
                 progress(counter.count)
         progress(counter.count)
     os.replace(media_part, media_final)
@@ -134,17 +138,20 @@ def _strip_edited(stem):
 
 
 def _names_for(name):
-    """1 つのメディア名から、同じフォルダの .json の名前候補を優先順に返す。"""
-    out = [name + ".json"]
+    """1 つのメディア名から、同じフォルダの .json の名前候補を (名前, 確実か) で優先順に返す。
+
+    `<名前>.json` と `IMG.jpg(1).json` の形は名前が一意に決まるので確実。46 文字で
+    切った名前は別の写真と衝突しうるので確実ではない。
+    """
+    out = [(name + ".json", True)]
     m = _NUMBERED.match(name)
     if m:
-        out.append("%s%s(%s).json" % (m.group(1), m.group(3), m.group(2)))
-    out.append(name[:SIDECAR_NAME_LIMIT] + ".json")
+        out.append(("%s%s(%s).json" % (m.group(1), m.group(3), m.group(2)), True))
+    out.append((name[:SIDECAR_NAME_LIMIT] + ".json", False))
     return out
 
 
-def sidecar_candidates(media_path):
-    """同じフォルダの .json のパス候補を優先順に返す（重複なし）。"""
+def _candidates_ex(media_path):
     folder, name = posixpath.split(media_path)
     stem, ext = os.path.splitext(name)
     names = _names_for(name)
@@ -152,21 +159,29 @@ def sidecar_candidates(media_path):
     if plain != stem:
         names += _names_for(plain + ext)
     seen, out = set(), []
-    for n in names:
+    for n, strong in names:
         p = posixpath.join(folder, n)
         if p not in seen:
             seen.add(p)
-            out.append(p)
+            out.append((p, strong))
     return out
 
 
+def sidecar_candidates(media_path):
+    """同じフォルダの .json のパス候補を優先順に返す（重複なし）。"""
+    return [p for p, _ in _candidates_ex(media_path)]
+
+
+def _original_key(name):
+    """同じ写真の編集版をまとめる名前（-edited / -編集済み を落とす）。"""
+    stem, ext = os.path.splitext(name)
+    return _strip_edited(stem) + ext
+
+
 def _original_titles(name):
-    """title と照らす原名の候補（(n) と -edited を落としたものを含む）。"""
+    """title と照らす原名の候補。(n) は別の写真なので落とさず、-edited だけ落とす。"""
     stem, ext = os.path.splitext(name)
     out = [name]
-    m = _NUMBERED.match(name)
-    if m:
-        out.append(m.group(1) + m.group(3))
     plain = _strip_edited(stem)
     if plain != stem:
         out.append(plain + ext)
@@ -174,60 +189,73 @@ def _original_titles(name):
 
 
 def join(media, meta):
-    """media と meta を突き合わせ、sha1 → {"taken","geo","path"} と集計を返す。"""
+    """media と meta を突き合わせ、sha1 → {"taken","geo","path"} と集計を返す。
+
+    確実でない突き合わせ（46 文字の切り詰め・title）は、同じ .json を別の写真が
+    名乗ったら曖昧として、どちらも組まない。
+    """
     by_path = {}
     by_title = {}
     for m in meta:
         by_path.setdefault(m["path"], m)
         title = m.get("title")
-        if title:
+        if isinstance(title, str) and title:
             by_title.setdefault((posixpath.dirname(m["path"]), title), []).append(m)
     media = list(media)
 
-    def by_candidates(path):
-        for c in sidecar_candidates(path):
+    def resolve(path):
+        """(meta, 確実か) か None。"""
+        for c, strong in _candidates_ex(path):
             if c in by_path:
-                return by_path[c]
-        return None
-
-    def by_original_title(path):
+                return by_path[c], strong
         folder, name = posixpath.split(path)
         for t in _original_titles(name):
             hits = by_title.get((folder, t), [])
             if len(hits) == 1:
-                return hits[0]
+                return hits[0], False
         return None
 
-    images = {}
-    for r in media:
-        n = posixpath.basename(r["path"])
-        if _ext(n) not in VIDEO_EXTS:
-            images.setdefault((posixpath.dirname(r["path"]), os.path.splitext(n)[0]), []).append(r["path"])
+    found = [resolve(r["path"]) for r in media]
+    claims = {}
+    for r, f in zip(media, found):
+        if f is not None:
+            claims.setdefault(f[0]["path"], set()).add(_original_key(posixpath.basename(r["path"])))
 
-    def find(path):
-        found = by_candidates(path) or by_original_title(path)
-        if found is None:
-            n = posixpath.basename(path)
-            if _ext(n) in VIDEO_EXTS:
-                for img in images.get((posixpath.dirname(path), os.path.splitext(n)[0]), []):
-                    found = by_candidates(img) or by_original_title(img)
-                    if found is not None:
-                        break
-        return found
+    chosen = [None] * len(media)
+    ambiguous = []
+    for i, (r, f) in enumerate(zip(media, found)):
+        if f is None:
+            continue
+        if f[1] or len(claims[f[0]["path"]]) == 1:
+            chosen[i] = f[0]
+        else:
+            ambiguous.append(i)
+
+    # Live Photo: 同じ stem の画像がちょうど 1 枚だけ組めているときだけ、動画も同じ .json を使う
+    stems = {}
+    for i, r in enumerate(media):
+        n = posixpath.basename(r["path"])
+        if _ext(n) not in VIDEO_EXTS and chosen[i] is not None:
+            stems.setdefault((posixpath.dirname(r["path"]), os.path.splitext(n)[0]), []).append(chosen[i])
+    for i, r in enumerate(media):
+        n = posixpath.basename(r["path"])
+        if chosen[i] is None and i not in ambiguous and _ext(n) in VIDEO_EXTS:
+            hits = stems.get((posixpath.dirname(r["path"]), os.path.splitext(n)[0]), [])
+            if len(hits) == 1:
+                chosen[i] = hits[0]
 
     result = {}
     matched = conflicts = 0
     unmatched = []
-    for r in media:
-        found = find(r["path"])
-        if found is None:
+    for r, c in zip(media, chosen):
+        if c is None:
             unmatched.append(r)
             continue
         matched += 1
         cur = result.get(r["sha1"])
         if cur is None:
-            result[r["sha1"]] = {"taken": found["taken"], "geo": found["geo"], "path": r["path"]}
-        elif cur["taken"] != found["taken"]:
+            result[r["sha1"]] = {"taken": c["taken"], "geo": c["geo"], "path": r["path"]}
+        elif cur["taken"] != c["taken"]:
             conflicts += 1
     # 同じ写真が別のフォルダで組めていれば、組めなかったとは数えない
     lost = [r for r in unmatched if r["sha1"] not in result]
@@ -236,6 +264,7 @@ def join(media, meta):
         "unmatched": len(lost),
         "unmatchedExamples": [r["path"] for r in lost[:EXAMPLE_LIMIT]],
         "conflicts": conflicts,
+        "ambiguous": len(ambiguous),
     }
     return result, stats
 
@@ -264,13 +293,17 @@ def main(argv):
     if not src or not out:
         sys.stderr.write("使い方: takeout_index.py --src <dir> --out <dir>\n")
         return 2
-    parts = sorted(
-        os.path.join(src, n)
-        for n in os.listdir(src)
-        if n.startswith("takeout-") and n.lower().endswith(".tgz")
-    )
-    os.makedirs(out, exist_ok=True)
-    total = sum(os.path.getsize(p) for p in parts)
+    try:
+        parts = sorted(
+            os.path.join(src, n)
+            for n in os.listdir(src)
+            if n.startswith("takeout-") and n.lower().endswith(".tgz")
+        )
+        os.makedirs(out, exist_ok=True)
+        total = sum(os.path.getsize(p) for p in parts)
+    except OSError as e:
+        sys.stderr.write("読めません: %s\n" % e)
+        return 2
     done = [_part_name(p) for p in parts if os.path.exists(os.path.join(out, _part_name(p) + ".done"))]
     base = sum(os.path.getsize(p) for p in parts if _part_name(p) in done)
     progress_path = os.path.join(out, "progress.json")
@@ -287,16 +320,25 @@ def main(argv):
         )
 
     write(None, 0, force=True)
+    failed = 0
     for p in parts:
         name = _part_name(p)
         if name in done:
             continue
         write(name, 0, force=True)
-        scan_tgz(p, out, lambda n, name=name: write(name, n))
+        try:
+            scan_tgz(p, out, lambda n, name=name: write(name, n))
+        except PART_ERRORS as e:
+            # .done を置かないので、再実行でこの本からやり直せる
+            sys.stderr.write("%s を読めませんでした（次の本へ進みます）: %s\n" % (os.path.basename(p), e))
+            failed += 1
+            base += os.path.getsize(p)
+            write(None, 0, force=True)
+            continue
         done.append(name)
         base += os.path.getsize(p)
         write(None, 0, force=True)
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

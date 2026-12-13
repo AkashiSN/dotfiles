@@ -118,6 +118,47 @@ class JoinCase(unittest.TestCase):
         self.assertEqual(st["unmatchedExamples"], [D + "b.jpg"])
 
 
+class JoinSafetyCase(unittest.TestCase):
+    def media(self, *names, folder=D):
+        return [{"path": folder + n, "size": 1, "sha1": "S" + n} for n in names]
+
+    def meta(self, *names, folder=D):
+        return [{"path": folder + n, "title": None, "taken": 5, "geo": None} for n in names]
+
+    def test_numbered_copy_does_not_take_original_sidecar(self):
+        media = self.media("IMG_1.JPG", "IMG_1(1).JPG")
+        meta = [{"path": D + "IMG_1.JPG.json", "title": "IMG_1.JPG", "taken": 5, "geo": None}]
+        res, st = ti.join(media, meta)
+        self.assertEqual(list(res), ["SIMG_1.JPG"])
+        self.assertEqual(st["unmatched"], 1)
+
+    def test_46_prefix_collision_is_ambiguous(self):
+        a, b = "x" * 46 + "AA.jpg", "x" * 46 + "BB.jpg"
+        res, st = ti.join(self.media(a, b), self.meta("x" * 46 + ".json"))
+        self.assertEqual(res, {})
+        self.assertEqual(st["ambiguous"], 2)
+        self.assertEqual(st["unmatched"], 2)
+
+    def test_46_prefix_single_claimant_matches(self):
+        a = "x" * 46 + "AA.jpg"
+        res, st = ti.join(self.media(a), self.meta("x" * 46 + ".json"))
+        self.assertEqual(len(res), 1)
+        self.assertEqual(st["ambiguous"], 0)
+
+    def test_live_photo_needs_exactly_one_image(self):
+        media = self.media("IMG_9.HEIC", "IMG_9.JPG", "IMG_9.MP4")
+        meta = self.meta("IMG_9.HEIC.json", "IMG_9.JPG.json")
+        res, st = ti.join(media, meta)
+        self.assertNotIn("SIMG_9.MP4", res)
+        self.assertEqual(st["unmatched"], 1)
+
+    def test_non_string_title_ignored(self):
+        meta = [{"path": D + "z.json", "title": ["x"], "taken": 1, "geo": None}]
+        self.assertEqual(ti.join(self.media("a.jpg"), meta)[0], {})
+        title_rec = ti._parse_sidecar("z.json", b'{"title": {"a": 1}, "photoTakenTime": {"timestamp": "3"}}')
+        self.assertIsNone(title_rec["title"])
+
+
 class ScanCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -197,6 +238,34 @@ class ScanCase(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.out, "takeout-1.media.jsonl")))
         rec = read_jsonl(os.path.join(self.out, "takeout-2.media.jsonl"))
         self.assertEqual([r["path"] for r in rec], [D + "b.jpg"])
+
+    def test_bad_part_is_skipped_and_reported(self):
+        make_tgz(os.path.join(self.src, "takeout-1.tgz"), {D + "a.jpg": b"one"})
+        bad = os.path.join(self.src, "takeout-2.tgz")
+        make_tgz(bad, {D + "b.jpg": os.urandom(200000)})
+        with open(bad, "rb") as f:
+            data = f.read()
+        with open(bad, "wb") as f:
+            f.write(data[: len(data) // 2])
+        make_tgz(os.path.join(self.src, "takeout-3.tgz"), {D + "c.jpg": b"three"})
+        self.assertEqual(ti.main(["--src", self.src, "--out", self.out]), 1)
+        self.assertTrue(os.path.exists(os.path.join(self.out, "takeout-1.done")))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "takeout-2.done")))
+        self.assertTrue(os.path.exists(os.path.join(self.out, "takeout-3.done")))
+        with open(os.path.join(self.out, "progress.json")) as f:
+            self.assertEqual(json.load(f)["done"], ["takeout-1", "takeout-3"])
+
+    def test_missing_src(self):
+        self.assertEqual(ti.main(["--src", os.path.join(self.tmp.name, "nope"), "--out", self.out]), 2)
+
+    def test_non_utf8_member_name(self):
+        name = D + "a\udce9.jpg"
+        make_tgz(os.path.join(self.src, "takeout-1.tgz"), {name: b"data", name + ".json": sidecar("a.jpg")})
+        self.assertEqual(ti.main(["--src", self.src, "--out", self.out]), 0)
+        media = read_jsonl(os.path.join(self.out, "takeout-1.media.jsonl"))
+        meta = read_jsonl(os.path.join(self.out, "takeout-1.meta.jsonl"))
+        res, st = ti.join(media, meta)
+        self.assertEqual(st["matched"], 1)
 
     def test_usage_error(self):
         self.assertEqual(ti.main([]), 2)
