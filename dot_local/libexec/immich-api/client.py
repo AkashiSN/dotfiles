@@ -2,9 +2,10 @@
 
 import http.client
 import json
+import re
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 VERSION = "0.1.0"
 # Cloudflare は既定の Python-urllib を弾くので、常に固有の User-Agent を送る。
@@ -20,6 +21,17 @@ def normalize_url(raw):
     if path.endswith("/api"):
         path = path[: -len("/api")]
     return urlunsplit((parts.scheme, parts.netloc, path.rstrip("/"), "", ""))
+
+
+# パスとクエリの区切りとして意味を持つ文字は残す。それ以外（日本語・空白など）は %XX にする。
+_SAFE = "/?&=:@!$'()*+,;"
+_ESCAPED = re.compile(r"(%[0-9A-Fa-f]{2})")
+
+
+def encode_target(path):
+    """パスとクエリを送れる形に %-エンコードする。既にある `%XX` はそのまま残す。"""
+    parts = _ESCAPED.split(path)
+    return "".join(p if i % 2 else quote(p, safe=_SAFE) for i, p in enumerate(parts))
 
 
 class ApiError(Exception):
@@ -55,7 +67,11 @@ class Client:
         self.last_headers = {}
 
     def request(self, method, path, body=None, *, cookies=None, raw=False):
-        """API を呼ぶ。JSON を decode して返す（204 は None、raw=True は bytes）。"""
+        """API を呼ぶ。JSON を decode して返す（204 は None、raw=True は bytes）。
+
+        送れない URL になったときは ValueError（呼び出し側で使い方の誤りとして扱う）。
+        """
+        path = encode_target(path)
         if not path.startswith("/"):
             path = "/" + path
         if path != "/api" and not path.startswith("/api/"):

@@ -198,6 +198,38 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("Traceback", err)
 
 
+class EncodeTargetTest(unittest.TestCase):
+    def test_encodes_non_ascii_and_space_keeps_delimiters(self):
+        self.assertEqual(client.encode_target("/albums?q=京都 夏&x=1"), "/albums?q=%E4%BA%AC%E9%83%BD%20%E5%A4%8F&x=1")
+
+    def test_keeps_existing_escapes(self):
+        self.assertEqual(client.encode_target("/a%20b?q=%E4%BA%AC"), "/a%20b?q=%E4%BA%AC")
+        self.assertEqual(client.encode_target("/a%zz"), "/a%25zz")
+
+
+class CliEncodingTest(unittest.TestCase):
+    def test_japanese_query_reaches_server_decoded(self):
+        import urllib.parse
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/albums?q=%E4%BA%AC%E9%83%BD")] = (200, [])
+            code, _, err = run_cli(["GET", "/albums?q=京都"], f.url)
+            path = f.requests[-1].path
+        self.assertEqual(code, 0, err)
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(path).query), {"q": ["京都"]})
+
+    def test_space_in_path_is_sent(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/albums/a%20b")] = (200, {"id": "x"})
+            code, _, err = run_cli(["GET", "/albums/a b"], f.url)
+        self.assertEqual(code, 0, err)
+
+    def test_unsendable_url_is_usage_error(self):
+        code, _, err = run_cli(["GET", "/albums"], "photos.example.invalid")
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("送れません", err)
+
+
 class CliRobustnessTest(unittest.TestCase):
     def test_output_file_unopenable_exits_1(self):
         with FakeImmich() as f:

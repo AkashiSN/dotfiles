@@ -1,5 +1,7 @@
 """取り返しのつかない呼び出しの判定。通信はしない（ensure_trash_enabled だけ読む）。"""
 
+import urllib.parse
+
 import client
 
 
@@ -8,22 +10,30 @@ class TrashDisabled(client.ApiError):
 
 
 def _norm(method, path):
-    """大文字の method と、クエリ・`/api` 接頭辞・末尾 `/` を落とした path。"""
-    p = "/" + path.split("?", 1)[0].strip("/")
+    """大文字の method と、比べるための path。
+
+    送るときと同じく %-エンコードしてからクエリを落とし、%XX を戻して小文字にする。
+    `/api` 接頭辞と末尾 `/` も落とす。サーバが大小や %XX を読み替えても、同じ呼び出しと見なすため。
+    """
+    target = client.encode_target(path).split("?", 1)[0]
+    p = "/" + urllib.parse.unquote(target).lower().strip("/")
     if p == "/api" or p.startswith("/api/"):
         p = p[len("/api"):] or "/"
     return method.upper(), p.rstrip("/") or "/"
 
 
 def _forces(body):
-    return isinstance(body, dict) and body.get("force") is True
+    """force が付いているか。False / null / 無し以外（"true" や 1 も）は完全削除の指示と見なす。"""
+    if not isinstance(body, dict) or "force" not in body:
+        return False
+    return body["force"] is not False and body["force"] is not None
 
 
 def check_raw(method, path, body):
     """`--force` が無ければ送らない呼び出しなら、その理由を返す。通してよければ None。"""
     m, p = _norm(method, path)
     if m == "DELETE" and p == "/assets" and _forces(body):
-        return "DELETE /assets に force: true が付いています。ゴミ箱を経ずに完全に削除します"
+        return "DELETE /assets に force が付いています。ゴミ箱を経ずに完全に削除します"
     if m == "POST" and p == "/trash/empty":
         return "POST /trash/empty はゴミ箱を空にします。元に戻せません"
     if m == "DELETE" and (p == "/admin/users" or p.startswith("/admin/users/")):

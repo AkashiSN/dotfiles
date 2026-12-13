@@ -33,6 +33,21 @@ class CheckRawTest(unittest.TestCase):
         self.assertIsNotNone(guard.check_raw("DELETE", "/api/assets/", {"force": True}))
         self.assertIsNotNone(guard.check_raw("POST", "/trash/empty?x=1", None))
 
+    def test_case_and_escapes_do_not_bypass(self):
+        self.assertIsNotNone(guard.check_raw("POST", "/Trash/Empty", None))
+        self.assertIsNotNone(guard.check_raw("POST", "/API/TRASH/EMPTY", None))
+        self.assertIsNotNone(guard.check_raw("POST", "/%74rash/empty", None))
+        self.assertIsNotNone(guard.check_raw("POST", "/trash%2Fempty", None))
+        self.assertIsNotNone(guard.check_raw("DELETE", "/Stacks/s1", None))
+        self.assertIsNotNone(guard.check_raw("DELETE", "/admin/%75sers/u1", None))
+
+    def test_any_truthy_or_odd_force_blocks(self):
+        for v in (True, "true", "false", 1, 0, "", [], {}):
+            self.assertIsNotNone(guard.check_raw("DELETE", "/assets", {"ids": ["a"], "force": v}), repr(v))
+            self.assertFalse(guard.needs_trash("DELETE", "/assets", {"ids": ["a"], "force": v}), repr(v))
+        for body in ({"ids": ["a"]}, {"ids": ["a"], "force": False}, {"ids": ["a"], "force": None}):
+            self.assertIsNone(guard.check_raw("DELETE", "/assets", body))
+
     def test_non_dict_body_is_safe(self):
         self.assertIsNone(guard.check_raw("DELETE", "/assets", ["a"]))
         self.assertIsNone(guard.check_raw("DELETE", "/assets", None))
@@ -68,6 +83,14 @@ class CliGuardTest(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("--force", err)
             self.assertEqual(f.requests, [])
+
+    def test_encoded_variant_blocked_in_cli(self):
+        with FakeImmich() as f:
+            code, _, err = run_cli(["POST", "/%74rash/Empty"], f.url)
+            sent = list(f.requests)
+        self.assertEqual(code, 1)
+        self.assertEqual(sent, [])
+        self.assertIn("--force", err)
 
     def test_force_sends(self):
         with FakeImmich() as f:

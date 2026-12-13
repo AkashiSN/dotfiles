@@ -86,6 +86,8 @@ def _raw_call(args, base_url):
     except client.ApiError as e:
         print("HTTP %d: %s" % (e.status, e), file=sys.stderr)
         return EXIT_ERROR
+    except ValueError as e:
+        return _usage_error("このパスでは送れません: %s" % e)
     ctype = c.last_headers.get("content-type", "")
     if payload and "json" not in ctype:
         if not args.output:
