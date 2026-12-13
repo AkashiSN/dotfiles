@@ -41,22 +41,49 @@ def set_time_plan(c, ids, value, from_id):
     return library.expand_stacks(c, fetch_assets(c, ids)), when
 
 
+class PutResult:
+    """一括 PUT の結果。ids を「書けた / 断られた / 未確認 / 送っていない」に分ける。"""
+
+    def __init__(self):
+        self.written = []
+        self.failed = []  # (ids, 理由): サーバが断った
+        self.unconfirmed = []  # (ids, 理由): 応答が無く、サーバで書かれたか分からない
+        self.unsent = []  # 401 で止めたため送っていない
+        self.auth = False
+
+    @property
+    def ok(self):
+        return not (self.failed or self.unconfirmed or self.unsent)
+
+
 def _put_batches(c, ids, extra):
-    """500 件ずつ PUT /assets する。失敗した (件数, 理由) を返す。401 は呼び出し側へ上げる。"""
-    failed = []
+    """500 件ずつ PUT /assets し、PutResult を返す。
+
+    断られた・応答が無い組があっても残りは送る。401 を受けたら、残りは送らずに止める。
+    """
+    result = PutResult()
     for n in range(0, len(ids), BATCH):
         chunk = ids[n:n + BATCH]
+        if result.auth:
+            result.unsent.extend(chunk)
+            continue
         try:
             c.request("PUT", "/assets", dict(extra, ids=chunk))
-        except client.AuthError:
-            raise
+        except client.AuthError as e:
+            result.auth = True
+            result.failed.append((chunk, "HTTP 401: %s" % e))
+        except client.TransportError as e:
+            result.unconfirmed.append((chunk, str(e)))
         except client.ApiError as e:
-            failed.append((len(chunk), "HTTP %d: %s" % (e.status, e)))
-    return failed
+            result.failed.append((chunk, "HTTP %d: %s" % (e.status, e)))
+        else:
+            result.written.extend(chunk)
+    return result
 
 
-def apply_set_time(c, ids, when):
-    return _put_batches(c, ids, {"dateTimeOriginal": timeutil.iso_jst(when)})
+def apply_set_time(c, ids, value):
+    """value はオフセット付きの ISO 8601 文字列（そのまま dateTimeOriginal に書く）。"""
+    return _put_batches(c, ids, {"dateTimeOriginal": value})
 
 
 def apply_shift(c, ids, minutes):

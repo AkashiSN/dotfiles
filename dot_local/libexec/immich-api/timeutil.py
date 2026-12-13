@@ -50,3 +50,8 @@ def iso_jst(dt):
     """Immich へ書く `2019-08-12T14:03:00.000+09:00`。"""
     local = dt.astimezone(JST)
     return local.strftime("%Y-%m-%dT%H:%M:%S.") + "%03d+09:00" % (local.microsecond // 1000)
+
+
+def iso_keep(dt):
+    """Immich へ書く値を、dt 自身のオフセットのまま `2019-08-12T23:00:00.000+02:00` にする。"""
+    return dt.isoformat(timespec="milliseconds")

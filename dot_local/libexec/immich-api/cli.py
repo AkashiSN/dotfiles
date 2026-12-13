@@ -293,15 +293,66 @@ def _time_line(a, now, then):
     return "  %s: %s → %s" % (a.get("originalFileName") or a["id"], fmt(now), fmt(then))
 
 
-def _finish_time(c, targets, label, lines, apply_fn, args):
+UNCONFIRMED = "未確認（サーバでは書かれた可能性がある）"
+
+
+def _save_failed_ids(name, result):
+    """書けなかった資産の id を状態ディレクトリへ 0600 で書き、そのパスを返す。"""
+    d = session.state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    lines = ["# %s --apply で書けなかった資産の id" % name]
+    for ids, msg in result.failed:
+        lines += ["# 書けなかった: %s" % msg] + list(ids)
+    for ids, msg in result.unconfirmed:
+        lines += ["# %s: %s" % (UNCONFIRMED, msg)] + list(ids)
+    if result.unsent:
+        lines += ["# 送っていない（401 で止めた）"] + list(result.unsent)
+    data = ("\n".join(lines) + "\n").encode()
+    for n in range(100):
+        path = d / ("%s-failed-%s%s.txt" % (name, stamp, "-%d" % n if n else ""))
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        return path
+    raise FileExistsError("%s-failed-%s*.txt" % (name, stamp))
+
+
+def _report_put(result, total, label, name, additive=False):
+    """一括 PUT の結果を表示し、終了コードを返す。失敗があれば id をファイルに残す。"""
+    print("%sを書きました: %d 件（失敗 %d 件）" % (label, len(result.written), total - len(result.written)))
+    if result.ok:
+        return EXIT_OK
+    for ids, msg in result.failed:
+        print("immich-api: %d 件を書けません: %s" % (len(ids), msg), file=sys.stderr)
+    for ids, msg in result.unconfirmed:
+        print("immich-api: %d 件は%s: %s" % (len(ids), UNCONFIRMED, msg), file=sys.stderr)
+    if result.unsent:
+        print("immich-api: 401 を受けたため、残りの %d 件は送っていません。`immich-api login` してください"
+              % len(result.unsent), file=sys.stderr)
+    try:
+        path = _save_failed_ids(name, result)
+        print("immich-api: 書けなかった資産の id を保存しました: %s" % path, file=sys.stderr)
+    except OSError as e:
+        print("immich-api: id を保存できません（%s）。書けなかった資産:" % e, file=sys.stderr)
+        for ids, _ in result.failed + result.unconfirmed:
+            print("  " + " ".join(ids), file=sys.stderr)
+        if result.unsent:
+            print("  " + " ".join(result.unsent), file=sys.stderr)
+    if additive:
+        print("immich-api: やり直すときは、書けた %d 件を含めてもう一度実行しないでください（ずらしは足し算なので二重にずれます）。"
+              "%sの資産は撮影日時を確かめてから対象に含めるか決めてください" % (len(result.written), UNCONFIRMED), file=sys.stderr)
+    return EXIT_AUTH if result.auth else EXIT_ERROR
+
+
+def _finish_time(c, targets, label, lines, apply_fn, args, name, additive=False):
     """表示と --apply を共通に行い、終了コードを返す。"""
     if args.apply:
-        failed = apply_fn()
-        ok = len(targets) - sum(n for n, _ in failed)
-        print("%sを書きました: %d 件（失敗 %d 件）" % (label, ok, len(targets) - ok))
-        for n, msg in failed:
-            print("immich-api: %d 件を書けません: %s" % (n, msg), file=sys.stderr)
-        return EXIT_ERROR if failed else EXIT_OK
+        return _report_put(apply_fn(), len(targets), label, name, additive)
     print("%s: %d 件（表示だけです。書くなら --apply）" % (label, len(targets)))
     for line in lines[:TIME_EXAMPLES]:
         print(line)
@@ -354,10 +405,15 @@ def _set_time(argv, base_url):
         except ValueError as e:
             print("immich-api: %s" % e, file=sys.stderr)
             return EXIT_ERROR
+        # 日時を指定したときはそのオフセットのまま書く（壁時計の日付を変えない）。
+        # --from の値はサーバが UTC へ正規化しており元のオフセットが分からないので JST で書く。
+        text = timeutil.iso_jst(when) if args.from_id else timeutil.iso_keep(when)
+        label = "撮影日時を %s にする" % timeutil.to_jst_str(when)
+        if when.utcoffset() != datetime.timedelta(hours=9) and not args.from_id:
+            label += "（%s として書く）" % text
         lines = [_time_line(a, library.current_instant(a), when) for a in targets]
         ids = [a["id"] for a in targets]
-        return _finish_time(c, targets, "撮影日時を %s にする" % timeutil.to_jst_str(when), lines,
-                            lambda: timefix.apply_set_time(c, ids, when), args)
+        return _finish_time(c, targets, label, lines, lambda: timefix.apply_set_time(c, ids, text), args, "set-time")
 
     return _run_with_client(base_url, work)
 
@@ -413,7 +469,7 @@ def _shift_time(argv, base_url):
             lines.append(_time_line(a, now, now + delta if now else None))
         ids = [a["id"] for a in targets]
         return _finish_time(c, targets, "撮影日時を %+d 分ずらす" % minutes, lines,
-                            lambda: timefix.apply_shift(c, ids, minutes), args)
+                            lambda: timefix.apply_shift(c, ids, minutes), args, "shift-time", additive=True)
 
     return _run_with_client(base_url, work)
 
@@ -524,11 +580,10 @@ def _dupes_resolve(argv, base_url):
             print("解消する組はありません")
             return EXIT_OK
         if when:
-            failed = timefix.apply_set_time(c, date_ids, when)
-            for n, msg in failed:
-                print("immich-api: %d 件の撮影日時を書けません: %s" % (n, msg), file=sys.stderr)
-            if failed:
-                return EXIT_ERROR
+            result = timefix.apply_set_time(c, date_ids, timeutil.iso_jst(when))
+            if not result.ok:
+                print("immich-api: 撮影日時を書けなかったため、解消はしていません", file=sys.stderr)
+                return _report_put(result, len(date_ids), "撮影日時を %s にする" % timeutil.to_jst_str(when), "dupes-date-from")
         results = c.request("POST", "/duplicates/resolve", {"groups": plan})
         results = results if isinstance(results, list) else []
         bad = [r for r in results if not r.get("success")]

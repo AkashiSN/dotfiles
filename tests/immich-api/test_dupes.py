@@ -223,6 +223,18 @@ class DupesCliTest(unittest.TestCase):
         self.assertEqual(put["dateTimeOriginal"], "2019-08-12T14:03:00.000+09:00")
         self.assertLess(sent.index(("PUT", "/api/assets")), sent.index(("POST", "/api/duplicates/resolve")))
 
+    def test_date_from_put_failure_does_not_resolve(self):
+        b = da("b", created="2020-01-01T00:00:00.000Z", original="2019-08-12T14:03:00.000+09:00")
+        with FakeImmich() as srv:
+            self.serve(srv, groups=[group("d", [da("a"), b], ["a"])])
+            srv.routes[("PUT", "/api/assets")] = (400, {"message": "bad"})
+            code, _, err = self.run_cli(["dupes", "resolve", "d", "--keep", "a", "--date-from", "b", "--apply"], srv.url)
+            sent = self.methods(srv)
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 400", err)
+        self.assertIn("解消はしていません", err)
+        self.assertNotIn(("POST", "/api/duplicates/resolve"), sent)
+
     def test_missing_stack_key_filled_from_asset_get(self):
         stack = {"id": "s", "assetCount": 2, "primaryAssetId": "b"}
         with FakeImmich() as srv:
