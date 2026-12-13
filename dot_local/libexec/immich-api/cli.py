@@ -220,13 +220,9 @@ def _stack_raw(argv, base_url):
     bad = _check_taken(args)
     if bad is not None:
         return bad
-    state = session.load(base_url)
-    if state and state["expired"]:
-        print("immich-api: ログインの期限が切れています。`immich-api login` してください", file=sys.stderr)
-        return EXIT_AUTH
-    c = client.Client(base_url, _token_for(base_url))
-    ranged = bool(args.album or args.taken_after or args.taken_before)
-    try:
+
+    def work(c):
+        ranged = bool(args.album or args.taken_after or args.taken_before)
         start_ids = None
         if ranged:
             start_ids = set()
@@ -236,29 +232,22 @@ def _stack_raw(argv, base_url):
         groups, refusals = stacking.plan(assets, start_ids, raw_exts, args.primary, args.ignore_camera)
         names = {a["id"]: a.get("originalFileName") or a["id"] for a in assets}
         failed = _apply_stacks(c, groups) if args.apply else []
-    except client.AuthError:
-        print("HTTP 401: 未ログイン、または期限切れです。`immich-api login` してください", file=sys.stderr)
-        return EXIT_AUTH
-    except client.TransportError as e:
-        print("immich-api: 接続できません: %s" % e, file=sys.stderr)
-        return EXIT_ERROR
-    except client.ApiError as e:
-        print("HTTP %d: %s" % (e.status, e), file=sys.stderr)
-        return EXIT_ERROR
-    if args.json:
-        out = {
-            "groups": [{"primaryId": g.primary_id, "memberIds": list(g.member_ids)} for g in groups],
-            "refusals": [{"reason": r.reason, "assetIds": list(r.asset_ids), "key": r.key} for r in refusals],
-        }
-        if args.apply:
-            out["applied"] = len(groups) - len(failed)
-            out["failed"] = [{"primaryId": g.primary_id, "error": msg} for g, msg in failed]
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-    else:
-        _print_stack_plan(groups, refusals, names, args.apply, failed)
-    for g, msg in failed:
-        print("immich-api: %s のスタックを作れません: %s" % (names.get(g.primary_id, g.primary_id), msg), file=sys.stderr)
-    return EXIT_ERROR if failed else EXIT_OK
+        if args.json:
+            out = {
+                "groups": [{"primaryId": g.primary_id, "memberIds": list(g.member_ids)} for g in groups],
+                "refusals": [{"reason": r.reason, "assetIds": list(r.asset_ids), "key": r.key} for r in refusals],
+            }
+            if args.apply:
+                out["applied"] = len(groups) - len(failed)
+                out["failed"] = [{"primaryId": g.primary_id, "error": msg} for g, msg in failed]
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            _print_stack_plan(groups, refusals, names, args.apply, failed)
+        for g, msg in failed:
+            print("immich-api: %s のスタックを作れません: %s" % (names.get(g.primary_id, g.primary_id), msg), file=sys.stderr)
+        return EXIT_ERROR if failed else EXIT_OK
+
+    return _run_with_client(base_url, work)
 
 
 def _apply_stacks(c, groups):
