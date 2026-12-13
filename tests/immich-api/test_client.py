@@ -1,0 +1,165 @@
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "dot_local", "libexec", "immich-api"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+import cli  # noqa: E402
+import client  # noqa: E402
+from fake_immich import FakeImmich  # noqa: E402
+
+
+def run_cli(argv, url, token="tok", stdin=""):
+    out, err = io.StringIO(), io.StringIO()
+    env = {"IMMICH_URL": url} if url else {}
+    with mock.patch.dict(os.environ, env, clear=True), \
+            mock.patch.object(cli, "_token_for", return_value=token), \
+            mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class ClientTest(unittest.TestCase):
+    def test_normalize_url(self):
+        for raw in ("https://h", "https://h/", "https://h/api", "https://h/api/"):
+            self.assertEqual(client.normalize_url(raw), "https://h")
+
+    def test_user_agent_is_sent(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/server/ping")] = (200, {"res": "pong"})
+            client.Client(f.url, None).request("GET", "/server/ping")
+            self.assertEqual(f.requests[-1].headers["User-Agent"], "immich-api/0.1.0")
+
+    def test_bearer_and_api_prefix(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/albums")] = (200, [])
+            c = client.Client(f.url, "secret")
+            c.request("GET", "/albums")
+            c.request("GET", "/api/albums")
+            self.assertEqual([r.path for r in f.requests], ["/api/albums"] * 2)
+            for r in f.requests:
+                self.assertEqual(r.headers["Authorization"], "Bearer secret")
+
+    def test_no_token_sends_no_authorization(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/x")] = (200, {})
+            client.Client(f.url, None).request("GET", "/x")
+            self.assertIsNone(f.requests[-1].headers["Authorization"])
+
+    def test_401_raises_auth_error(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/albums")] = (401, {"message": "Invalid user token"})
+            with self.assertRaises(client.AuthError) as cm:
+                client.Client(f.url, "t").request("GET", "/albums")
+            self.assertEqual(cm.exception.status, 401)
+
+    def test_error_carries_status_and_message(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/x")] = (400, {"message": "bad"})
+            with self.assertRaises(client.ApiError) as cm:
+                client.Client(f.url, "t").request("GET", "/x")
+            self.assertEqual((cm.exception.status, str(cm.exception)), (400, "bad"))
+
+    def test_204_is_none_and_headers_kept(self):
+        with FakeImmich() as f:
+            f.routes[("DELETE", "/api/sessions/1")] = (204, None, {"Set-Cookie": "a=b"})
+            c = client.Client(f.url, "t")
+            self.assertIsNone(c.request("DELETE", "/sessions/1"))
+            self.assertEqual(c.last_headers["set-cookie"], "a=b")
+
+    def test_cookies_are_sent(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/x")] = (200, {})
+            client.Client(f.url, None).request("GET", "/x", cookies={"a": "1", "b": "2"})
+            self.assertEqual(f.requests[-1].headers["Cookie"], "a=1; b=2")
+
+    def test_raw_returns_bytes(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/assets/1/original")] = (200, b"\x00\x01")
+            self.assertEqual(client.Client(f.url, "t").request("GET", "/assets/1/original", raw=True), b"\x00\x01")
+
+
+class CliTest(unittest.TestCase):
+    def test_raw_call_prints_json_and_exits_0(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/albums")] = (200, [{"id": "a"}])
+            code, out, _ = run_cli(["GET", "/albums"], f.url)
+            self.assertEqual(code, 0)
+            self.assertIn('"id": "a"', out)
+            self.assertIn("\n  ", out)  # 整形されている
+
+    def test_401_exits_3(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/albums")] = (401, {"message": "x"})
+            code, _, err = run_cli(["GET", "/albums"], f.url)
+            self.assertEqual(code, 3)
+            self.assertIn("immich-api login", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_other_error_exits_1(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/x")] = (500, {"message": "boom"})
+            code, _, err = run_cli(["GET", "/x"], f.url)
+            self.assertEqual(code, 1)
+            self.assertIn("HTTP 500: boom", err)
+
+    def test_body_from_argument(self):
+        with FakeImmich() as f:
+            f.routes[("POST", "/api/albums")] = (201, {"id": "n"})
+            code, _, _ = run_cli(["POST", "/albums", '{"albumName": "x"}'], f.url)
+            self.assertEqual(code, 0)
+            self.assertEqual(f.body_of("POST", "/api/albums"), {"albumName": "x"})
+
+    def test_body_from_stdin(self):
+        with FakeImmich() as f:
+            f.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": []}})
+            code, _, _ = run_cli(["POST", "/search/metadata", "-"], f.url, stdin='{"size": 5}')
+            self.assertEqual(code, 0)
+            self.assertEqual(f.body_of("POST", "/api/search/metadata"), {"size": 5})
+
+    def test_invalid_json_body_exits_2(self):
+        with FakeImmich() as f:
+            code, _, _ = run_cli(["POST", "/x", "{oops"], f.url)
+            self.assertEqual(code, 2)
+            self.assertEqual(f.requests, [])
+
+    def test_binary_response_requires_output(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/assets/1/original")] = (200, b"\x89PNG")
+            code, out, err = run_cli(["GET", "/assets/1/original"], f.url)
+            self.assertEqual(code, 2)
+            self.assertIn("-o", err)
+            self.assertEqual(out, "")
+
+    def test_binary_response_written_with_output(self):
+        with FakeImmich() as f, tempfile.TemporaryDirectory() as d:
+            f.routes[("GET", "/api/assets/1/original")] = (200, b"\x89PNG")
+            dest = os.path.join(d, "o.bin")
+            code, _, _ = run_cli(["GET", "/assets/1/original", "-o", dest], f.url)
+            self.assertEqual(code, 0)
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), b"\x89PNG")
+
+    def test_missing_immich_url_exits_2(self):
+        code, _, err = run_cli(["GET", "/albums"], None)
+        self.assertEqual(code, 2)
+        self.assertIn("export IMMICH_URL=", err)
+
+    def test_usage_error_exits_2(self):
+        code, _, _ = run_cli([], "http://127.0.0.1:1")
+        self.assertEqual(code, 2)
+
+    def test_unreachable_server_exits_1(self):
+        code, _, err = run_cli(["GET", "/x"], "http://127.0.0.1:1")
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
