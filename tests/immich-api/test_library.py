@@ -1,4 +1,5 @@
 import datetime
+import io
 import os
 import sys
 import unittest
@@ -201,21 +202,27 @@ class FillStacksTest(unittest.TestCase):
             self.assertEqual(sum(failures.values()), 0)
             sleep.assert_called_once_with(1)
 
+    class _StubClient:
+        def request(self, method, path, body=None):
+            return {"id": path.rsplit("/", 1)[1], "stack": None}
+
     def test_progress_every_500_when_over_500(self):
-        with FakeImmich() as srv:
-            srv.routes[("GET", "/api/assets/x")] = (200, asset("x"))
-            seen = []
-            items = [self.nostack("x") for _ in range(1200)]
-            library.fill_stacks(client.Client(srv.url, "t"), items, progress=lambda d, t: seen.append((d, t)))
+        seen = []
+        items = [self.nostack(str(i)) for i in range(1200)]
+        library.fill_stacks(self._StubClient(), items, progress=lambda d, t: seen.append((d, t)))
         self.assertEqual(seen, [(500, 1200), (1000, 1200)])
 
     def test_no_progress_up_to_500(self):
-        with FakeImmich() as srv:
-            srv.routes[("GET", "/api/assets/x")] = (200, asset("x"))
-            seen = []
-            items = [self.nostack("x") for _ in range(500)]
-            library.fill_stacks(client.Client(srv.url, "t"), items, progress=lambda d, t: seen.append((d, t)))
+        seen = []
+        items = [self.nostack(str(i)) for i in range(500)]
+        library.fill_stacks(self._StubClient(), items, progress=lambda d, t: seen.append((d, t)))
         self.assertEqual(seen, [])
+
+    def test_default_progress_prints_to_stderr(self):
+        items = [self.nostack(str(i)) for i in range(1200)]
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            library.fill_stacks(self._StubClient(), items)
+        self.assertEqual(err.getvalue().splitlines(), ["スタックを確認中: 500/1200", "スタックを確認中: 1000/1200"])
 
     def test_failure_message(self):
         self.assertIsNone(library.stack_failure_message({}))

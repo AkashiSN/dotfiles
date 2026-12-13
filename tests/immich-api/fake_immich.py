@@ -7,10 +7,20 @@ body は dict/list なら JSON、bytes ならそのまま、None なら空で返
 
 import http.server
 import json
+import sys
 import threading
 from collections import namedtuple
 
 Request = namedtuple("Request", "method path headers body")
+
+
+class _QuietServer(http.server.ThreadingHTTPServer):
+    """相手が先に切った接続（BrokenPipe / ConnectionReset）の追跡表示を出さない。"""
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class FakeImmich:
@@ -59,7 +69,7 @@ class FakeImmich:
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle
 
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = _QuietServer(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d" % self._server.server_address[1]
 
     def body_of(self, method, path):
