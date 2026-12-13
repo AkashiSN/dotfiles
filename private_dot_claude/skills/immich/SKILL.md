@@ -27,7 +27,10 @@ description: |
 immich-api <METHOD> <path> [JSON | -]     # 本体は引数の JSON か、- で標準入力
 ```
 
-- `path` は `/albums` でも `/api/albums` でもよい。クエリはパスに書く（`/albums?shared=true`）。
+- `path` は `/albums` でも `/api/albums` でもよい。クエリはパスに書く（`/albums?shared=true`）。日本語や空白は
+  CLI が `%XX` にして送る。
+- `POST /search/metadata` は 1 回で全件を返さない。応答の `assets.nextCursor` が null でなければ、同じ本体に
+  `"cursor": "<nextCursor>"` を足して次のページを取る（`size` は 1 ページの件数）。件数を数えるときも全ページを見る。
 - 成功は整形 JSON が標準出力、失敗は `HTTP <code>: <message>` が標準エラー。終了コードは 0 成功 / 1 失敗 /
   2 使い方の誤り / 3 未ログイン。
 - バイナリ応答（`/assets/{id}/original` など）は `-o <file>` が要る。
@@ -71,10 +74,16 @@ immich-api DELETE /duplicates/<duplicateId>                                    #
 | `takeout fix [--index FILE] [--min-diff 24h] [--no-dates] [--no-geo] [--json] [--apply]` | Takeout の `.json` で撮影日時と位置を直す |
 
 - `set-time` の日時はオフセット必須（`2019-08-12T14:03:00+09:00`）。オフセットが無い値は受け付けない。
+  渡したオフセットのまま書く（海外の写真は現地のオフセットで渡すと、現地の日付が保たれる）。`--from` は日本時間で書く。
 - `--by` は `+1h30m` / `-90` / `-2h`（単位なしは分）。
 - `takeout index` は ssh で NAS を操作する。ホストは `--host` か `IMMICH_TAKEOUT_HOST`、フォルダは `--src` か
-  `IMMICH_TAKEOUT_SRC`。数時間かかるので、始めたら持ち主に伝え、あとで同じコマンドを叩いて進捗を見る。
-- `takeout fix` は索引（`takeout index` が回収した `takeout-index.jsonl`）が要る。
+  `IMMICH_TAKEOUT_SRC`（NAS 上の絶対パス。`~` は展開されない）。数時間かかるので、始めたら持ち主に伝え、
+  あとで同じコマンドを叩いて進捗を見る。同じ tgz がログに出て再起動を繰り返すなら、その tgz が壊れている
+  （持ち主に伝え、`--src` の外へ移してもらう）。
+- `takeout fix` は索引（`takeout index` が回収した `takeout-index.jsonl`）が要る。`--json` は
+  `{"plan": [...], "partners": [...]}` で、`partners` は日時を合わせるスタックの仲間。
+- 「スタックの有無を確かめられない」と出たら、その資産は Immich の応答から判断できなかった。組まない・書かない
+  のが正しい動きなので、無理に通さず持ち主に伝える。
 
 ## 守るルール
 
@@ -87,3 +96,12 @@ immich-api DELETE /duplicates/<duplicateId>                                    #
 4. **日時はオフセット付きで書く。** オフセットの無い値は比べも直しもしない。Immich は日時を UTC で返すので、
    比べるときは瞬間どうしで比べる。表示は日本時間。
 5. 実行した操作と結果（件数・失敗）を持ち主に報告する。失敗があれば `--apply` をやり直す前に理由を伝える。
+6. **`shift-time --apply` が途中で失敗したら、同じコマンドを叩き直さない。** ずらしは足し算なので、書けた資産が
+   二重にずれる。CLI が保存した `shift-time-failed-<時刻>.txt`（パスは標準エラーに出る）の「書けなかった」
+   「送っていない」の id だけを `--ids` に渡す。「未確認」の資産は撮影日時を見て、ずれていないものだけ足す。
+   このファイルは id の一覧で秘密ではないので読んでよい。
+7. **`takeout fix --apply` は、チートシートの「実機で確かめること」にある `photoTakenTime` が真の UTC かの
+   確認が済み、その結果がチートシートに書かれるまで実行しない。** 未確認なら表示だけ（`--apply` なし）に留め、
+   確認が先だと持ち主に伝える。
+8. `dupes resolve --apply` で「未確認」の組や「解消された可能性があります」が出たら、叩き直す前に
+   `immich-api dupes list` で残っている組を確かめる。
