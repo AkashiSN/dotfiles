@@ -74,6 +74,9 @@ def _parse_sidecar(path, raw):
         taken = int(doc["photoTakenTime"]["timestamp"])
     except (ValueError, KeyError, TypeError):
         return None
+    if taken <= 0:
+        # 0 や負は「日時が無い」の印。1970 年として書かせない（位置は使える）。
+        taken = None
     geo = _geo_triplet(doc.get("geoData")) or _geo_triplet(doc.get("geoDataExif"))
     title = doc.get("title")
     return {"path": path, "title": title if isinstance(title, str) else None, "taken": taken, "geo": geo}

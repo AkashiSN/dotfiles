@@ -196,6 +196,13 @@ class ScanCase(unittest.TestCase):
         self.assertEqual(meta[0]["taken"], 1565586180)
         self.assertEqual(read_jsonl(os.path.join(self.out, "takeout-1.media.jsonl")), [])
 
+    def test_nonpositive_taken_is_no_date(self):
+        for ts in (0, -1):
+            m = ti._parse_sidecar("x.json", sidecar("a.jpg", taken=ts, geo={"latitude": 35.0, "longitude": 139.0}))
+            self.assertIsNone(m["taken"])
+            self.assertEqual(m["geo"][:2], [35.0, 139.0])
+        self.assertEqual(ti._parse_sidecar("x.json", sidecar("a.jpg", taken=5))["taken"], 5)
+
     def test_geo_zero_falls_back_then_null(self):
         p = os.path.join(self.src, "takeout-1.tgz")
         g = {"latitude": 35.6, "longitude": 139.7, "altitude": 10.0}
