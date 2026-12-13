@@ -1,20 +1,25 @@
 """Immich の HTTP クライアント（標準ライブラリだけ）。"""
 
+import http.client
 import json
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 
 VERSION = "0.1.0"
 # Cloudflare は既定の Python-urllib を弾くので、常に固有の User-Agent を送る。
 USER_AGENT = "immich-api/" + VERSION
+TIMEOUT_S = 60
 
 
 def normalize_url(raw):
     """末尾の `/` と `/api` を落とした基点 URL にする。"""
-    url = raw.strip().rstrip("/")
-    if url.endswith("/api"):
-        url = url[: -len("/api")]
-    return url.rstrip("/")
+    parts = urlsplit(raw.strip())
+    path = parts.path.rstrip("/")
+    # 落とすのはパスの末尾の /api だけ。ホスト名が api でも壊さない。
+    if path.endswith("/api"):
+        path = path[: -len("/api")]
+    return urlunsplit((parts.scheme, parts.netloc, path.rstrip("/"), "", ""))
 
 
 class ApiError(Exception):
@@ -25,6 +30,22 @@ class ApiError(Exception):
 
 class AuthError(ApiError):
     """401（未ログイン・期限切れ）。"""
+
+
+class TransportError(ApiError):
+    """接続できない・途中で切れた・時間切れ（HTTP の応答が無い）。"""
+
+    def __init__(self, message):
+        super().__init__(0, message)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Bearer を別のホストへ送らないよう、リダイレクトは辿らず 3xx のまま返す。
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
 
 
 class Client:
@@ -50,7 +71,7 @@ class Client:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req) as resp:
+            with _opener.open(req, timeout=TIMEOUT_S) as resp:
                 self._keep_headers(resp)
                 payload = resp.read()
         except urllib.error.HTTPError as e:
@@ -58,9 +79,15 @@ class Client:
             message = _error_message(e.read(), e.reason)
             cls = AuthError if e.code == 401 else ApiError
             raise cls(e.code, message) from None
-        if raw:
-            return payload
-        return json.loads(payload) if payload.strip() else None
+        except (OSError, http.client.HTTPException) as e:
+            raise TransportError(str(e) or type(e).__name__) from None
+        decoded = None
+        if payload.strip() and (not raw or "json" in self.last_headers.get("content-type", "")):
+            try:
+                decoded = json.loads(payload)
+            except ValueError as e:
+                raise ApiError(200, "応答を JSON として読めません: %s" % e) from None
+        return payload if raw else decoded
 
     def _keep_headers(self, resp):
         # set-cookie のように同名が複数ある応答ヘッダは、改行で連結して残す。

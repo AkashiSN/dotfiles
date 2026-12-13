@@ -85,6 +85,43 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(client.Client(f.url, "t").request("GET", "/assets/1/original", raw=True), b"\x00\x01")
 
 
+class ClientRobustnessTest(unittest.TestCase):
+    def test_normalize_keeps_host_named_api(self):
+        self.assertEqual(client.normalize_url("http://api"), "http://api")
+        self.assertEqual(client.normalize_url("http://api/"), "http://api")
+        self.assertEqual(client.normalize_url("http://api/api"), "http://api")
+        self.assertEqual(client.normalize_url("https://h:8080/api/"), "https://h:8080")
+
+    def test_urlopen_gets_a_timeout(self):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=TimeoutError("t")) as op:
+            with self.assertRaises(client.ApiError):
+                client.Client("http://127.0.0.1:1", None).request("GET", "/x")
+        self.assertEqual(op.call_args.kwargs.get("timeout"), 60)
+
+    def test_http_exception_becomes_api_error(self):
+        import http.client
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=http.client.RemoteDisconnected("gone")):
+            with self.assertRaises(client.ApiError):
+                client.Client("http://127.0.0.1:1", None).request("GET", "/x")
+
+    def test_malformed_json_body_is_api_error(self):
+        for raw in (False, True):
+            with FakeImmich() as f:
+                f.routes[("GET", "/api/x")] = (200, b"{oops", {"Content-Type": "application/json"})
+                with self.assertRaises(client.ApiError, msg="raw=%s" % raw):
+                    client.Client(f.url, "t").request("GET", "/x", raw=raw)
+
+    def test_redirect_is_not_followed(self):
+        with FakeImmich() as target:
+            target.routes[("GET", "/api/x")] = (200, {"ok": True})
+            with FakeImmich() as f:
+                f.routes[("GET", "/api/x")] = (302, None, {"Location": target.url + "/api/x"})
+                with self.assertRaises(client.ApiError) as cm:
+                    client.Client(f.url, "secret").request("GET", "/x")
+                self.assertEqual(cm.exception.status, 302)
+            self.assertEqual(target.requests, [])
+
+
 class CliTest(unittest.TestCase):
     def test_raw_call_prints_json_and_exits_0(self):
         with FakeImmich() as f:
@@ -157,6 +194,31 @@ class CliTest(unittest.TestCase):
 
     def test_unreachable_server_exits_1(self):
         code, _, err = run_cli(["GET", "/x"], "http://127.0.0.1:1")
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", err)
+
+
+class CliRobustnessTest(unittest.TestCase):
+    def test_output_file_unopenable_exits_1(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/assets/1/original")] = (200, b"\x00\x01")
+            with tempfile.TemporaryDirectory() as d:
+                code, _, err = run_cli(["GET", "/assets/1/original", "-o", os.path.join(d, "no", "x.bin")], f.url)
+            self.assertEqual(code, 1)
+            self.assertNotIn("Traceback", err)
+            self.assertIn("immich-api:", err)
+
+    def test_malformed_json_response_exits_1(self):
+        with FakeImmich() as f:
+            f.routes[("GET", "/api/x")] = (200, b"{oops", {"Content-Type": "application/json"})
+            code, _, err = run_cli(["GET", "/x"], f.url)
+            self.assertEqual(code, 1)
+            self.assertNotIn("Traceback", err)
+
+    def test_connection_failure_exits_1(self):
+        import http.client
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=http.client.RemoteDisconnected("gone")):
+            code, _, err = run_cli(["GET", "/x"], "http://127.0.0.1:1")
         self.assertEqual(code, 1)
         self.assertNotIn("Traceback", err)
 

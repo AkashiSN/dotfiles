@@ -46,18 +46,22 @@ def _raw_call(args, base_url):
     except client.AuthError:
         print("HTTP 401: 未ログイン、または期限切れです。`immich-api login` してください", file=sys.stderr)
         return EXIT_AUTH
+    except client.TransportError as e:
+        print("immich-api: 接続できません: %s" % e, file=sys.stderr)
+        return EXIT_ERROR
     except client.ApiError as e:
         print("HTTP %d: %s" % (e.status, e), file=sys.stderr)
-        return EXIT_ERROR
-    except OSError as e:
-        print("immich-api: 接続できません: %s" % e, file=sys.stderr)
         return EXIT_ERROR
     ctype = c.last_headers.get("content-type", "")
     if payload and "json" not in ctype:
         if not args.output:
             return _usage_error("応答は JSON ではありません（%s）。-o <file> で保存先を指定してください" % (ctype or "不明"))
-        with open(args.output, "wb") as fh:
-            fh.write(payload)
+        try:
+            with open(args.output, "wb") as fh:
+                fh.write(payload)
+        except OSError as e:
+            print("immich-api: %s に書き込めません: %s" % (args.output, e), file=sys.stderr)
+            return EXIT_ERROR
         return EXIT_OK
     if payload.strip():
         print(json.dumps(json.loads(payload), ensure_ascii=False, indent=2))
