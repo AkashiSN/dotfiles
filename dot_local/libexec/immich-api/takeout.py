@@ -20,23 +20,51 @@ LOG_TAIL_LINES = 20
 EXAMPLE_LIMIT = 10
 
 
+# ssh 先のシェルが rc ファイルやバナーで標準出力へ余計な行を混ぜても、
+# 本体だけを取り出せるよう、結果をこの 2 行で挟んで返させる。
+BEGIN = "@@immich-api-takeout-begin@@"
+END = "@@immich-api-takeout-end@@"
+
+
 class SshError(Exception):
     pass
 
 
 def default_ssh(host):
     def run(args, stdin=None):
-        return subprocess.run(["ssh", host] + list(args), input=stdin, capture_output=True)
+        # BatchMode で対話に止まらず、"--" で先頭が "-" のホスト名をオプションと取り違えない
+        return subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host] + list(args), input=stdin, capture_output=True
+        )
 
     return run
 
 
-def _remote(ssh, command, stdin=None):
-    """リモートでコマンドを 1 本走らせ、標準出力を文字列で返す。失敗は SshError。"""
-    r = ssh([command], stdin)
+def _remote(ssh, command, stdin=None, marked=False):
+    """リモートでコマンドを 1 本走らせる。失敗は SshError。
+
+    marked なら command の標準出力だけを BEGIN と END の間から取り出して返す。
+    """
+    if marked:
+        command = "echo %s; %s; rc=$?; echo; echo %s; exit $rc" % (BEGIN, command, END)
+    try:
+        r = ssh([command], stdin)
+    except OSError as e:
+        raise SshError("ssh を実行できません: %s" % e)
     if r.returncode != 0:
         raise SshError(r.stderr.decode("utf-8", "replace").strip() or "ssh が失敗しました (exit %d)" % r.returncode)
-    return r.stdout.decode("utf-8", "replace")
+    text = r.stdout.decode("utf-8", "replace")
+    if not marked:
+        return text
+    lines = text.splitlines()
+    try:
+        begin = lines.index(BEGIN)
+        end = len(lines) - 1 - lines[::-1].index(END)
+    except ValueError:
+        raise SshError("応答の形が想定と違います（途中で切れた可能性があります）")
+    if end < begin:
+        raise SshError("応答の形が想定と違います")
+    return "\n".join(lines[begin + 1 : end])
 
 
 def _upload(ssh):
@@ -45,17 +73,21 @@ def _upload(ssh):
 
 
 def _is_running(ssh):
-    cmd = 'if [ -f {d}/pid ] && kill -0 "$(cat {d}/pid)" 2>/dev/null; then echo running; else echo stopped; fi'.format(d=REMOTE_DIR)
-    return _remote(ssh, cmd).strip() == "running"
+    # pid が再利用されても別のプロセスを走行中と見なさないよう、cmdline も確かめる
+    cmd = (
+        'p=$(cat {d}/pid 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null '
+        "&& tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q takeout_index; then echo running; else echo stopped; fi"
+    ).format(d=REMOTE_DIR)
+    return "running" in _remote(ssh, cmd, marked=True).split()
 
 
 def _list(ssh, directory):
-    return [n for n in _remote(ssh, "ls -1 -- %s 2>/dev/null; true" % directory).split("\n") if n]
+    return [n for n in _remote(ssh, "ls -1 -- %s 2>/dev/null; true" % directory, marked=True).split("\n") if n]
 
 
 def _show_progress(ssh):
     try:
-        p = json.loads(_remote(ssh, "cat %s/progress.json" % REMOTE_OUT))
+        p = json.loads(_remote(ssh, "cat %s/progress.json" % REMOTE_OUT, marked=True))
     except (SshError, ValueError):
         print("実行中です。進捗はまだ書かれていません。")
         return
@@ -66,7 +98,7 @@ def _show_progress(ssh):
 
 def _fetch_jsonl(ssh, name):
     rows = []
-    for line in _remote(ssh, "cat -- %s/%s" % (REMOTE_OUT, shlex.quote(name))).splitlines():
+    for line in _remote(ssh, "cat -- %s/%s" % (REMOTE_OUT, shlex.quote(name)), marked=True).splitlines():
         if line.strip():
             rows.append(json.loads(line))
     return rows
@@ -123,9 +155,15 @@ def index_cmd(host, src, ssh=None):
             return 1
         done = set(_list(ssh, REMOTE_OUT))
         if all(n + ".done" in done for n in parts):
-            _collect(ssh, parts)
+            try:
+                _collect(ssh, parts)
+            except SshError:
+                raise
+            except Exception as e:  # 壊れた・途中で切れた jsonl など
+                print("immich-api: NAS から回収したデータを読めませんでした: %s: %s" % (type(e).__name__, e), file=sys.stderr)
+                return 1
             return 0
-        log = _remote(ssh, "tail -n %d %s/log 2>/dev/null; true" % (LOG_TAIL_LINES, REMOTE_DIR)).strip()
+        log = _remote(ssh, "tail -n %d %s/log 2>/dev/null; true" % (LOG_TAIL_LINES, REMOTE_DIR), marked=True).strip()
         if log:
             print("前回のログ（末尾）:\n" + log)
         _start(ssh, src)
