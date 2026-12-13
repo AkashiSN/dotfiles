@@ -420,6 +420,23 @@ def _print_dupe_group(s):
                                          a["takenJst"] or "不明", ("  (" + ", ".join(flags) + ")") if flags else ""))
 
 
+def _fill_stacks(c, groups):
+    """`GET /duplicates` は stack を返さないことがあるので、キーの無い資産は `GET /assets/{id}` で補う。
+
+    取れなかった資産は stack キーが無いまま残る（計画側が「不明」として飛ばす）。401 は呼び出し側へ上げる。
+    """
+    for g in groups:
+        for a in g.get("assets") or []:
+            if "stack" in a:
+                continue
+            try:
+                a["stack"] = (c.request("GET", "/assets/%s" % a["id"]) or {}).get("stack")
+            except client.AuthError:
+                raise
+            except client.ApiError:
+                pass
+
+
 def _dupes_list(argv, base_url):
     parser = argparse.ArgumentParser(prog="immich-api dupes list", description="重複の組を一覧する")
     parser.add_argument("--json", action="store_true", help="JSON で出す")
@@ -427,6 +444,7 @@ def _dupes_list(argv, base_url):
 
     def work(c):
         groups = c.request("GET", "/duplicates") or []
+        _fill_stacks(c, groups)
         summaries = [dupes.summarize(g, None) for g in groups]
         if args.json:
             print(json.dumps(summaries, ensure_ascii=False, indent=2))
@@ -460,6 +478,7 @@ def _dupes_resolve(argv, base_url):
 
     def work(c):
         groups = c.request("GET", "/duplicates") or []
+        _fill_stacks(c, [g for g in groups if not args.duplicate_id or g["duplicateId"] == args.duplicate_id])
         try:
             plan, skipped = dupes.resolve_plan(groups, {args.duplicate_id: args.keep} if args.duplicate_id else None, args.suggested)
         except ValueError as e:
@@ -477,6 +496,9 @@ def _dupes_resolve(argv, base_url):
                 print("immich-api: %s の撮影日時を読めません（オフセット付きの値がありません）" % args.date_from, file=sys.stderr)
                 return EXIT_ERROR
             kept = [by_id[i] for i in plan[0]["keepAssetIds"]]
+            if any("stack" not in a for a in kept):
+                print("immich-api: 残す側のスタックの有無を確かめられません", file=sys.stderr)
+                return EXIT_ERROR
             date_ids = [a["id"] for a in library.expand_stacks(c, kept)]
         if args.apply and plan and not args.force:
             try:

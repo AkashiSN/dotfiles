@@ -69,6 +69,11 @@ class ResolvePlanTest(unittest.TestCase):
         self.assertEqual(plan, [])
         self.assertEqual(skipped, [("d", "ゴミ箱へ送る側がスタックに入っている")])
 
+    def test_planner_skips_missing_stack_key(self):
+        gs = [group("d", [da("a"), nostack(da("b"))], ["a"])]
+        plan, skipped = dupes.resolve_plan(gs, None, True)
+        self.assertEqual((plan, skipped), ([], [("d", "スタックの有無を確かめられない")]))
+
     def test_stacked_keep_is_fine(self):
         gs = [group("d", [da("a", stack={"id": "s"}), da("b")], ["a"])]
         plan, _ = dupes.resolve_plan(gs, None, True)
@@ -90,6 +95,12 @@ class ResolvePlanTest(unittest.TestCase):
         gs = [group("d", [da("a"), da("b")], ["a"]), group("e", [da("x"), da("y")], ["x"])]
         plan, _ = dupes.resolve_plan(gs, {"d": ["b"]}, False)
         self.assertEqual(plan, [{"duplicateId": "d", "keepAssetIds": ["b"], "trashAssetIds": ["a"]}])
+
+
+def nostack(a):
+    a = dict(a)
+    del a["stack"]
+    return a
 
 
 class DupesCliTest(unittest.TestCase):
@@ -211,6 +222,43 @@ class DupesCliTest(unittest.TestCase):
         self.assertEqual(put["ids"], ["a", "a-raw"])
         self.assertEqual(put["dateTimeOriginal"], "2019-08-12T14:03:00.000+09:00")
         self.assertLess(sent.index(("PUT", "/api/assets")), sent.index(("POST", "/api/duplicates/resolve")))
+
+    def test_missing_stack_key_filled_from_asset_get(self):
+        stack = {"id": "s", "assetCount": 2, "primaryAssetId": "b"}
+        with FakeImmich() as srv:
+            self.serve(srv, groups=[group("d", [nostack(da("a")), nostack(da("b"))], ["a"])])
+            srv.routes[("GET", "/api/assets/a")] = (200, da("a"))
+            srv.routes[("GET", "/api/assets/b")] = (200, da("b", stack=stack))
+            code, out, _ = self.run_cli(["dupes", "resolve", "--suggested", "--apply"], srv.url)
+            sent = self.methods(srv)
+        self.assertEqual(code, 0)
+        self.assertIn("ゴミ箱へ送る側がスタックに入っている", out)
+        self.assertNotIn(("POST", "/api/duplicates/resolve"), sent)
+
+    def test_asset_get_failure_skips_group(self):
+        with FakeImmich() as srv:
+            self.serve(srv, groups=[group("d", [nostack(da("a")), nostack(da("b"))], ["a"])])
+            srv.routes[("GET", "/api/assets/a")] = (200, da("a"))
+            srv.routes[("GET", "/api/assets/b")] = (500, {"message": "x"})
+            code, out, _ = self.run_cli(["dupes", "resolve", "--suggested", "--apply"], srv.url)
+            sent = self.methods(srv)
+        self.assertEqual(code, 0)
+        self.assertIn("スタックの有無を確かめられない", out)
+        self.assertNotIn(("POST", "/api/duplicates/resolve"), sent)
+
+    def test_date_from_with_missing_stack_key_expands_after_fill(self):
+        stack = {"id": "s", "assetCount": 2, "primaryAssetId": "a"}
+        a, raw = da("a", stack=stack), da("a-raw", stack=stack)
+        b = nostack(da("b", original="2019-08-12T14:03:00.000+09:00"))
+        with FakeImmich() as srv:
+            self.serve(srv, groups=[group("d", [nostack(a), b], ["a"])])
+            srv.routes[("GET", "/api/assets/a")] = (200, a)
+            srv.routes[("GET", "/api/assets/b")] = (200, da("b", original="2019-08-12T14:03:00.000+09:00"))
+            srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": [a, raw]})
+            code, _, _ = self.run_cli(["dupes", "resolve", "d", "--keep", "a", "--date-from", "b", "--apply"], srv.url)
+            put = srv.body_of("PUT", "/api/assets")
+        self.assertEqual(code, 0)
+        self.assertEqual(put["ids"], ["a", "a-raw"])
 
     def test_date_from_dry_run_and_validation(self):
         with FakeImmich() as srv:

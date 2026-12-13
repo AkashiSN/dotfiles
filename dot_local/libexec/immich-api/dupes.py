@@ -5,6 +5,7 @@ import timeutil
 
 MISMATCH_SECONDS = 60
 SKIP_STACKED_TRASH = "ゴミ箱へ送る側がスタックに入っている"
+SKIP_STACK_UNKNOWN = "スタックの有無を確かめられない"
 SKIP_NO_KEEP = "残すものが組に無い"
 SKIP_NOTHING_TO_TRASH = "ゴミ箱へ送るものが無い"
 
@@ -83,6 +84,9 @@ def resolve_plan(groups, keep, suggested):
             skipped.append((dup_id, SKIP_NOTHING_TO_TRASH))
         elif any(members[i].get("stack") for i in trash):
             skipped.append((dup_id, SKIP_STACKED_TRASH))
+        elif any("stack" not in members[i] for i in trash):
+            # stack キーが無い資産は、スタックに入っていないとは限らない。確かめられないので解消しない。
+            skipped.append((dup_id, SKIP_STACK_UNKNOWN))
         else:
             plan.append({"duplicateId": dup_id, "keepAssetIds": keep_ids, "trashAssetIds": trash})
     return plan, skipped
