@@ -126,6 +126,9 @@ def _login(argv, base_url):
     except client.ApiError as e:
         print("HTTP %d: %s" % (e.status, e), file=sys.stderr)
         return EXIT_ERROR
+    except OSError as e:
+        print("immich-api: ログイン情報を保存できません: %s" % e, file=sys.stderr)
+        return EXIT_ERROR
     print("ログインしました: %s\n期限: %s" % (_who(state), _jst(state["expiresAt"])))
     return EXIT_OK
 

@@ -6,6 +6,7 @@ import os
 import socket
 import sys
 import tempfile
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -191,6 +192,76 @@ class LoginTest(StateTestCase):
             self.assertEqual(len(logout), 1)
             self.assertEqual(logout[0].headers["Authorization"], "Bearer parent-token")
 
+    def test_idle_connection_does_not_block_deadline_or_callback(self):
+        with FakeImmich() as f:
+            immich_routes(f)
+            port = free_port()
+            idle = []
+
+            def browser(url):
+                idle.append(socket.create_connection(("127.0.0.1", port)))  # 何も送らない先行接続
+                time.sleep(0.3)
+                urllib.request.urlopen("http://127.0.0.1:%d/callback?code=c&state=S1" % port, timeout=20).read()
+
+            t0 = time.monotonic()
+            st = session.login(f.url, duration_s=60, port=port, open_browser=browser, timeout_s=30)
+            self.assertEqual(st["token"], "child-token")
+            self.assertLess(time.monotonic() - t0, 15)
+            idle[0].close()
+
+    def test_idle_connection_still_hits_deadline(self):
+        with FakeImmich() as f:
+            immich_routes(f)
+            port = free_port()
+            held = []
+            t0 = time.monotonic()
+            with self.assertRaises(client.ApiError):
+                session.login(
+                    f.url, duration_s=60, port=port, timeout_s=1,
+                    open_browser=lambda u: held.append(socket.create_connection(("127.0.0.1", port))),
+                )
+            self.assertLess(time.monotonic() - t0, 12)
+            held[0].close()
+
+    def _failing_login(self, f, routes=None):
+        immich_routes(f)
+        f.routes.update(routes or {})
+        f.routes[("POST", "/api/auth/logout")] = (200, {"successful": True})
+
+    def _assert_parent_logged_out(self, f):
+        logout = [r for r in f.requests if r.path == "/api/auth/logout"]
+        self.assertEqual(len(logout), 1)
+        self.assertEqual(logout[0].headers["Authorization"], "Bearer parent-token")
+        self.assertFalse(self.state_file.exists())
+
+    def test_missing_child_token_logs_out_parent(self):
+        with FakeImmich() as f:
+            self._failing_login(f, {("POST", "/api/sessions"): (201, {"id": "child-id"})})
+            with self.assertRaises(session.LoginError):
+                self.login(f)
+            self._assert_parent_logged_out(f)
+
+    def test_sessions_not_a_list_logs_out_parent(self):
+        with FakeImmich() as f:
+            self._failing_login(f, {("GET", "/api/sessions"): (200, {"oops": 1})})
+            with self.assertRaises(session.LoginError):
+                self.login(f)
+            self._assert_parent_logged_out(f)
+
+    def test_missing_access_token_is_login_error(self):
+        with FakeImmich() as f:
+            self._failing_login(f, {("POST", "/api/oauth/callback"): (201, {"name": "Me"})})
+            with self.assertRaises(session.LoginError):
+                self.login(f)
+
+    def test_unwritable_state_logs_out_parent(self):
+        with FakeImmich() as f:
+            self._failing_login(f)
+            with mock.patch.object(session, "save", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    self.login(f)
+            self._assert_parent_logged_out(f)
+
     def test_relogin_deletes_previous_parent(self):
         with FakeImmich() as f:
             immich_routes(f)
@@ -339,6 +410,33 @@ class CliSessionTest(StateTestCase):
             self.assertIn("https://idp.example/auth", out + err)
             self.assertIn("Me", out)
             self.assertIn("+09:00", out)
+
+    def test_login_missing_child_token_exits_1_no_traceback(self):
+        with FakeImmich() as f:
+            immich_routes(f)
+            f.routes[("POST", "/api/sessions")] = (201, {"id": "x"})
+            f.routes[("POST", "/api/auth/logout")] = (200, {})
+            port = free_port()
+            with mock.patch.object(cli.webbrowser, "open", side_effect=browser_to(port, "code=c&state=S1")):
+                code, _, err = self.run_cli(["login"], f.url, {"IMMICH_API_PORT": str(port)})
+            self.assertEqual(code, 1)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(len([r for r in f.requests if r.path == "/api/auth/logout"]), 1)
+
+    def test_login_unwritable_state_exits_1_no_traceback(self):
+        with FakeImmich() as f:
+            immich_routes(f)
+            f.routes[("POST", "/api/auth/logout")] = (200, {})
+            port = free_port()
+            blocker = Path(self.tmp.name) / "blocker"
+            blocker.write_text("")  # 状態ディレクトリの親がファイルなので作れない
+            with mock.patch.object(cli.webbrowser, "open", side_effect=browser_to(port, "code=c&state=S1")):
+                code, _, err = self.run_cli(
+                    ["login"], f.url, {"IMMICH_API_PORT": str(port), "XDG_STATE_HOME": str(blocker)}
+                )
+            self.assertEqual(code, 1)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(len([r for r in f.requests if r.path == "/api/auth/logout"]), 1)
 
     def test_login_bad_duration_exits_2(self):
         code, _, err = self.run_cli(["login", "--duration", "abc"], "http://127.0.0.1:1")

@@ -99,6 +99,9 @@ def _wait_for_callback(port, timeout_s, start_browser):
     got = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        # 何も送らない接続（ブラウザの先行接続）に待ちぼうけさせられないよう、読み取りに期限を付ける。
+        timeout = 5
+
         def log_message(self, *args):
             pass
 
@@ -175,33 +178,39 @@ def login(url, *, duration_s, port, open_browser, timeout_s=180):
          "codeVerifier": cookies.get("immich_oauth_code_verifier")},
         cookies=cookies,
     )
+    if not isinstance(login_res, dict) or not isinstance(login_res.get("accessToken"), str):
+        raise LoginError("Immich のログイン応答に accessToken がありません")
     parent = client.Client(url, login_res["accessToken"])
     try:
         sessions = parent.request("GET", "/sessions")
-        parent_id = next((s["id"] for s in sessions if s.get("current")), None)
+        if not isinstance(sessions, list):
+            raise LoginError("セッション一覧の応答が想定と違います")
+        parent_id = next((s["id"] for s in sessions if isinstance(s, dict) and s.get("current")), None)
         if not parent_id:
             raise LoginError("親セッションの id を特定できませんでした")
         child = parent.request(
             "POST", "/sessions", {"duration": duration_s, "deviceType": "CLI", "deviceOS": DEVICE_OS}
         )
-    except Exception:
-        # 子を作れないなら親だけが残る。残さない。
+        if not isinstance(child, dict) or not child.get("token") or not child.get("id"):
+            raise LoginError("セッション作成の応答に token / id がありません")
+        expires_at = child.get("expiresAt") or (_now() + datetime.timedelta(seconds=duration_s)).isoformat()
+        state = {
+            "url": url,
+            "token": child["token"],
+            "sessionId": child["id"],
+            "parentSessionId": parent_id,
+            "expiresAt": expires_at,
+            "userName": login_res.get("name"),
+            "userEmail": login_res.get("userEmail"),
+        }
+        save(state)
+    except BaseException:
+        # 子を保存できないなら親だけが残る。残さない。
         try:
             parent.request("POST", "/auth/logout")
         except client.ApiError:
             pass
         raise
-    expires_at = child.get("expiresAt") or (_now() + datetime.timedelta(seconds=duration_s)).isoformat()
-    state = {
-        "url": url,
-        "token": child["token"],
-        "sessionId": child["id"],
-        "parentSessionId": parent_id,
-        "expiresAt": expires_at,
-        "userName": login_res.get("name"),
-        "userEmail": login_res.get("userEmail"),
-    }
-    save(state)
     return state
 
 
