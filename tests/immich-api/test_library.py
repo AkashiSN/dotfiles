@@ -159,6 +159,64 @@ class FillStacksTest(unittest.TestCase):
         self.assertEqual(dict(failures), {"接続": 1})
         self.assertEqual(sleep.call_count, 3)
 
+    def test_consecutive_failures_abort_remaining_lookups(self):
+        with FakeImmich() as srv, mock.patch.object(library, "_sleep"):
+            for i in "abcdefg":
+                srv.routes[("GET", "/api/assets/" + i)] = (500, {"message": "x"})
+            items = [self.nostack(i) for i in "abcdefg"]
+            failures = library.fill_stacks(client.Client(srv.url, "t"), items)
+            paths = {r.path for r in srv.requests}
+        self.assertEqual(paths, {"/api/assets/" + i for i in "abcde"})
+        self.assertEqual(dict(failures), {"500": 5, "打ち切り": 2})
+        self.assertTrue(all("stack" not in x for x in items))
+        self.assertIn("打ち切り", library.stack_failure_message(failures))
+        self.assertIn("5 件続けて", library.stack_failure_message(failures))
+
+    def test_success_resets_consecutive_counter(self):
+        with FakeImmich() as srv, mock.patch.object(library, "_sleep"):
+            ids = "abcdefgh"
+            for i in ids:
+                ok = i == "e"
+                srv.routes[("GET", "/api/assets/" + i)] = (200, asset(i)) if ok else (500, {"message": "x"})
+            items = [self.nostack(i) for i in ids]
+            failures = library.fill_stacks(client.Client(srv.url, "t"), items)
+            n = len(srv.requests)
+        self.assertEqual(dict(failures), {"500": 7})
+        self.assertIn("stack", items[4])
+        self.assertEqual(n, 4 * 4 + 1 + 3 * 4)  # 失敗 7 件 x 4 回 + 成功 1 回
+
+    def test_retry_after_nan_and_inf_fall_back_to_default_delay(self):
+        for value in ("nan", "inf", "-inf"):
+            with FakeImmich() as srv, mock.patch.object(library, "_sleep") as sleep:
+                calls = []
+
+                def route(req):
+                    calls.append(1)
+                    if len(calls) == 1:
+                        return 429, {"message": "slow"}, {"Retry-After": value}
+                    return 200, asset("a")
+                srv.routes[("GET", "/api/assets/a")] = route
+                items = [self.nostack("a")]
+                failures = library.fill_stacks(client.Client(srv.url, "t"), items)
+            self.assertEqual(sum(failures.values()), 0)
+            sleep.assert_called_once_with(1)
+
+    def test_progress_every_500_when_over_500(self):
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/assets/x")] = (200, asset("x"))
+            seen = []
+            items = [self.nostack("x") for _ in range(1200)]
+            library.fill_stacks(client.Client(srv.url, "t"), items, progress=lambda d, t: seen.append((d, t)))
+        self.assertEqual(seen, [(500, 1200), (1000, 1200)])
+
+    def test_no_progress_up_to_500(self):
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/assets/x")] = (200, asset("x"))
+            seen = []
+            items = [self.nostack("x") for _ in range(500)]
+            library.fill_stacks(client.Client(srv.url, "t"), items, progress=lambda d, t: seen.append((d, t)))
+        self.assertEqual(seen, [])
+
     def test_failure_message(self):
         self.assertIsNone(library.stack_failure_message({}))
         msg = library.stack_failure_message({"429": 2, "接続": 1})
