@@ -67,8 +67,8 @@ immich-api DELETE /duplicates/<duplicateId>                                    #
 | コマンド | 用途 |
 | --- | --- |
 | `stack-raw [--album ID] [--taken-after ISO] [--taken-before ISO] [--raw-ext CR2,CR3] [--primary jpeg\|raw] [--ignore-camera] [--json] [--apply]` | JPEG と RAW の組をスタックにする |
-| `dupes [list] [--json]` | 重複の組を一覧する。撮影日時が 1 分以上食い違う組に印が付く |
-| `dupes resolve <duplicateId> --keep ID... [--date-from ID] [--apply]` / `dupes resolve --suggested [--apply]` | 残す以外をゴミ箱へ送る |
+| `dupes [list] [--json]` | 重複の組を一覧する。撮影日時が 1 分以上食い違う組に印が付き、解消の対象かどうか（`--json` は `target`）と対象の組数も出る |
+| `dupes resolve <duplicateId> --keep ID... [--date-from ID] [--apply]` / `dupes resolve --suggested [--apply]` | 残す以外をゴミ箱へ送る。**全資産が同じ名前（大文字小文字を区別しない）・同じ拡張子（JPEG は JPG と同じ）の組だけ**が対象。JPEG と RAW の組や連写は飛ばす。JPEG と RAW は `stack-raw` でスタックにする |
 | `set-time <ISO> --ids ID... [--apply]` / `set-time --from ID --ids ID... [--apply]` | 撮影日時を指定の瞬間にする（スタックの仲間も） |
 | `shift-time --by +1h30m (--ids ID... \| --album ID \| --taken-after/--taken-before ISO) [--apply]` | 撮影日時を一律にずらす（カメラの時計ずれ。全ライブラリ一括は不可） |
 | `takeout index [--host HOST] [--src DIR]` | NAS で Google Takeout の索引を作る・進捗を見る・回収する（何度でも叩く） |

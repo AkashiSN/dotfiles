@@ -14,11 +14,12 @@ import dupes  # noqa: E402
 from fake_immich import FakeImmich  # noqa: E402
 
 
-def da(i, created="2019-08-12T05:03:00.000Z", original=None, checksum=None, stack=None, size=3 * 1024 * 1024):
+def da(i, created="2019-08-12T05:03:00.000Z", original=None, checksum=None, stack=None, size=3 * 1024 * 1024,
+       name="IMG_1.JPG"):
     exif = {"fileSizeInByte": size, "exifImageWidth": 4000, "exifImageHeight": 3000}
     if original is not None:
         exif["dateTimeOriginal"] = original
-    return {"id": i, "originalFileName": i + ".JPG", "checksum": checksum or "ck-" + i,
+    return {"id": i, "originalFileName": name, "checksum": checksum or "ck-" + i,
             "fileCreatedAt": created, "exifInfo": exif, "stack": stack}
 
 
@@ -48,7 +49,7 @@ class SummarizeTest(unittest.TestCase):
     def test_asset_fields(self):
         g = group("d", [da("a", stack={"id": "s"})], ["a"])
         a = dupes.summarize(g, None)["assets"][0]
-        self.assertEqual((a["name"], a["resolution"], a["stacked"], a["suggested"]), ("a.JPG", "4000×3000", True, True))
+        self.assertEqual((a["name"], a["resolution"], a["stacked"], a["suggested"]), ("IMG_1.JPG", "4000×3000", True, True))
         self.assertEqual(a["takenJst"], "2019-08-12 14:03:00 JST")
 
     def test_format_size(self):
@@ -97,6 +98,34 @@ class ResolvePlanTest(unittest.TestCase):
         self.assertEqual(plan, [{"duplicateId": "d", "keepAssetIds": ["b"], "trashAssetIds": ["a"]}])
 
 
+class TargetTest(unittest.TestCase):
+    def test_is_target(self):
+        same = group("d", [da("a", name="IMG_1.JPG"), da("b", name="img_1.jpeg")], ["a"])
+        self.assertTrue(dupes.is_target(same))
+        self.assertFalse(dupes.is_target(group("d", [da("a", name="IMG_1.JPG"), da("b", name="IMG_1.CR2")], ["a"])))
+        self.assertFalse(dupes.is_target(group("d", [da("a", name="IMG_1902.CR2"), da("b", name="IMG_1903.CR2")], ["a"])))
+        three = group("d", [da("a"), da("b"), da("c", name="IMG_2.JPG")], ["a"])
+        self.assertFalse(dupes.is_target(three))
+
+    def test_plan_skips_jpeg_and_raw_pair(self):
+        gs = [group("d", [da("a", name="IMG_1282.JPG"), da("b", name="IMG_1282.CR2")], ["a"])]
+        for suggested, keep in ((True, None), (False, {"d": ["a"]})):
+            plan, skipped = dupes.resolve_plan(gs, keep, suggested)
+            self.assertEqual((plan, skipped), ([], [("d", dupes.SKIP_NAME_DIFFERS)]))
+
+    def test_plan_skips_burst_and_partial_match(self):
+        gs = [group("d", [da("a", name="IMG_1902.CR2"), da("b", name="IMG_1903.CR2")], ["a"]),
+              group("e", [da("x"), da("y"), da("z", name="IMG_2.JPG")], ["x"])]
+        plan, skipped = dupes.resolve_plan(gs, None, True)
+        self.assertEqual(plan, [])
+        self.assertEqual([d for d, _ in skipped], ["d", "e"])
+
+    def test_plan_resolves_case_and_jpeg_variants(self):
+        gs = [group("d", [da("a", name="IMG_1.JPG"), da("b", name="img_1.jpeg")], ["a"])]
+        plan, skipped = dupes.resolve_plan(gs, None, True)
+        self.assertEqual((len(plan), skipped), (1, []))
+
+
 def nostack(a):
     a = dict(a)
     del a["stack"]
@@ -131,11 +160,40 @@ class DupesCliTest(unittest.TestCase):
             self.serve(srv, groups=[group("d", [da("a"), da("b", created="2019-08-13T05:03:00.000Z")], ["a"])])
             code, out, _ = self.run_cli(["dupes"], srv.url)
         self.assertEqual(code, 0)
-        self.assertIn("a.JPG", out)
+        self.assertIn("IMG_1.JPG", out)
         self.assertIn("3.0MB", out)
         self.assertIn("4000×3000", out)
         self.assertIn("撮影日時が食い違っています", out)
         self.assertIn("同期されることがあります", out)
+
+    def test_list_shows_target_and_counts(self):
+        gs = [group("d", [da("a"), da("b")], ["a"]), group("e", [da("x"), da("y", name="IMG_1.CR2")], ["x"])]
+        with FakeImmich() as srv:
+            self.serve(srv, groups=gs)
+            code, out, _ = self.run_cli(["dupes", "list"], srv.url)
+        self.assertEqual(code, 0)
+        self.assertIn("重複の組: 2 組（解消の対象 1 組、対象外 1 組）", out)
+        self.assertIn("[d] ◎解消の対象", out)
+        self.assertIn("[e] －対象外", out)
+
+    def test_list_json_has_target(self):
+        import json
+        gs = [group("d", [da("a"), da("b")], ["a"]), group("e", [da("x"), da("y", name="IMG_1.CR2")], ["x"])]
+        with FakeImmich() as srv:
+            self.serve(srv, groups=gs)
+            _, out, _ = self.run_cli(["dupes", "list", "--json"], srv.url)
+        self.assertEqual([g["target"] for g in json.loads(out)], [True, False])
+
+    def test_resolve_cli_skips_jpeg_raw_pair(self):
+        gs = [group("d", [da("a", name="IMG_1282.JPG"), da("b", name="IMG_1282.CR2")], ["a"])]
+        for argv in (["dupes", "resolve", "--suggested", "--apply"], ["dupes", "resolve", "d", "--keep", "a", "--apply"]):
+            with FakeImmich() as srv:
+                self.serve(srv, groups=gs)
+                code, out, _ = self.run_cli(argv, srv.url)
+                sent = self.methods(srv)
+            self.assertEqual(code, 0)
+            self.assertIn("名前か拡張子が違う", out)
+            self.assertNotIn(("POST", "/api/duplicates/resolve"), sent)
 
     def test_list_json(self):
         import json

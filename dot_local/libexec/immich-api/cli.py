@@ -490,7 +490,7 @@ SYNC_NOTE = "解消すると、アルバム・タグ・お気に入りなどが�
 
 def _print_dupe_group(s):
     mark = "  ※撮影日時が食い違っています" if s["dateMismatch"] else ""
-    print("[%s]%s" % (s["duplicateId"], mark))
+    print("[%s] %s%s" % (s["duplicateId"], "◎解消の対象" if s["target"] else "－対象外（名前か拡張子が違う）", mark))
     for a in s["assets"]:
         flags = [f for f, on in (("提案:残す", a["suggested"]), ("スタック", a["stacked"]), ("Takeout", a["takeout"])) if on]
         print("  %s  %s  %s  %s  %s%s" % (a["id"], a["name"], dupes.format_size(a["size"]), a["resolution"] or "?",
@@ -526,7 +526,8 @@ def _dupes_list(argv, base_url):
         if args.json:
             print(json.dumps(summaries, ensure_ascii=False, indent=2))
             return EXIT_OK
-        print("重複の組: %d 組" % len(summaries))
+        targets = sum(1 for s in summaries if s["target"])
+        print("重複の組: %d 組（解消の対象 %d 組、対象外 %d 組）" % (len(summaries), targets, len(summaries) - targets))
         for s in summaries:
             _print_dupe_group(s)
         print(SYNC_NOTE)

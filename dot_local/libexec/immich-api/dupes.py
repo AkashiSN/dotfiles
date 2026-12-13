@@ -1,11 +1,14 @@
 """重複の組（`GET /duplicates`）の要約と、解消（`POST /duplicates/resolve`）の計画。通信はしない。"""
 
+import os
+
 import library
 import timeutil
 
 MISMATCH_SECONDS = 60
 SKIP_STACKED_TRASH = "ゴミ箱へ送る側がスタックに入っている"
 SKIP_STACK_UNKNOWN = "スタックの有無を確かめられない"
+SKIP_NAME_DIFFERS = "名前か拡張子が違う（同じ写真の別形式や連写の可能性）"
 SKIP_NO_KEEP = "残すものが組に無い"
 SKIP_NOTHING_TO_TRASH = "ゴミ箱へ送るものが無い"
 
@@ -19,6 +22,24 @@ def format_size(n):
         if value < 1024 or unit == "GB":
             return "%d%s" % (value, unit) if unit == "B" else "%.1f%s" % (value, unit)
         value /= 1024
+
+
+def _name_key(asset):
+    """ファイル名の (語幹, 拡張子) を小文字で返す。JPEG は JPG と同じ拡張子として扱う。名前が無ければ None。"""
+    name = asset.get("originalFileName")
+    if not isinstance(name, str) or not name:
+        return None
+    stem, ext = os.path.splitext(name.lower())
+    return stem, ".jpg" if ext == ".jpeg" else ext
+
+
+def is_target(group):
+    """組の全資産が同じ語幹・同じ拡張子（大文字小文字を区別せず、JPEG は JPG と同じ）なら、解消の対象。
+
+    JPEG と RAW の組や連写は名前か拡張子が違うので対象にしない（スタックで扱う）。
+    """
+    keys = [_name_key(a) for a in group.get("assets") or []]
+    return len(keys) >= 2 and None not in keys and len(set(keys)) == 1
 
 
 def _resolution(asset):
@@ -50,14 +71,15 @@ def summarize(group, index):
             "takeout": bool(index) and a.get("checksum") in index,
         })
     mismatch = len(instants) >= 2 and (max(instants) - min(instants)).total_seconds() >= MISMATCH_SECONDS
-    return {"duplicateId": group["duplicateId"], "assets": assets, "dateMismatch": mismatch}
+    return {"duplicateId": group["duplicateId"], "assets": assets, "dateMismatch": mismatch,
+            "target": is_target(group)}
 
 
 def resolve_plan(groups, keep, suggested):
     """`POST /duplicates/resolve` の groups と、飛ばした (duplicateId, 理由) を返す。
 
     suggested なら全組をサーバの提案どおりに、そうでなければ keep（duplicateId → 残す id）の組だけを扱う。
-    keep が組に無い id や組を指していれば ValueError。ゴミ箱へ送る側にスタックの資産がある組は、
+    keep が組に無い id や組を指していれば ValueError。名前か拡張子が違う資産を含む組（is_target でない組）は飛ばす。ゴミ箱へ送る側にスタックの資産がある組は、
     既存のスタックを壊さないため飛ばす。
     """
     by_id = {g["duplicateId"]: g for g in groups}
@@ -76,6 +98,9 @@ def resolve_plan(groups, keep, suggested):
         outside = [i for i in keep_ids if i not in members]
         if outside:
             raise ValueError("%s は組 %s の資産ではありません" % (", ".join(outside), dup_id))
+        if not is_target(g):
+            skipped.append((dup_id, SKIP_NAME_DIFFERS))
+            continue
         if not keep_ids:
             skipped.append((dup_id, SKIP_NO_KEEP))
             continue
