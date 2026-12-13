@@ -1,0 +1,279 @@
+# immich-api チートシート
+
+自分の Immich サーバの API を、ブラウザ OAuth の**期限付きトークン**で操作する CLI。Claude（Claude Code）に
+アルバム整理・重複の整理・撮影日時の修正・スタック作成・Google Takeout 由来の日時と位置の修復を頼める
+ようにするために作った。Python 3 の標準ライブラリだけで動く。
+
+- 起動: `dot_local/bin/executable_immich-api`（`~/.local/bin/immich-api`）
+- 本体: `dot_local/libexec/immich-api/`（`~/.local/libexec/immich-api/`）。試験は `tests/immich-api/`
+- Claude 向けの手順: `private_dot_claude/skills/immich/SKILL.md`（`~/.claude/skills/immich/`）
+- 原本のコピー（API を使わない）は別物: [immich-export](immich-export-cheatsheet.md)
+
+## 設定と初回の準備
+
+| 環境変数 | 意味 | 既定 |
+| --- | --- | --- |
+| `IMMICH_URL` | サーバの URL（末尾の `/` と `/api` は落として正規化する） | なし（必須。無ければ書き方を出して止まる） |
+| `IMMICH_API_PORT` | ログインの戻りを待つポート | `8765` |
+| `IMMICH_TAKEOUT_HOST` | `takeout index` の ssh 先 | `truenas` |
+| `IMMICH_TAKEOUT_SRC` | NAS 上の `takeout-*.tgz` のあるフォルダ | なし（`--src` で渡す） |
+
+`~/.env`（`create_dot_env.tmpl`）に書く。例:
+
+```sh
+export IMMICH_URL=https://photos.example.com
+export IMMICH_TAKEOUT_SRC=/path/to/google-photos
+```
+
+**初回だけ**: Cloudflare Zero Trust の Immich 用 SaaS（OIDC）アプリの Redirect URLs に
+`http://127.0.0.1:8765/callback` を足す（`IMMICH_API_PORT` を変えたらそのポートの URL を足す）。
+
+状態は `${XDG_STATE_HOME:-~/.local/state}/immich-api/`（ディレクトリ `0700`、ファイル `0600`）。
+
+| ファイル | 中身 |
+| --- | --- |
+| `session.json` | `url` / 子のトークン / 子の `sessionId` / 親の `parentSessionId` / `expiresAt` / ユーザ名・メール（表示用）。**親のトークンは保存しない** |
+| `takeout-index.jsonl` | `takeout index` が作る Takeout の索引 |
+
+`session.json` の `url` が今の `IMMICH_URL` と違えば、そのトークンは使わない（別のサーバへ送らない）。
+
+## 使い方
+
+```sh
+# ログイン（ブラウザが開く。期限は既定 12 時間）
+immich-api login
+immich-api login --duration 7d       # 30m / 12h / 7d / 秒数
+immich-api login --no-browser        # 認可 URL を表示するだけ
+immich-api status                    # ログイン中か・期限・残り時間（GET /users/me で実際に通るかも見る）
+immich-api logout
+
+# 素の API（Immich の全機能に手が届く）
+immich-api GET /albums
+immich-api POST /albums '{"albumName":"2019 京都","assetIds":["<assetId>"]}'
+immich-api PATCH /albums/<albumId> '{"albumName":"2019 京都旅行"}'
+immich-api PUT /albums/<albumId>/assets '{"ids":["<assetId>"]}'
+immich-api POST /tags '{"name":"京都"}'
+immich-api PUT /tags/<tagId>/assets '{"ids":["<assetId>"]}'
+immich-api DELETE /assets '{"ids":["<assetId>"]}'               # ゴミ箱へ送る
+immich-api POST /search/metadata '{"takenAfter":"2019-08-01T00:00:00+09:00","withExif":true,"size":100}'
+immich-api POST /search/smart '{"query":"京都の寺","size":50}'
+echo '{"ids":["<assetId>"]}' | immich-api PUT /albums/<albumId>/assets -     # 本体を標準入力から
+immich-api GET /assets/<assetId>/original -o photo.jpg          # バイナリは -o
+
+# JPEG と RAW をスタックにする
+immich-api stack-raw --album <albumId>                          # 組める数・組めない理由を表示するだけ
+immich-api stack-raw --album <albumId> --apply
+
+# 重複
+immich-api dupes                                                # 一覧（= dupes list）
+immich-api dupes resolve <duplicateId> --keep <assetId>         # 残す以外をゴミ箱へ（表示だけ）
+immich-api dupes resolve <duplicateId> --keep <assetId> --date-from <assetId> --apply
+immich-api dupes resolve --suggested --apply                    # 全組をサーバの提案どおりに
+
+# 撮影日時
+immich-api set-time 2019-08-12T14:03:00+09:00 --ids <assetId> <assetId>
+immich-api set-time --from <assetId> --ids <assetId> --apply    # その資産の撮影日時を写す
+immich-api shift-time --by +1h30m --album <albumId> --apply     # カメラの時計ずれ
+
+# Google Takeout の .json で日時と位置を直す
+immich-api takeout index                                        # NAS で索引づくり（数時間）。叩き直すと進捗、終わると回収
+immich-api takeout fix                                          # 件数と例を表示するだけ
+immich-api takeout fix --apply
+```
+
+- 一括で変えるサブコマンド（`stack-raw` / `dupes resolve` / `set-time` / `shift-time` / `takeout fix`）は
+  **既定が表示だけ**。`--apply` で書く。
+- `set-time` / `shift-time` / `takeout fix` の日時は、**スタックの仲間も一緒に**直す（JPEG だけ動いて
+  RAW が元のまま残るのを防ぐ）。
+- Immich の API を調べるには、`immich-api GET /server/version` の版の OpenAPI
+  （`https://raw.githubusercontent.com/immich-app/immich/v<版>/open-api/immich-openapi-specs.json`）を引く。
+
+### 終了コード
+
+| コード | 意味 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | API・実行の失敗（`HTTP <code>: <message>` を標準エラーへ。`--apply` で一部が失敗したときも） |
+| 2 | 使い方の誤り |
+| 3 | 未ログイン・期限切れ（401）。`immich-api login` を促す。Claude がここで持ち主に頼めるよう区別している |
+
+### オプション
+
+素の API: `immich-api [-o FILE] [--force] <METHOD> <path> [JSON | -]`
+
+| オプション | 意味 |
+| --- | --- |
+| `-o`, `--output FILE` | バイナリ応答の保存先 |
+| `--force` | 取り返しのつかない呼び出しのガードを外す（下の「ガード」） |
+
+`stack-raw`
+
+| オプション | 意味 | 既定 |
+| --- | --- | --- |
+| `--album ID` | 組の起点にするアルバム（複数可） | 全部 |
+| `--taken-after ISO` / `--taken-before ISO` | 起点にする撮影時刻の範囲 | 全部 |
+| `--raw-ext CR2,CR3,...` | RAW の拡張子（カンマ区切り） | 既定の RAW 拡張子 |
+| `--primary jpeg\|raw` | スタックの代表（先頭） | `jpeg` |
+| `--ignore-camera` | make/model を鍵に使わない（持ち主の中で原名が一意のときだけ原名で組む） | 使う |
+| `--json` | 全件を JSON で出す | |
+| `--apply` | 実際にスタックを作る | 表示だけ |
+
+`dupes list` は `--json` だけ。`dupes resolve`
+
+| オプション | 意味 |
+| --- | --- |
+| `<duplicateId>` | 解消する組 |
+| `--keep ID...` | 残す資産。それ以外をゴミ箱へ送る |
+| `--suggested` | 全組をサーバの提案（`suggestedKeepAssetIds`）どおりに解消する |
+| `--date-from ID` | 解消の前に、その資産の撮影日時を残す側へ写す |
+| `--apply` | 実際に解消する（既定は表示だけ） |
+| `--force` | ゴミ箱が無効でも実行する（完全に削除される） |
+
+`set-time <ISO> | --from ID`: `--ids ID...`（対象）/ `--apply`。`<ISO>` はオフセット必須（`2019-08-12T14:03:00+09:00`）。
+オフセットが無ければエラーにして書かせる。
+
+`shift-time`
+
+| オプション | 意味 |
+| --- | --- |
+| `--by SHIFT` | `+1h30m` / `-90` / `-2h`（単位なしは分）。必須 |
+| `--ids ID...` / `--album ID` / `--taken-after ISO` / `--taken-before ISO` | 対象の範囲。どれか必須（全ライブラリ一括は受け付けない） |
+| `--apply` | 実際に書く（500 件ずつ） |
+
+`takeout index [--host HOST] [--src DIR]`（既定は上の環境変数）
+
+`takeout fix`
+
+| オプション | 意味 | 既定 |
+| --- | --- | --- |
+| `--index FILE` | 索引ファイル | 状態ディレクトリの `takeout-index.jsonl` |
+| `--min-diff 期間` | これ以上ずれた撮影日時だけ直す | `24h` |
+| `--no-dates` / `--no-geo` | 撮影日時 / 位置を直さない（両方は不可） | 両方直す |
+| `--json` | 計画を JSON で出す | |
+| `--apply` | 実際に書く | 表示だけ |
+
+## ガード（安全のしくみ）
+
+セッショントークンは API キーと違って権限を絞れず、持ち主は管理者。なので安全は CLI の側で守る。
+
+- 一括で変えるサブコマンドは既定が表示だけ。削除はゴミ箱送りで、完全削除は `--force`。
+- **`--force` が無ければ送らずに止まる呼び出し**: `DELETE /assets` に `force: true`、`POST /trash/empty`、
+  `/admin/users` 配下の `DELETE`、`DELETE /stacks` と `DELETE /stacks/{id}`（既存スタックの解体）。
+- **ゴミ箱の確認**: ゴミ箱へ送るつもりの操作（`DELETE /assets`（`force` 無し）、`POST /duplicates/resolve`、
+  `dupes resolve --apply`）の前に `GET /server/features` の `trash` を見る。`false` なら完全削除になるので、
+  `--force` 無しでは止める。
+- **既存のスタックに触らない**。`POST /stacks` は既存のスタックを吸収するので、`stack-raw` はスタックに
+  入っている資産を組の候補にしない。`dupes resolve` は、ゴミ箱へ送る側にスタックの仲間が入っている組を
+  理由を出して飛ばす。
+
+## 日時の扱い（全コマンド共通）
+
+- Immich は資産ごとに、撮った瞬間（`exifInfo.dateTimeOriginal` / `fileCreatedAt`）、タイムゾーン
+  （`exifInfo.timeZone`）、現地の壁時計（`localDateTime`。タイムゾーンを持たず、タイムラインの日・月の
+  振り分けと表示に使う）を持つ。
+- Immich は日時を **UTC へ正規化して返す**。比較は必ず**瞬間どうし**で行い、文字列で比べない。
+- **オフセットの無い値は比べも直しもしない**。今の撮影日時は `fileCreatedAt`（瞬間）を使い、
+  `localDateTime` を瞬間として扱わない。書き込む値は必ずオフセット付き。
+- 値の形から素性を推定しない（`Z` が付いていても UTC とは限らない）。
+- 表示は日本時間（`+09:00`）。
+
+## `stack-raw` の組の決め方
+
+- 候補は `POST /search/metadata`（`type: IMAGE`、`withExif`、`withStacked`）で自分のライブラリを読む。
+  ゴミ箱のものは除く。範囲（`--album` など）は「組の起点」を絞るだけで、相方は範囲の外でも探す。
+- **鍵**: 持ち主・拡張子を除いた原名（大文字小文字は無視）・EXIF の make/model。**撮影時刻は鍵に
+  使わない**（日時を直すと JPEG だけ書き換わって RAW が元のままになりうるため）。
+- 組む条件: 鍵の中に JPEG がちょうど 1 つ、RAW の各拡張子が 0〜1 つで RAW が 1 つ以上。
+- 組まない（理由を出す）: 同じ拡張子が 2 つ以上（連番の一周など。どちらかを機械に選ばせない）、相方が無い、
+  既存スタックに入っている、カメラ情報が無い（`--ignore-camera` で原名が一意のときだけ組める）。
+
+## `dupes` の見方
+
+- `GET /duplicates` の各組を、資産ごとの原名・サイズ・解像度・撮影日時・スタックの有無・提案で残す側かどうかで
+  一覧する。**組の中で撮影日時が 1 分以上食い違えば印**（同じ写真が別の日付で登録されている）。
+  索引があれば Takeout 由来の資産に「Takeout」と出る。
+- `GET /duplicates` の資産には `stack` が無いことがあるので、資産ごとに引き直す。ゴミ箱へ送る側が不明・
+  スタック入りの組は解消しない。
+- 解消は `POST /duplicates/resolve`。アルバム・タグ・お気に入りなどのメタデータが残す側へ同期されうる
+  （OpenAPI の説明: "synchronizing metadata across assets"）ので、`dupes resolve` は一行注意を出す。
+- 正しい日付を持つのがゴミ箱へ送る側だけなら `--date-from` で残す側へ写してから解消する。
+
+## Takeout の索引と修復
+
+背景: 元のファイルを持っているのに Google フォトの Takeout 経由でも再アップロードしたため、同じ写真が別の
+日付で 2 枚入っていることがある。Takeout の画像は撮影日時を写真ごとの `.json` に持ち、画像の EXIF からは
+日時が落ちている・再圧縮されていることが多い。`.json` を読まずに上げると、Immich はファイルの日付（書き出した日）を
+撮影日とみなす。
+
+1. **`takeout index`**（一度だけ）: NAS 上で動く索引づくり。tgz を `tarfile` のストリームで頭から読み、
+   **展開しない**（ディスクを使わない）。写真・動画ごとに SHA1 を取り、同じフォルダの `.json` と組にして、
+   1 行 1 写真の JSON Lines にする。状態を見て次の一歩を 1 つ行うので、**同じコマンドを何度でも叩く**:
+   動いていなければ NAS で `nohup` 起動 → 動いていれば進捗表示 → 全 tgz が終われば手元の
+   `takeout-index.jsonl` へ回収。tgz 単位でやり直せる。約 400GB で数時間かかる。NAS に `python3`（3.11）が要る。
+2. **`takeout fix`**: 自分のライブラリを `POST /search/metadata`（`withExif`）で読み、`checksum` が索引にある資産を
+   Takeout 由来とみなして直す。**名前では突き合わせない**（同じ名前が年をまたいで多数ある）。
+   - 日時: 今の撮影日時（`fileCreatedAt`）と `.json` の日時の差が `--min-diff`（24 時間）以上のものだけ。
+     Takeout の時刻はタイムゾーンを持たず、数時間の差は時差と区別できないため。書く値は UTC の時刻を日本時間
+     （`+09:00`）にしたもの。海外で撮った写真は時差の分ずれるが、少ないので日本時間に固定した。
+   - 位置: Immich に位置が無い資産にだけ `PUT /assets/{id}` で入れる。既にあるものは上書きしない
+     （元の EXIF の GPS の方が確かで、手で直したものを壊さないため）。
+   - 日時はスタックの仲間も一緒に直す。`dupes` は索引があれば Takeout 由来に印を付ける。
+
+索引の組の規則（Takeout の名前の癖に合わせる）: そのまま `<名前>.json` / `IMG.jpg(1).json`（`IMG(1).jpg` ↔）/
+46 文字で切られた名前 / `-edited`（`-編集済み`）版は元の `.json` / 一意の `title` / ちょうど 1 枚の画像を持つ
+Live Photo。主張が曖昧なものは組まず、組めなかった数と例を出す。位置は `geoData`（`0.0` は「無し」とみなし、
+そのときは `geoDataExif`）。同じ SHA1 が複数のフォルダ（アルバムと年）に出るので SHA1 で 1 つに重ねる。
+
+## 実機で確かめること
+
+2026-12-13 の時点で未確認。確かめたらここへ結果を書く。
+
+- `photoTakenTime` が真の UTC の瞬間か。重複している組の元ファイル（EXIF の瞬間・オフセット付き）と Takeout 版の
+  `.json` を数組比べる。一定時間ずれていれば、壁時計を UTC として書いている可能性があり、`takeout fix` に読み替えが要る。
+- `dupes resolve` で何が残す側へ同期されるか、ゴミ箱に入るか。
+- `set-time` / `shift-time` 後の `exifInfo.dateTimeOriginal` / `localDateTime` とタイムライン上の位置。
+- `stack-raw --apply` で Web 上に JPEG が代表で出るか。
+- `takeout index` の `.json` との組の成功率と、索引の SHA1 が Immich の `checksum` と一致するか。
+- `takeout fix --apply` 1 枚で、Web の表示日時が日本時間になるか、位置を入れた写真が地図と地名に出るか。
+
+## 経緯と設計の判断
+
+### ログインの仕組み（親子セッション）
+
+サーバは Immich v3.4.2。パスワードログインは無効で、OAuth（IdP は Cloudflare Access の SaaS アプリ OIDC）だけ。
+Immich の API は Cloudflare Access の門の外にあり、CLI から直接届く。
+
+1. `login` が `127.0.0.1:<port>` で待ち受け、ブラウザで認可 URL を開く（待つのは 3 分。戻りの `state` が cookie の
+   state と一致しなければ拒む）。Immich の OAuth は `http://127.0.0.1:8765/callback` に戻る。
+2. `POST /oauth/callback` で**親**のセッショントークンを得る。
+3. 親トークンで `POST /sessions {duration, deviceType, deviceOS}` を呼び、`expiresAt` 付きの**子**のセッションを作る。
+4. 子のトークンと子・親のセッション id だけを保存し、親トークンはメモリから捨てる（長命の秘密をディスクに置かない）。
+
+試作を実機で動かして分かったこと: **親をログアウトすると子も消える**。だから親はサーバ側に残し（トークンは保存しない）、
+`logout` と次の `login` で、子のトークンを使って親を `DELETE /sessions/{parentSessionId}` する（子も一緒に消えて溜まらない）。
+期限切れで子が使えないときは state を消すだけで、親は Immich の「ログイン中のデバイス」から消す。
+
+モバイル用の戻り先を流用して URL を貼る案は、毎回の手間で退けた。手元で待ち受ける案は、Cloudflare の Redirect URLs に
+1 つ足すだけで済む。
+
+### Cloudflare と User-Agent
+
+Cloudflare は既定の `Python-urllib` の User-Agent を 403（error 1010）で弾く。すべてのリクエストに
+`User-Agent: immich-api/<版>` を付けている。
+
+### 専用サブコマンドを作った理由
+
+素の API だけだと、込み入った一括処理を毎回手書きすることになり事故のもとになる。ロジックが要る
+`stack-raw` / `dupes` / `set-time` / `shift-time` / `takeout` だけ専用にし、残りは素の API に任せる。
+操作ごとのツールにする MCP サーバは、常駐と登録が要るので見合わなかった（必要なら後から包める）。
+
+### 日時の判断（mediaferry から）
+
+持ち主の以前のツール mediaferry で実測して決めたことを持ち込んだ: 瞬間どうしで比べる / オフセットの無い値は
+比べも直しもしない / 値の形から素性を推定しない（Canon の動画が実例で、`Z` は UTC の証拠にならない）/
+`stack-raw` は撮影時刻で組まない / 既存のスタックを吸収しない。
+
+### やらないこと
+
+写真ファイル名の変更（リネームはアルバム名だけで、`PATCH /albums/{id}` で足りる）、`shift-time` のタイムゾーン付け替え、
+Takeout の `.json` の説明の反映、API キー方式、アップロード、他ユーザの資産の操作、管理者向けの一括操作の専用コマンド。

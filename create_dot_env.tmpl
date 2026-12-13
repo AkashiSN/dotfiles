@@ -22,3 +22,14 @@ export CODEX_BEDROCK_AWS_PROFILE={{ $bedrock }}
 # ~/.local/bin/mo-port が uid から決める。複数ユーザのホストで他の人と被ったときや、
 # 別のポートを使いたいときだけ書く (docs/markdown-preview-cheatsheet.md)。
 # export MO_PORT=6275
+
+# immich-api (Immich を API で操作する CLI) の設定。IMMICH_URL は必須で、値はリポジトリに書かない
+# (docs/immich-api-cheatsheet.md)。
+# Immich サーバの URL (末尾の / と /api は付けない)。
+# export IMMICH_URL=https://photos.example.com
+# ログインの戻りを待つローカルポート。Cloudflare の Redirect URL と揃える (既定 8765)。
+# export IMMICH_API_PORT=8765
+# takeout index が ssh で入る NAS のホスト名 (既定 truenas)。
+# export IMMICH_TAKEOUT_HOST=nas
+# NAS 上で takeout-*.tgz が置いてあるフォルダ。
+# export IMMICH_TAKEOUT_SRC=/path/to/google-photos

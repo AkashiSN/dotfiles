@@ -8,6 +8,7 @@
 | `settings.json` の `enabledPlugins` / `extraKnownMarketplaces` / `hooks` / `statusLine` | `private_dot_claude/modify_settings.json.tmpl`（`MANAGED`） |
 | hook 本体 | `private_dot_claude/hooks/executable_*.sh`（`~/.claude/hooks/` へ展開） |
 | `/compact-prep` スキル | `private_dot_claude/skills/compact-prep/SKILL.md`（`~/.claude/skills/compact-prep/` へ展開） |
+| `/immich` スキル | `private_dot_claude/skills/immich/SKILL.md`（`~/.claude/skills/immich/` へ展開。下の「配っているスキル」） |
 | `/git-commit` / `/gh-pr-create` スキル | `private_dot_claude/skills/{git-commit,gh-pr-create}/SKILL.md`（下の「配っているスキル」） |
 | worktree へ移らせる指示 | `private_dot_claude/modify_CLAUDE.md`（`~/.claude/CLAUDE.md`）+ `hooks/executable_worktree-enter-reminder.sh`（下の「worktree を作ったらセッションごと移る」） |
 
@@ -226,6 +227,7 @@ printf '{"tool_input":{"command":"git worktree add -b foo x"},"cwd":"/tmp/wt-tes
 | `codex-review` | agmsg 経由で codex にレビューを依頼し、受け取って片付ける。[agmsg チートシート](agmsg-cheatsheet.md) |
 | `git-commit` | 変更からコミットメッセージを作ってコミットし、確認のうえ push する（`/git-commit`）。デフォルトブランチ上ならブランチを切る |
 | `canva-booklet` | Canva で 1 ページずつ作った小冊子を 1 つのデザインに結合し、Canva の画面から「トリムマークと塗り足し」付きで書き出してもらった PDF を `pdf-booklet.py` で単ページ・試し刷り用・入稿用の PDF にまとめて変換する（`/canva-booklet <フォルダ名> [左綴じ|右綴じ] [単ページ] [試し刷り] [入稿]`）。選択肢（綴じ方向・作る PDF・色・フラット化の有無など）は AskUserQuestion で聞く。[pdf-booklet チートシート](pdf-booklet-cheatsheet.md) |
+| `immich` | 自分の Immich を `immich-api` で操作する（アルバム・重複・スタック・撮影日時・Takeout の修復）。`private_dot_claude/skills/immich/SKILL.md`（`~/.claude/skills/immich/` へ展開）。[immich-api チートシート](immich-api-cheatsheet.md) |
 | `gh-pr-create` | draft の PR を作る。同じブランチの OPEN な PR があれば説明を更新する（`/gh-pr-create [base]`）。base の省略時はリポジトリの規約、なければデフォルトブランチ |
 
 `git-commit` / `gh-pr-create` はどのリポジトリでも使えるよう、書き方を固定していない。対象リポジトリの
