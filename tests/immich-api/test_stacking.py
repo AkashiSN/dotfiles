@@ -1,0 +1,221 @@
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "dot_local", "libexec", "immich-api"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+import cli  # noqa: E402
+import stacking  # noqa: E402
+from fake_immich import FakeImmich  # noqa: E402
+
+RAW = stacking.RAW_EXTS_DEFAULT
+R_MULTI = "同じ拡張子が複数ある"
+R_NOPARTNER = "相方が無い"
+R_STACKED = "既にスタックに入っている"
+R_NOCAM = "カメラ情報が無い"
+
+
+def a(i, name, owner="u1", make="Canon", model="R5", stack=None, created="2024-01-01T00:00:00.000Z"):
+    exif = {}
+    if make is not None:
+        exif["make"] = make
+    if model is not None:
+        exif["model"] = model
+    return {"id": i, "originalFileName": name, "ownerId": owner, "exifInfo": exif,
+            "stack": stack, "fileCreatedAt": created, "isTrashed": False}
+
+
+class PlanTest(unittest.TestCase):
+    def test_pairs_jpeg_and_cr2_jpeg_first(self):
+        g, r = stacking.plan([a("1", "IMG_1.JPG"), a("2", "IMG_1.CR2")], None, RAW, "jpeg", False)
+        self.assertEqual(g, [stacking.Group("1", ("1", "2"))])
+        self.assertEqual(r, [])
+
+    def test_primary_raw(self):
+        g, _ = stacking.plan([a("1", "IMG_1.JPG"), a("2", "IMG_1.CR2")], None, RAW, "raw", False)
+        self.assertEqual(g, [stacking.Group("2", ("2", "1"))])
+
+    def test_case_insensitive_stem(self):
+        g, _ = stacking.plan([a("1", "img_1.jpg"), a("2", "IMG_1.CR2")], None, RAW, "jpeg", False)
+        self.assertEqual(len(g), 1)
+
+    def test_time_is_not_used(self):
+        g, _ = stacking.plan([a("1", "IMG_1.JPG", created="2024-01-01T09:00:00.000Z"),
+                              a("2", "IMG_1.CR2", created="2024-01-01T00:00:00.000Z")], None, RAW, "jpeg", False)
+        self.assertEqual(len(g), 1)
+
+    def test_different_camera_not_paired(self):
+        g, r = stacking.plan([a("1", "IMG_1.JPG", model="R5"), a("2", "IMG_1.CR2", model="R6")],
+                             None, RAW, "jpeg", False)
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_NOPARTNER, ("2",))])
+
+    def test_missing_camera_refused(self):
+        g, r = stacking.plan([a("1", "IMG_1.JPG", make=None, model=None),
+                              a("2", "IMG_1.CR2", make=None, model=None)], None, RAW, "jpeg", False)
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_NOCAM, ("1", "2"))])
+
+    def test_empty_camera_counts_as_missing(self):
+        _, r = stacking.plan([a("1", "IMG_1.JPG", make="  "), a("2", "IMG_1.CR2", make="  ")],
+                             None, RAW, "jpeg", False)
+        self.assertEqual([x.reason for x in r], [R_NOCAM])
+
+    def test_missing_camera_ignore_camera(self):
+        g, _ = stacking.plan([a("1", "IMG_1.JPG", make=None, model=None),
+                              a("2", "IMG_1.CR2", make="Canon", model="R5")], None, RAW, "jpeg", True)
+        self.assertEqual(g, [stacking.Group("1", ("1", "2"))])
+
+    def test_duplicate_extension_refused(self):
+        g, r = stacking.plan([a("1", "IMG_1.JPG"), a("3", "IMG_1.jpg"), a("2", "IMG_1.CR2")],
+                             None, RAW, "jpeg", False)
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_MULTI, ("1", "3", "2"))])
+
+    def test_duplicate_extension_ignore_camera(self):
+        g, r = stacking.plan([a("1", "IMG_1.JPG", model="R5"), a("3", "IMG_1.JPG", model="R6"),
+                              a("2", "IMG_1.CR2")], None, RAW, "jpeg", True)
+        self.assertEqual(g, [])
+        self.assertEqual([x.reason for x in r], [R_MULTI])
+
+    def test_already_stacked_refused(self):
+        g, r = stacking.plan([a("1", "IMG_1.JPG", stack={"id": "s"}), a("2", "IMG_1.CR2")],
+                             None, RAW, "jpeg", False)
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_STACKED, ("1", "2"))])
+
+    def test_partner_outside_scope(self):
+        g, _ = stacking.plan([a("1", "IMG_1.JPG"), a("2", "IMG_1.CR2")], {"1"}, RAW, "jpeg", False)
+        self.assertEqual(g, [stacking.Group("1", ("1", "2"))])
+
+    def test_key_without_start_not_reported(self):
+        g, r = stacking.plan([a("1", "IMG_1.JPG"), a("2", "IMG_1.CR2"), a("3", "IMG_2.CR2")],
+                             {"1"}, RAW, "jpeg", False)
+        self.assertEqual(len(g), 1)
+        self.assertEqual(r, [])
+
+    def test_jpeg_alone_not_reported_as_group(self):
+        g, r = stacking.plan([a("1", "IMG_1.JPG"), a("2", "IMG_2.JPG"), a("3", "IMG_2.JPEG")],
+                             None, RAW, "jpeg", False)
+        self.assertEqual((g, r), ([], []))
+
+    def test_raw_alone_has_no_partner(self):
+        _, r = stacking.plan([a("2", "IMG_1.cr2")], None, RAW, "jpeg", False)
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_NOPARTNER, ("2",))])
+
+    def test_other_owner_not_paired(self):
+        g, _ = stacking.plan([a("1", "IMG_1.JPG", owner="u1"), a("2", "IMG_1.CR2", owner="u2")],
+                             None, RAW, "jpeg", False)
+        self.assertEqual(g, [])
+
+    def test_raw_ext_option_limits_raws(self):
+        g, _ = stacking.plan([a("1", "IMG_1.JPG"), a("2", "IMG_1.NEF")], None, ("CR2",), "jpeg", False)
+        self.assertEqual(g, [])
+
+    def test_non_image_extension_ignored(self):
+        g, r = stacking.plan([a("1", "IMG_1.PNG"), a("2", "IMG_1.CR2")], None, RAW, "jpeg", False)
+        self.assertEqual(g, [])
+        self.assertEqual([x.reason for x in r], [R_NOPARTNER])
+
+
+class StackRawCliTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def run_cli(self, argv, url):
+        out, err = io.StringIO(), io.StringIO()
+        env = {"IMMICH_URL": url, "XDG_STATE_HOME": self.tmp.name}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def serve(self, srv, items):
+        def search(req):
+            body = req.body or {}
+            if body.get("albumIds"):
+                ids = [x for x in items if x["id"] in ("1", "2")]
+                return 200, {"assets": {"items": ids, "nextCursor": None}}
+            return 200, {"assets": {"items": items, "nextCursor": None}}
+        srv.routes[("POST", "/api/search/metadata")] = search
+
+    def pairs(self):
+        return [a("1", "A.JPG"), a("2", "A.CR2"), a("3", "B.JPG"), a("4", "B.CR2"), a("5", "C.CR2")]
+
+    def test_dry_run_posts_nothing(self):
+        with FakeImmich() as srv:
+            self.serve(srv, self.pairs())
+            code, out, _ = self.run_cli(["stack-raw"], srv.url)
+            posts = [r for r in srv.requests if r.path == "/api/stacks"]
+        self.assertEqual(code, 0)
+        self.assertEqual(posts, [])
+        self.assertIn("2 組", out)
+        self.assertIn(R_NOPARTNER, out)
+        self.assertIn("C.CR2", out)
+        self.assertEqual(len([r for r in srv.requests if r.path == "/api/search/metadata"]), 1)
+        self.assertEqual(srv.requests[0].body["type"], "IMAGE")
+
+    def test_json_output(self):
+        with FakeImmich() as srv:
+            self.serve(srv, self.pairs())
+            code, out, _ = self.run_cli(["stack-raw", "--json", "--primary", "raw"], srv.url)
+        data = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual(data["groups"][0], {"primaryId": "2", "memberIds": ["2", "1"]})
+        self.assertEqual(data["refusals"][0]["reason"], R_NOPARTNER)
+
+    def test_album_scope_limits_starts(self):
+        with FakeImmich() as srv:
+            self.serve(srv, self.pairs())
+            code, out, _ = self.run_cli(["stack-raw", "--album", "x", "--json"], srv.url)
+        self.assertEqual([g["primaryId"] for g in json.loads(out)["groups"]], ["1"])
+        self.assertEqual(code, 0)
+
+    def test_raw_ext_comma_case_insensitive(self):
+        with FakeImmich() as srv:
+            self.serve(srv, [a("1", "A.JPG"), a("2", "A.NEF"), a("3", "B.JPG"), a("4", "B.CR2")])
+            _, out, _ = self.run_cli(["stack-raw", "--raw-ext", "nef", "--json"], srv.url)
+        self.assertEqual([g["primaryId"] for g in json.loads(out)["groups"]], ["1"])
+
+    def test_apply_posts_stacks_and_continues_on_error(self):
+        with FakeImmich() as srv:
+            self.serve(srv, self.pairs())
+            n = []
+
+            def stacks(req):
+                n.append(1)
+                return (400, {"message": "bad"}) if len(n) == 1 else (201, {"id": "s"})
+            srv.routes[("POST", "/api/stacks")] = stacks
+            code, out, err = self.run_cli(["stack-raw", "--apply"], srv.url)
+            posts = [r.body for r in srv.requests if r.path == "/api/stacks"]
+        self.assertEqual(posts, [{"assetIds": ["1", "2"]}, {"assetIds": ["3", "4"]}])
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 400", err)
+
+    def test_apply_success_exit_0(self):
+        with FakeImmich() as srv:
+            self.serve(srv, self.pairs())
+            srv.routes[("POST", "/api/stacks")] = (201, {"id": "s"})
+            code, out, _ = self.run_cli(["stack-raw", "--apply"], srv.url)
+        self.assertEqual(code, 0)
+
+    def test_bad_primary_is_usage_error(self):
+        code, _, _ = self.run_cli(["stack-raw", "--primary", "x"], "http://127.0.0.1:1")
+        self.assertEqual(code, 2)
+
+    def test_401_exits_3(self):
+        with FakeImmich() as srv:
+            srv.routes[("POST", "/api/search/metadata")] = (401, {"message": "no"})
+            code, _, _ = self.run_cli(["stack-raw"], srv.url)
+        self.assertEqual(code, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
