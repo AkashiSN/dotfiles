@@ -444,9 +444,10 @@ def _dupes_list(argv, base_url):
     args = parser.parse_args(argv)
 
     def work(c):
+        index = takeout.load_index()
         groups = c.request("GET", "/duplicates") or []
         _fill_stacks(c, groups)
-        summaries = [dupes.summarize(g, None) for g in groups]
+        summaries = [dupes.summarize(g, index) for g in groups]
         if args.json:
             print(json.dumps(summaries, ensure_ascii=False, indent=2))
             return EXIT_OK
@@ -548,20 +549,95 @@ def _dupes(argv, base_url):
 COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time, "dupes": _dupes}
 
 
-def _takeout(argv):
-    """takeout サブコマンド。NAS へ ssh するだけで、Immich へのログインは要らない。"""
-    if not argv or argv[0] != "index":
-        return _usage_error("使い方: immich-api takeout index [--host HOST] [--src DIR]")
+def _takeout_index(argv):
     parser = argparse.ArgumentParser(prog="immich-api takeout index", description="NAS で Takeout の索引を作る・進捗を見る・回収する")
     parser.add_argument("--host", default=os.environ.get("IMMICH_TAKEOUT_HOST") or "truenas", help="ssh 先（既定: $IMMICH_TAKEOUT_HOST、無ければ truenas）")
     parser.add_argument("--src", default=os.environ.get("IMMICH_TAKEOUT_SRC"), help="NAS 上の takeout-*.tgz のあるフォルダ（既定: $IMMICH_TAKEOUT_SRC）")
     try:
-        args = parser.parse_args(argv[1:])
+        args = parser.parse_args(argv)
     except SystemExit as e:
         return EXIT_OK if e.code in (0, None) else EXIT_USAGE
     if not args.src:
         return _usage_error("--src（または IMMICH_TAKEOUT_SRC）で NAS 上の Takeout のフォルダを指定してください")
     return takeout.index_cmd(args.host, args.src)
+
+
+def _print_fix_plan(plan, by_id):
+    n_date = sum(1 for e in plan if "dateTimeOriginal" in e)
+    n_geo = sum(1 for e in plan if "latitude" in e)
+    print("撮影日時を直す: %d 件 / 位置を入れる: %d 件（表示だけです。書くなら --apply）" % (n_date, n_geo))
+    shown = sorted((e for e in plan if "diff_s" in e), key=lambda e: -e["diff_s"])
+    for e in shown[:TIME_EXAMPLES]:
+        a = by_id[e["id"]]
+        print("  %s: %s → %s（差 %d 日）" % (a.get("originalFileName") or a["id"], timeutil.to_jst_str(library.current_instant(a)),
+                                          timeutil.to_jst_str(timeutil.parse_aware(e["dateTimeOriginal"])), e["diff_s"] // 86400))
+    if len(shown) > TIME_EXAMPLES:
+        print("  ほか %d 件" % (len(shown) - TIME_EXAMPLES))
+
+
+def _takeout_fix(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api takeout fix", description="Takeout の .json で撮影日時と位置を直す（既定は表示だけ）")
+    parser.add_argument("--index", metavar="FILE", help="索引ファイル（既定: 状態ディレクトリの takeout-index.jsonl）")
+    parser.add_argument("--min-diff", default="24h", metavar="期間", help="これ以上ずれた撮影日時だけ直す（既定 24h）")
+    parser.add_argument("--no-dates", action="store_true", help="撮影日時を直さない")
+    parser.add_argument("--no-geo", action="store_true", help="位置を入れない")
+    parser.add_argument("--json", action="store_true", help="計画を JSON で出す")
+    parser.add_argument("--apply", action="store_true", help="実際に書く")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return EXIT_OK if e.code in (0, None) else EXIT_USAGE
+    if args.no_dates and args.no_geo:
+        return _usage_error("--no-dates と --no-geo を両方指定すると何も直せません")
+    try:
+        min_diff = timeutil.parse_duration(args.min_diff)
+    except ValueError as e:
+        return _usage_error(str(e))
+    try:
+        index = takeout.load_index(args.index)
+    except (OSError, ValueError, KeyError) as e:
+        print("immich-api: 索引を読めません: %s" % e, file=sys.stderr)
+        return EXIT_ERROR
+    if index is None:
+        print("immich-api: 索引がありません。先に `immich-api takeout index` を実行してください", file=sys.stderr)
+        return EXIT_ERROR
+
+    def work(c):
+        assets = library.search_all(c, {})
+        plan = takeout.fix_plan(assets, index, min_diff, not args.no_dates, not args.no_geo)
+        by_id = {a["id"]: a for a in assets}
+        if args.json:
+            print(json.dumps(plan, ensure_ascii=False, indent=2))
+            if not args.apply:
+                return EXIT_OK
+        elif not args.apply:
+            _print_fix_plan(plan, by_id)
+            return EXIT_OK
+        movers = [by_id[e["id"]] for e in plan if "dateTimeOriginal" in e and by_id[e["id"]].get("stack")]
+        partners = {}
+        if movers:
+            members = {m["id"]: m for m in library.expand_stacks(c, movers)}
+            for a in movers:
+                sid = a["stack"].get("id")
+                partners[a["id"]] = [m["id"] for m in members.values()
+                                     if m["id"] != a["id"] and (m.get("stack") or {}).get("id") == sid]
+        ok, bad = takeout.apply_fix(c, plan, partners)
+        print("書きました: %d 件（失敗 %d 件）" % (ok, bad))
+        return EXIT_ERROR if bad else EXIT_OK
+
+    return _run_with_client(base_url, work)
+
+
+def _takeout(argv):
+    """takeout サブコマンド。index は NAS へ ssh するだけでログイン不要、fix は Immich を使う。"""
+    if not argv or argv[0] not in ("index", "fix"):
+        return _usage_error("使い方: immich-api takeout index [--host HOST] [--src DIR] | takeout fix [--apply]")
+    if argv[0] == "index":
+        return _takeout_index(argv[1:])
+    base_url = _base_url()
+    if base_url is None:
+        return EXIT_USAGE
+    return _takeout_fix(argv[1:], base_url)
 
 
 def main(argv):

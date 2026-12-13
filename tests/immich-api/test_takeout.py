@@ -11,8 +11,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "dot_local", "libexec", "immich-api"))
 
+sys.path.insert(0, os.path.dirname(__file__))
+
 import cli  # noqa: E402
 import takeout  # noqa: E402
+from fake_immich import FakeImmich  # noqa: E402
 
 SRC = "/mnt/hdd/google photos"
 
@@ -251,6 +254,188 @@ class TakeoutTest(unittest.TestCase):
         err = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(err):
             self.assertEqual(cli.main(["takeout", "index"]), 2)
+
+
+TAKEN = 1565586180  # 2019-08-12T05:03:00Z = 14:03:00 JST
+
+
+def fx(i, checksum, created="2019-08-12T05:03:00.000Z", lat=None, name=None, stack=None):
+    exif = {"latitude": lat} if lat is not None else {}
+    return {"id": i, "originalFileName": name or i + ".JPG", "checksum": checksum, "fileCreatedAt": created,
+            "exifInfo": exif, "stack": stack, "isTrashed": False}
+
+
+def entry(taken=TAKEN, geo=None):
+    return {"taken": taken, "geo": geo, "path": "p.json"}
+
+
+class FixPlanTest(unittest.TestCase):
+    H = 24 * 3600
+
+    def plan(self, assets, index, dates=True, geo=True):
+        return takeout.fix_plan(assets, index, self.H, dates, geo)
+
+    def test_matches_by_checksum_not_name(self):
+        a = fx("a", sha("b"), created="2020-01-01T00:00:00.000Z", name="IMG.JPG")
+        self.assertEqual(self.plan([a], {sha("a"): entry()}), [])
+
+    def test_min_diff_24h(self):
+        idx = {sha("a"): entry()}
+        near = fx("a", sha("a"), created="2019-08-11T06:03:00.000Z")  # 23h
+        far = fx("b", sha("a"), created="2019-08-11T04:03:00.000Z")  # 25h
+        self.assertEqual(self.plan([near], idx), [])
+        p = self.plan([far], idx)
+        self.assertEqual([e["id"] for e in p], ["b"])
+        self.assertEqual(p[0]["diff_s"], 25 * 3600)
+
+    def test_written_value_is_jst(self):
+        p = self.plan([fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")], {sha("a"): entry()})
+        self.assertEqual(p[0]["dateTimeOriginal"], "2019-08-12T14:03:00.000+09:00")
+
+    def test_no_usable_current_time_is_candidate(self):
+        p = self.plan([fx("a", sha("a"), created="2019-08-12T05:03:00")], {sha("a"): entry()})
+        self.assertEqual(p, [{"id": "a", "dateTimeOriginal": "2019-08-12T14:03:00.000+09:00"}])
+
+    def test_geo_only_when_missing(self):
+        idx = {sha("a"): entry(geo=[35.0, 139.0, 1.0])}
+        has = fx("a", sha("a"), lat=1.0)
+        none = fx("b", sha("a"))
+        self.assertEqual(self.plan([has], idx), [])
+        self.assertEqual(self.plan([none], idx), [{"id": "b", "latitude": 35.0, "longitude": 139.0}])
+
+    def test_geo_null_in_index_skipped(self):
+        self.assertEqual(self.plan([fx("a", sha("a"))], {sha("a"): entry(geo=None)}), [])
+
+    def test_no_dates_no_geo_flags(self):
+        idx = {sha("a"): entry(geo=[35.0, 139.0, 1.0])}
+        a = fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")
+        p = self.plan([a], idx, dates=False)
+        self.assertEqual(p, [{"id": "a", "latitude": 35.0, "longitude": 139.0}])
+        p = self.plan([a], idx, geo=False)
+        self.assertEqual([k for k in p[0] if k not in ("id", "diff_s")], ["dateTimeOriginal"])
+
+
+class FixCliTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def run_cli(self, argv, url, index=None):
+        if index is not None:
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name}):
+                takeout._write_index(index)
+        out, err = io.StringIO(), io.StringIO()
+        env = {"IMMICH_URL": url, "XDG_STATE_HOME": self.tmp.name}
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def serve(self, srv, assets):
+        srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": assets, "nextCursor": None}})
+
+    def puts(self, srv):
+        return [r for r in srv.requests if r.method == "PUT"]
+
+    def test_stack_partner_gets_same_date(self):
+        stack = {"id": "s", "assetCount": 2, "primaryAssetId": "a"}
+        a = fx("a", sha("a"), created="2020-01-01T00:00:00.000Z", stack=stack)
+        raw = fx("a-raw", sha("z"), created="2020-01-01T00:00:00.000Z", stack=stack)
+        with FakeImmich() as srv:
+            self.serve(srv, [a])
+            srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": [a, raw]})
+            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            srv.routes[("PUT", "/api/assets/a-raw")] = (204, None)
+            code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry()})
+            puts = self.puts(srv)
+        self.assertEqual(code, 0)
+        self.assertEqual({r.path: r.body for r in puts},
+                         {"/api/assets/a": {"dateTimeOriginal": "2019-08-12T14:03:00.000+09:00"},
+                          "/api/assets/a-raw": {"dateTimeOriginal": "2019-08-12T14:03:00.000+09:00"}})
+
+    def test_partner_in_plan_not_put_twice(self):
+        stack = {"id": "s", "assetCount": 2, "primaryAssetId": "a"}
+        a = fx("a", sha("a"), created="2020-01-01T00:00:00.000Z", stack=stack)
+        b = fx("b", sha("b"), created="2020-01-01T00:00:00.000Z", stack=stack)
+        with FakeImmich() as srv:
+            self.serve(srv, [a, b])
+            srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": [a, b]})
+            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            srv.routes[("PUT", "/api/assets/b")] = (204, None)
+            code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(), sha("b"): entry(TAKEN + 60)})
+            paths = [r.path for r in self.puts(srv)]
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(paths), ["/api/assets/a", "/api/assets/b"])
+
+    def test_dry_run_counts_dates_and_geo_separately(self):
+        geo = [35.0, 139.0, 1.0]
+        assets = [fx("a", sha("a"), created="2020-01-01T00:00:00.000Z"),
+                  fx("b", sha("b"), created="2019-08-12T05:03:00.000Z"),
+                  fx("c", sha("c"), created="2020-01-01T00:00:00.000Z", lat=1.0, name="C.JPG")]
+        idx = {sha("a"): entry(geo=geo), sha("b"): entry(geo=geo), sha("c"): entry(geo=geo)}
+        with FakeImmich() as srv:
+            self.serve(srv, assets)
+            code, out, _ = self.run_cli(["takeout", "fix"], srv.url, idx)
+            puts = self.puts(srv)
+        self.assertEqual(code, 0)
+        self.assertEqual(puts, [])
+        self.assertIn("撮影日時を直す: 2 件", out)
+        self.assertIn("位置を入れる: 2 件", out)
+        self.assertIn("C.JPG: 2020-01-01 09:00:00 JST → 2019-08-12 14:03:00 JST（差 ", out)
+        self.assertIn("--apply", out)
+
+    def test_apply_sends_date_and_geo_in_one_put(self):
+        a = fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")
+        with FakeImmich() as srv:
+            self.serve(srv, [a])
+            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(geo=[35.0, 139.0, 1.0])})
+            puts = self.puts(srv)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0].body, {"dateTimeOriginal": "2019-08-12T14:03:00.000+09:00", "latitude": 35.0, "longitude": 139.0})
+
+    def test_failure_continues_and_exits_1(self):
+        assets = [fx("a", sha("a"), created="2020-01-01T00:00:00.000Z"), fx("b", sha("b"), created="2020-01-01T00:00:00.000Z")]
+        with FakeImmich() as srv:
+            self.serve(srv, assets)
+            srv.routes[("PUT", "/api/assets/a")] = (400, {"message": "bad"})
+            srv.routes[("PUT", "/api/assets/b")] = (204, None)
+            code, out, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(), sha("b"): entry()})
+            n = len(self.puts(srv))
+        self.assertEqual((code, n), (1, 2))
+        self.assertIn("失敗 1", out)
+
+    def test_auth_error_exits_3(self):
+        with FakeImmich() as srv:
+            srv.routes[("POST", "/api/search/metadata")] = (401, {"message": "no"})
+            code, _, _ = self.run_cli(["takeout", "fix"], srv.url, {sha("a"): entry()})
+        self.assertEqual(code, 3)
+
+    def test_json_dumps_plan(self):
+        with FakeImmich() as srv:
+            self.serve(srv, [fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")])
+            code, out, _ = self.run_cli(["takeout", "fix", "--json"], srv.url, {sha("a"): entry()})
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)[0]["id"], "a")
+
+    def test_missing_index_exits_1(self):
+        code, _, err = self.run_cli(["takeout", "fix"], "http://127.0.0.1:1")
+        self.assertEqual(code, 1)
+        self.assertIn("takeout index", err)
+
+    def test_no_dates_and_no_geo_exits_2(self):
+        code, _, _ = self.run_cli(["takeout", "fix", "--no-dates", "--no-geo"], "http://127.0.0.1:1")
+        self.assertEqual(code, 2)
+
+    def test_dupes_list_marks_takeout(self):
+        g = {"duplicateId": "d", "assets": [fx("a", sha("a")), fx("b", sha("b"))]}
+        for a in g["assets"]:
+            a["exifInfo"] = {"fileSizeInByte": 1}
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/duplicates")] = (200, [g])
+            code, out, _ = self.run_cli(["dupes", "list", "--json"], srv.url, {sha("b"): entry()})
+        self.assertEqual(code, 0)
+        self.assertEqual([a["takeout"] for a in json.loads(out)[0]["assets"]], [False, True])
 
 
 if __name__ == "__main__":

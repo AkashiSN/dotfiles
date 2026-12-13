@@ -1,5 +1,6 @@
 """NAS 上で Google Takeout の索引を作らせ、結果を回収して手元の索引にする。"""
 
+import datetime
 import json
 import os
 import shlex
@@ -11,6 +12,9 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import takeout_index  # noqa: E402
+import client  # noqa: E402
+import library  # noqa: E402
+import timeutil  # noqa: E402
 from session import state_dir  # noqa: E402
 
 REMOTE_DIR = '"$HOME"/.cache/immich-api-takeout'
@@ -186,3 +190,62 @@ def load_index(path=None):
                 r = json.loads(line)
                 index[r["sha1"]] = {"taken": r["taken"], "geo": r["geo"], "path": r["path"]}
     return index
+
+
+def fix_plan(assets, index, min_diff_s, dates, geo):
+    """索引に checksum がある資産ごとに、直す日時と位置の組を作る。
+
+    日時は今の撮影瞬間と索引の taken が min_diff_s 以上ずれているとき（今が読めないときも）。
+    位置は Immich に位置が無く、索引に位置があるときだけで、既にある位置は上書きしない。
+    """
+    plan = []
+    for a in assets:
+        hit = index.get(a.get("checksum"))
+        if hit is None:
+            continue
+        entry = {"id": a["id"]}
+        if dates:
+            taken = datetime.datetime.fromtimestamp(hit["taken"], datetime.timezone.utc)
+            now = library.current_instant(a)
+            if now is None:
+                entry["dateTimeOriginal"] = timeutil.iso_jst(taken)
+            else:
+                diff = abs(int((now - taken).total_seconds()))
+                if diff >= min_diff_s:
+                    entry["dateTimeOriginal"] = timeutil.iso_jst(taken)
+                    entry["diff_s"] = diff
+        if geo and hit["geo"] is not None and (a.get("exifInfo") or {}).get("latitude") is None:
+            entry["latitude"], entry["longitude"] = hit["geo"][0], hit["geo"][1]
+        if len(entry) > 1:
+            plan.append(entry)
+    return plan
+
+
+def apply_fix(c, plan, stack_partners):
+    """計画を 1 件ずつ PUT /assets/{id} で書く。(成功数, 失敗数) を返す。401 は呼び出し側へ上げる。
+
+    日時を変える資産のスタックの仲間には同じ日時だけを書く（計画に自分の項目がある仲間は除く）。
+    """
+    puts = []
+    in_plan = {e["id"] for e in plan}
+    for e in plan:
+        puts.append((e["id"], {k: v for k, v in e.items() if k not in ("id", "diff_s")}))
+    sent = set()
+    for e in plan:
+        if "dateTimeOriginal" not in e:
+            continue
+        for pid in stack_partners.get(e["id"], []):
+            if pid not in in_plan and pid not in sent:
+                sent.add(pid)
+                puts.append((pid, {"dateTimeOriginal": e["dateTimeOriginal"]}))
+    ok = bad = 0
+    for aid, body in puts:
+        try:
+            c.request("PUT", "/assets/%s" % aid, body)
+            ok += 1
+        except client.AuthError:
+            raise
+        except (client.ApiError, client.TransportError) as e:
+            print("immich-api: %s を書けません: %s" % (aid, e), file=sys.stderr)
+            bad += 1
+    return ok, bad
