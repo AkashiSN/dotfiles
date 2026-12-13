@@ -239,7 +239,7 @@ def _stack_raw(argv, base_url):
         unknown = {i for r in refusals if r.reason == stacking.REASON_UNKNOWN_STACK for i in r.asset_ids}
         if unknown:
             # 検索が stack を省いた資産だけを 1 件ずつ確かめ、組み直す。
-            library.fill_stacks(c, [a for a in assets if a["id"] in unknown])
+            _report_stack_failures(library.fill_stacks(c, [a for a in assets if a["id"] in unknown]))
             groups, refusals = stacking.plan(assets, start_ids, raw_exts, args.primary, args.ignore_camera)
         names = {a["id"]: a.get("originalFileName") or a["id"] for a in assets}
         failed = _apply_stacks(c, groups) if args.apply else []
@@ -412,6 +412,7 @@ def _set_time(argv, base_url):
         try:
             targets, when = timefix.set_time_plan(c, args.ids, value, args.from_id)
         except ValueError as e:
+            _report_stack_failures(getattr(e, "failures", None))
             print("immich-api: %s" % e, file=sys.stderr)
             return EXIT_ERROR
         # 日時を指定したときはそのオフセットのまま書く（壁時計の日付を変えない）。
@@ -469,6 +470,7 @@ def _shift_time(argv, base_url):
         try:
             targets = library.expand_stacks(c, list(unique.values()))
         except library.StackUnknown as e:
+            _report_stack_failures(e.failures)
             print("immich-api: %s" % e, file=sys.stderr)
             return EXIT_ERROR
         delta = datetime.timedelta(minutes=minutes)
@@ -495,9 +497,16 @@ def _print_dupe_group(s):
                                          a["takenJst"] or "不明", ("  (" + ", ".join(flags) + ")") if flags else ""))
 
 
+def _report_stack_failures(failures):
+    """スタックの確認に失敗した件数と原因を stderr に 1 行出す（失敗が無ければ何も出さない）。"""
+    message = library.stack_failure_message(failures)
+    if message:
+        print("immich-api: %s" % message, file=sys.stderr)
+
+
 def _fill_stacks(c, groups):
     """`GET /duplicates` は stack を返さないことがあるので、組の資産を library.fill_stacks で補う。"""
-    library.fill_stacks(c, [a for g in groups for a in g.get("assets") or []])
+    _report_stack_failures(library.fill_stacks(c, [a for g in groups for a in g.get("assets") or []]))
 
 
 def _dupes_list(argv, base_url):
@@ -702,7 +711,7 @@ def _takeout_fix(argv, base_url):
         by_id = {a["id"]: a for a in assets}
         dated = [by_id[e["id"]] for e in plan if "dateTimeOriginal" in e]
         # 日時を変える資産がスタックに入っているかを確かめる。分からないまま書くと、スタックの一部だけ日時が動く。
-        library.fill_stacks(c, dated)
+        _report_stack_failures(library.fill_stacks(c, dated))
         unknown = [a["id"] for a in dated if "stack" not in a]
         if unknown:
             print("immich-api: %s" % library.StackUnknown(unknown), file=sys.stderr)

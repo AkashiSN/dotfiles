@@ -286,6 +286,18 @@ class StackRawCliTest(unittest.TestCase):
         self.assertEqual(len([r for r in srv.requests if r.path == "/api/search/metadata"]), 1)
         self.assertEqual(srv.requests[0].body["type"], "IMAGE")
 
+    def test_failed_stack_lookups_are_summarized_on_stderr(self):
+        items = [a("1", "A.JPG"), a("2", "A.CR2")]
+        for x in items:
+            x.pop("stack", None)
+        with FakeImmich() as srv, mock.patch.object(cli.library, "_sleep"):
+            self.serve(srv, items)
+            srv.routes[("GET", "/api/assets/1")] = (429, {"message": "slow"})
+            srv.routes[("GET", "/api/assets/2")] = (404, {"message": "x"})
+            code, _, err = self.run_cli(["stack-raw"], srv.url)
+        self.assertEqual(code, 0)
+        self.assertIn("スタックの確認に失敗: 2 件（404: 1, 429: 1）", err)
+
     def test_json_output(self):
         with FakeImmich() as srv:
             self.serve(srv, self.pairs())

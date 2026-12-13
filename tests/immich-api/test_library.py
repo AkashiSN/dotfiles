@@ -2,6 +2,7 @@ import datetime
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "dot_local", "libexec", "immich-api"))
 sys.path.insert(0, os.path.dirname(__file__))
@@ -100,12 +101,69 @@ class FillStacksTest(unittest.TestCase):
         self.assertEqual(paths, ["/api/assets/a", "/api/assets/b"])
 
     def test_get_failure_or_missing_key_stays_unknown(self):
-        with FakeImmich() as srv:
+        with FakeImmich() as srv, mock.patch.object(library, "_sleep") as sleep:
             srv.routes[("GET", "/api/assets/a")] = (500, {"message": "x"})
             srv.routes[("GET", "/api/assets/b")] = (200, {"id": "b"})
             items = [self.nostack("a"), self.nostack("b")]
-            library.fill_stacks(client.Client(srv.url, "t"), items)
+            failures = library.fill_stacks(client.Client(srv.url, "t"), items)
         self.assertEqual([("stack" in x) for x in items], [False, False])
+        self.assertEqual(dict(failures), {"500": 1})
+        self.assertEqual(sleep.call_count, 3)
+
+    def test_429_then_200_is_filled_after_waiting(self):
+        with FakeImmich() as srv, mock.patch.object(library, "_sleep") as sleep:
+            calls = []
+
+            def route(req):
+                calls.append(1)
+                if len(calls) == 1:
+                    return 429, {"message": "slow"}, {"Retry-After": "7"}
+                return 200, asset("a", stack={"id": "s1"})
+            srv.routes[("GET", "/api/assets/a")] = route
+            items = [self.nostack("a")]
+            failures = library.fill_stacks(client.Client(srv.url, "t"), items)
+        self.assertEqual(items[0]["stack"], {"id": "s1"})
+        self.assertEqual(sum(failures.values()), 0)
+        sleep.assert_called_once_with(7.0)
+
+    def test_5xx_retried_with_backoff_then_succeeds(self):
+        with FakeImmich() as srv, mock.patch.object(library, "_sleep") as sleep:
+            calls = []
+
+            def route(req):
+                calls.append(1)
+                return (503, {"message": "x"}) if len(calls) < 4 else (200, asset("a"))
+            srv.routes[("GET", "/api/assets/a")] = route
+            items = [self.nostack("a")]
+            failures = library.fill_stacks(client.Client(srv.url, "t"), items)
+        self.assertIn("stack", items[0])
+        self.assertEqual(sum(failures.values()), 0)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4])
+
+    def test_404_is_not_retried(self):
+        with FakeImmich() as srv, mock.patch.object(library, "_sleep") as sleep:
+            srv.routes[("GET", "/api/assets/a")] = (404, {"message": "x"})
+            items = [self.nostack("a")]
+            failures = library.fill_stacks(client.Client(srv.url, "t"), items)
+            n = len(srv.requests)
+        self.assertNotIn("stack", items[0])
+        self.assertEqual(dict(failures), {"404": 1})
+        self.assertEqual(n, 1)
+        sleep.assert_not_called()
+
+    def test_transport_error_retried_and_counted(self):
+        with mock.patch.object(library, "_sleep") as sleep:
+            items = [self.nostack("a")]
+            failures = library.fill_stacks(client.Client("http://127.0.0.1:1", "t"), items)
+        self.assertNotIn("stack", items[0])
+        self.assertEqual(dict(failures), {"接続": 1})
+        self.assertEqual(sleep.call_count, 3)
+
+    def test_failure_message(self):
+        self.assertIsNone(library.stack_failure_message({}))
+        msg = library.stack_failure_message({"429": 2, "接続": 1})
+        self.assertIn("3 件", msg)
+        self.assertIn("429: 2, 接続: 1", msg)
 
     def test_auth_error_propagates(self):
         with FakeImmich() as srv:
@@ -156,7 +214,7 @@ class ExpandStacksTest(unittest.TestCase):
 
     def test_expand_stacks_unknown_stack_raises(self):
         with FakeImmich() as srv:
-            srv.routes[("GET", "/api/assets/a")] = (500, {"message": "x"})
+            srv.routes[("GET", "/api/assets/a")] = (404, {"message": "x"})
             with self.assertRaises(library.StackUnknown) as cm:
                 library.expand_stacks(client.Client(srv.url, "t"), [{"id": "a"}, asset("z")])
             stacks = [r for r in srv.requests if r.path.startswith("/api/stacks")]
