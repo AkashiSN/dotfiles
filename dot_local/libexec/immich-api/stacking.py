@@ -4,6 +4,7 @@
 （時刻の補正が JPEG だけを書き換えることがあり、ずれた組を取りこぼすため）。
 同じ拡張子の候補が複数あるときは機械が選ばず、組まずに報告する。
 すでにスタックに入っている資産は触らない（`POST /stacks` は既存スタックを呑み込むため）。
+stack キーの無い資産は、入っているかを確かめられないので、その鍵ごと組まない。
 """
 
 import collections
@@ -15,6 +16,7 @@ REASON_MULTI = "同じ拡張子が複数ある"
 REASON_NO_PARTNER = "相方が無い"
 REASON_STACKED = "既にスタックに入っている"
 REASON_NO_CAMERA = "カメラ情報が無い"
+REASON_UNKNOWN_STACK = "スタックの有無を確かめられない"
 
 Group = collections.namedtuple("Group", "primary_id member_ids")
 Refusal = collections.namedtuple("Refusal", "reason asset_ids key")
@@ -74,6 +76,8 @@ def plan(assets, start_ids, raw_exts, primary, ignore_camera):
             refusals.append(Refusal(REASON_NO_PARTNER, ids, label))
         elif any(m.get("stack") for m in members):
             refusals.append(Refusal(REASON_STACKED, ids, label))
+        elif any("stack" not in m for m in members):
+            refusals.append(Refusal(REASON_UNKNOWN_STACK, ids, label))
         else:
             first, second = (jpegs[0], raws[0]) if primary == "jpeg" else (raws[0], jpegs[0])
             groups.append(Group(first["id"], (first["id"], second["id"])))

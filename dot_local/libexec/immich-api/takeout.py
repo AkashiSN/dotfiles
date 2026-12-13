@@ -71,8 +71,10 @@ def _remote(ssh, command, stdin=None, marked=False):
     return "\n".join(lines[begin + 1 : end])
 
 
-def _upload(ssh):
-    script = (Path(__file__).resolve().parent / "takeout_index.py").read_bytes()
+INDEX_SCRIPT = Path(__file__).resolve().parent / "takeout_index.py"
+
+
+def _upload(ssh, script):
     _remote(ssh, "mkdir -p %s && cat > %s/takeout_index.py" % (REMOTE_OUT, REMOTE_DIR), script)
 
 
@@ -149,7 +151,12 @@ def index_cmd(host, src, ssh=None):
     """状態を見て次の一歩（起動・進捗表示・回収）を 1 つ行う。"""
     ssh = ssh or default_ssh(host)
     try:
-        _upload(ssh)
+        script = INDEX_SCRIPT.read_bytes()
+    except OSError as e:
+        print("immich-api: NAS へ送る %s を読めません: %s" % (INDEX_SCRIPT, e), file=sys.stderr)
+        return 1
+    try:
+        _upload(ssh, script)
         if _is_running(ssh):
             _show_progress(ssh)
             return 0
@@ -196,7 +203,9 @@ def fix_plan(assets, index, min_diff_s, dates, geo):
     """索引に checksum がある資産ごとに、直す日時と位置の組を作る。
 
     日時は今の撮影瞬間と索引の taken が min_diff_s 以上ずれているとき（今が読めないときも）。
+    索引の taken が None（`.json` に使える日時が無い）なら日時は直さない。
     位置は Immich に位置が無く、索引に位置があるときだけで、既にある位置は上書きしない。
+    exifInfo が無い資産は位置の有無が分からないので、位置を入れない。
     """
     plan = []
     for a in assets:
@@ -204,7 +213,7 @@ def fix_plan(assets, index, min_diff_s, dates, geo):
         if hit is None:
             continue
         entry = {"id": a["id"]}
-        if dates:
+        if dates and hit["taken"] is not None:
             taken = datetime.datetime.fromtimestamp(hit["taken"], datetime.timezone.utc)
             now = library.current_instant(a)
             if now is None:
@@ -214,7 +223,8 @@ def fix_plan(assets, index, min_diff_s, dates, geo):
                 if diff >= min_diff_s:
                     entry["dateTimeOriginal"] = timeutil.iso_jst(taken)
                     entry["diff_s"] = diff
-        if geo and hit["geo"] is not None and (a.get("exifInfo") or {}).get("latitude") is None:
+        exif = a.get("exifInfo")
+        if geo and hit["geo"] is not None and isinstance(exif, dict) and exif.get("latitude") is None:
             entry["latitude"], entry["longitude"] = hit["geo"][0], hit["geo"][1]
         if len(entry) > 1:
             plan.append(entry)
@@ -222,9 +232,9 @@ def fix_plan(assets, index, min_diff_s, dates, geo):
 
 
 def partner_dates(plan, stack_partners):
-    """日時を変える資産のスタックの仲間へ送る日時を {仲間の id: 日時} で返す。
+    """日時を変える資産のスタックの仲間へ送る日時を {仲間の id: {"dateTimeOriginal", "from"}} で返す。
 
-    計画の項目が自分の日時を持つ仲間は除く（その項目で書く）。
+    from は日時を写す元の資産の id。計画の項目が自分の日時を持つ仲間は除く（その項目で書く）。
     """
     own = {e["id"] for e in plan if "dateTimeOriginal" in e}
     out = {}
@@ -233,7 +243,7 @@ def partner_dates(plan, stack_partners):
             continue
         for pid in stack_partners.get(e["id"], []):
             if pid not in own and pid not in out:
-                out[pid] = e["dateTimeOriginal"]
+                out[pid] = {"dateTimeOriginal": e["dateTimeOriginal"], "from": e["id"]}
     return out
 
 
@@ -244,8 +254,8 @@ def apply_fix(c, plan, stack_partners):
     持つなら、その項目の PUT に日時を足し、1 つの資産へ PUT は 1 回に保つ。
     """
     bodies = {e["id"]: {k: v for k, v in e.items() if k not in ("id", "diff_s")} for e in plan}
-    for pid, when in partner_dates(plan, stack_partners).items():
-        bodies.setdefault(pid, {})["dateTimeOriginal"] = when
+    for pid, p in partner_dates(plan, stack_partners).items():
+        bodies.setdefault(pid, {})["dateTimeOriginal"] = p["dateTimeOriginal"]
     ok = bad = 0
     for aid, body in bodies.items():
         try:

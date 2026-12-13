@@ -1,21 +1,36 @@
 """自分のライブラリの資産を読む共通層（stack-raw / set-time / dupes / takeout fix が使う）。"""
 
+import client
 import timeutil
 
 PAGE_SIZE = 1000
+
+
+class StackUnknown(ValueError):
+    """スタックに入っているかを確かめられない資産がある（仲間を足せない）。"""
+
+    def __init__(self, ids):
+        super().__init__(
+            "スタックの有無を確かめられない資産があるため止めました（スタックの一部だけを変えないため）: %s" % ", ".join(ids)
+        )
+        self.ids = list(ids)
 
 
 def search_all(c, filters):
     """`POST /search/metadata` を nextCursor が尽きるまで呼び、ゴミ箱のものを除いて返す。"""
     body = dict(filters, size=PAGE_SIZE, withExif=True, withStacked=True)
     body.pop("withDeleted", None)
-    out = []
+    out, seen = [], set()
     while True:
         page = (c.request("POST", "/search/metadata", body) or {}).get("assets") or {}
         out.extend(a for a in page.get("items") or [] if not a.get("isTrashed"))
         cursor = page.get("nextCursor")
         if not cursor:
             return out
+        # 同じ cursor が戻るとページ送りが終わらないので、そこで止める。
+        if cursor in seen:
+            raise client.ApiError(200, "検索のページ送りが進みません（同じ nextCursor %r が返りました）" % cursor)
+        seen.add(cursor)
         body["cursor"] = cursor
 
 
@@ -35,8 +50,35 @@ def scope_filters(album_ids, taken_after, taken_before):
     return [dict(base, albumIds=[i]) for i in album_ids]
 
 
+def fill_stacks(c, assets):
+    """`stack` キーの無い資産を `GET /assets/{id}` で補う（その場で書き換える）。
+
+    検索や重複一覧の応答が stack を省くことがあり、キーが無いことは「スタックに入っていない」を
+    意味しない。取れなかった資産はキーが無いまま残し、呼び出し側が「不明」として扱う。
+    401 は呼び出し側へ上げる。
+    """
+    for a in assets:
+        if "stack" in a:
+            continue
+        try:
+            got = c.request("GET", "/assets/%s" % a["id"])
+        except client.AuthError:
+            raise
+        except client.ApiError:
+            continue
+        if isinstance(got, dict) and "stack" in got:
+            a["stack"] = got["stack"]
+
+
 def expand_stacks(c, assets):
-    """スタックに入っている資産の仲間を足す。スタックごとに 1 回だけ取り、id で重複を除く。"""
+    """スタックに入っている資産の仲間を足す。スタックごとに 1 回だけ取り、id で重複を除く。
+
+    stack キーの無い資産は先に fill_stacks で補い、それでも分からなければ StackUnknown。
+    """
+    fill_stacks(c, assets)
+    unknown = [a["id"] for a in assets if "stack" not in a]
+    if unknown:
+        raise StackUnknown(unknown)
     out, seen, fetched = [], set(), set()
 
     def add(a):

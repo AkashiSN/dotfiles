@@ -44,6 +44,46 @@ class SearchAllTest(unittest.TestCase):
         self.assertEqual([a["id"] for a in out], ["a"])
 
 
+    def test_search_all_stops_on_repeated_cursor(self):
+        with FakeImmich() as srv:
+            srv.routes[("POST", "/api/search/metadata")] = page([asset("a")], "same")
+            with self.assertRaises(client.ApiError) as cm:
+                library.search_all(client.Client(srv.url, "t"), {})
+            n = len(srv.requests)
+        self.assertIn("nextCursor", str(cm.exception))
+        self.assertNotIsInstance(cm.exception, client.AuthError)
+        self.assertEqual(n, 2)
+
+
+class FillStacksTest(unittest.TestCase):
+    def nostack(self, i):
+        return {"id": i, "isTrashed": False}
+
+    def test_missing_stack_filled_from_asset_get(self):
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/assets/a")] = (200, asset("a", stack={"id": "s1"}))
+            srv.routes[("GET", "/api/assets/b")] = (200, asset("b"))
+            items = [self.nostack("a"), self.nostack("b"), asset("c")]
+            library.fill_stacks(client.Client(srv.url, "t"), items)
+            paths = [r.path for r in srv.requests]
+        self.assertEqual([x["stack"] for x in items], [{"id": "s1"}, None, None])
+        self.assertEqual(paths, ["/api/assets/a", "/api/assets/b"])
+
+    def test_get_failure_or_missing_key_stays_unknown(self):
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/assets/a")] = (500, {"message": "x"})
+            srv.routes[("GET", "/api/assets/b")] = (200, {"id": "b"})
+            items = [self.nostack("a"), self.nostack("b")]
+            library.fill_stacks(client.Client(srv.url, "t"), items)
+        self.assertEqual([("stack" in x) for x in items], [False, False])
+
+    def test_auth_error_propagates(self):
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/assets/a")] = (401, {"message": "no"})
+            with self.assertRaises(client.AuthError):
+                library.fill_stacks(client.Client(srv.url, "t"), [self.nostack("a")])
+
+
 class ScopeFiltersTest(unittest.TestCase):
     def test_no_albums(self):
         self.assertEqual(library.scope_filters([], None, None), [{}])
@@ -75,6 +115,23 @@ class ExpandStacksTest(unittest.TestCase):
                                         [asset("a", stack=self.stack), asset("b", stack=self.stack), asset("z")])
         self.assertEqual([x["id"] for x in out].count("a"), 1)
         self.assertEqual(sorted(x["id"] for x in out), ["a", "b", "z"])
+
+
+    def test_expand_stacks_fills_missing_stack_first(self):
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/assets/a")] = (200, asset("a", stack=self.stack))
+            srv.routes[("GET", "/api/stacks/s1")] = (200, {"id": "s1", "assets": [asset("a"), asset("b")]})
+            out = library.expand_stacks(client.Client(srv.url, "t"), [{"id": "a", "isTrashed": False}])
+        self.assertEqual(sorted(x["id"] for x in out), ["a", "b"])
+
+    def test_expand_stacks_unknown_stack_raises(self):
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/assets/a")] = (500, {"message": "x"})
+            with self.assertRaises(library.StackUnknown) as cm:
+                library.expand_stacks(client.Client(srv.url, "t"), [{"id": "a"}, asset("z")])
+            stacks = [r for r in srv.requests if r.path.startswith("/api/stacks")]
+        self.assertEqual(cm.exception.ids, ["a"])
+        self.assertEqual(stacks, [])
 
 
 class CurrentInstantTest(unittest.TestCase):

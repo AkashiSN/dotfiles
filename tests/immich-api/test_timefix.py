@@ -172,6 +172,42 @@ class TimefixCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(puts[0].body["ids"], ["a", "c", "a-raw"])
 
+    def test_shift_search_without_stack_key_fills_and_expands(self):
+        bare = asset("a", "A.JPG")
+        del bare["stack"]
+        with FakeImmich() as srv:
+            self.serve_stacked(srv)
+            srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": [bare], "nextCursor": None}})
+            code, _, _ = self.run_cli(["shift-time", "--by", "5", "--album", "x", "--apply"], srv.url)
+            puts = self.puts(srv)
+        self.assertEqual(code, 0)
+        self.assertEqual(puts[0].body["ids"], ["a", "a-raw"])
+
+    def test_shift_unknown_stack_exits_1_without_writing(self):
+        bare = asset("a", "A.JPG")
+        del bare["stack"]
+        with FakeImmich() as srv:
+            srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": [bare], "nextCursor": None}})
+            srv.routes[("GET", "/api/assets/a")] = (500, {"message": "x"})
+            srv.routes[("PUT", "/api/assets")] = (204, None)
+            code, _, err = self.run_cli(["shift-time", "--by", "5", "--album", "x", "--apply"], srv.url)
+            puts = self.puts(srv)
+        self.assertEqual(code, 1)
+        self.assertEqual(puts, [])
+        self.assertIn("スタックの有無を確かめられない", err)
+
+    def test_set_time_unknown_stack_exits_1_without_writing(self):
+        bare = asset("a", "A.JPG")
+        del bare["stack"]
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/assets/a")] = (200, bare)
+            srv.routes[("PUT", "/api/assets")] = (204, None)
+            code, _, err = self.run_cli(["set-time", "2019-08-12T15:00:00+09:00", "--ids", "a", "--apply"], srv.url)
+            puts = self.puts(srv)
+        self.assertEqual(code, 1)
+        self.assertEqual(puts, [])
+        self.assertIn("スタックの有無を確かめられない", err)
+
     def test_batches_of_500(self):
         items = [asset("i%d" % n) for n in range(1200)]
         with FakeImmich() as srv:

@@ -246,6 +246,17 @@ class TakeoutTest(unittest.TestCase):
         self.assertEqual(run.call_args[0][0], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "-weird", "echo hi"])
         self.assertEqual(run.call_args[1]["input"], b"x")
 
+    def test_unreadable_index_script_exits_1(self):
+        ssh = FakeSsh(parts=["takeout-1.tgz"])
+        err = io.StringIO()
+        with mock.patch.object(takeout, "INDEX_SCRIPT", takeout.Path(self.tmp.name) / "missing.py"), \
+                contextlib.redirect_stderr(err):
+            code = takeout.index_cmd("nas", SRC, ssh=ssh)
+        self.assertEqual(code, 1)
+        self.assertEqual(ssh.calls, [])
+        self.assertIn("missing.py", err.getvalue())
+        self.assertIn("読めません", err.getvalue())
+
     def test_load_index_missing(self):
         self.assertIsNone(takeout.load_index())
 
@@ -305,6 +316,22 @@ class FixPlanTest(unittest.TestCase):
 
     def test_geo_null_in_index_skipped(self):
         self.assertEqual(self.plan([fx("a", sha("a"))], {sha("a"): entry(geo=None)}), [])
+
+    def test_missing_exif_info_gets_no_geo(self):
+        idx = {sha("a"): entry(geo=[35.0, 139.0, 1.0])}
+        a = fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")
+        del a["exifInfo"]
+        p = self.plan([a], idx)
+        self.assertEqual([k for k in p[0] if k not in ("id", "diff_s")], ["dateTimeOriginal"])
+        b = fx("b", sha("a"))
+        b["exifInfo"] = None
+        self.assertEqual(self.plan([b], idx), [])
+
+    def test_taken_none_in_index_writes_no_date(self):
+        a = fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")
+        self.assertEqual(self.plan([a], {sha("a"): entry(taken=None)}), [])
+        p = self.plan([a], {sha("a"): entry(taken=None, geo=[35.0, 139.0, 1.0])})
+        self.assertEqual(p, [{"id": "a", "latitude": 35.0, "longitude": 139.0}])
 
     def test_no_dates_no_geo_flags(self):
         idx = {sha("a"): entry(geo=[35.0, 139.0, 1.0])}
@@ -416,7 +443,7 @@ class FixCliTest(unittest.TestCase):
             self.serve(srv, [fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")])
             code, out, _ = self.run_cli(["takeout", "fix", "--json"], srv.url, {sha("a"): entry()})
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)[0]["id"], "a")
+        self.assertEqual(json.loads(out)["plan"][0]["id"], "a")
 
     def test_missing_index_exits_1(self):
         code, _, err = self.run_cli(["takeout", "fix"], "http://127.0.0.1:1")
@@ -484,13 +511,61 @@ class FixCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(sorted(paths), ["/api/assets/a", "/api/assets/b"])
 
+    def test_mover_without_stack_key_filled_and_partner_dated(self):
+        a, b = self.stacked_pair()
+        bare = dict(a)
+        del bare["stack"]
+        with FakeImmich() as srv:
+            self.serve(srv, [bare])
+            self.serve_stack(srv, a, b)
+            srv.routes[("GET", "/api/assets/a")] = (200, a)
+            code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry()})
+            paths = [r.path for r in self.puts(srv)]
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(paths), ["/api/assets/a", "/api/assets/b"])
+
+    def test_mover_with_unknown_stack_exits_1_without_writing(self):
+        a, _ = self.stacked_pair()
+        del a["stack"]
+        with FakeImmich() as srv:
+            self.serve(srv, [a])
+            srv.routes[("GET", "/api/assets/a")] = (500, {"message": "x"})
+            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            code, _, err = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry()})
+            puts = self.puts(srv)
+        self.assertEqual(code, 1)
+        self.assertEqual(puts, [])
+        self.assertIn("スタックの有無を確かめられない", err)
+
+    def test_geo_only_item_needs_no_stack_check(self):
+        a = fx("a", sha("a"))
+        del a["stack"]
+        with FakeImmich() as srv:
+            self.serve(srv, [a])
+            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(geo=[35.0, 139.0, 1.0])})
+            gets = [r.path for r in srv.requests if r.method == "GET"]
+        self.assertEqual(code, 0)
+        self.assertEqual(gets, [])
+
+    def test_json_lists_partners_with_dates(self):
+        a, b = self.stacked_pair()
+        with FakeImmich() as srv:
+            self.serve(srv, [a, b])
+            self.serve_stack(srv, a, b)
+            code, out, _ = self.run_cli(["takeout", "fix", "--json"], srv.url, {sha("a"): entry()})
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual([e["id"] for e in data["plan"]], ["a"])
+        self.assertEqual(data["partners"], [{"id": "b", "dateTimeOriginal": "2019-08-12T14:03:00.000+09:00", "from": "a"}])
+
     def test_json_apply_keeps_stdout_json(self):
         with FakeImmich() as srv:
             self.serve(srv, [fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")])
             srv.routes[("PUT", "/api/assets/a")] = (204, None)
             code, out, err = self.run_cli(["takeout", "fix", "--json", "--apply"], srv.url, {sha("a"): entry()})
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)[0]["id"], "a")
+        self.assertEqual(json.loads(out)["plan"][0]["id"], "a")
         self.assertIn("書きました", err)
 
     def test_dupes_list_survives_corrupt_index(self):

@@ -232,6 +232,11 @@ def _stack_raw(argv, base_url):
                 start_ids.update(a["id"] for a in library.search_all(c, dict(f, type="IMAGE")))
         assets = library.search_all(c, {"type": "IMAGE"})
         groups, refusals = stacking.plan(assets, start_ids, raw_exts, args.primary, args.ignore_camera)
+        unknown = {i for r in refusals if r.reason == stacking.REASON_UNKNOWN_STACK for i in r.asset_ids}
+        if unknown:
+            # 検索が stack を省いた資産だけを 1 件ずつ確かめ、組み直す。
+            library.fill_stacks(c, [a for a in assets if a["id"] in unknown])
+            groups, refusals = stacking.plan(assets, start_ids, raw_exts, args.primary, args.ignore_camera)
         names = {a["id"]: a.get("originalFileName") or a["id"] for a in assets}
         failed = _apply_stacks(c, groups) if args.apply else []
         if args.json:
@@ -396,7 +401,11 @@ def _shift_time(argv, base_url):
         unique = {}
         for a in found:
             unique.setdefault(a["id"], a)
-        targets = library.expand_stacks(c, list(unique.values()))
+        try:
+            targets = library.expand_stacks(c, list(unique.values()))
+        except library.StackUnknown as e:
+            print("immich-api: %s" % e, file=sys.stderr)
+            return EXIT_ERROR
         delta = datetime.timedelta(minutes=minutes)
         lines = []
         for a in targets:
@@ -422,20 +431,8 @@ def _print_dupe_group(s):
 
 
 def _fill_stacks(c, groups):
-    """`GET /duplicates` は stack を返さないことがあるので、キーの無い資産は `GET /assets/{id}` で補う。
-
-    取れなかった資産は stack キーが無いまま残る（計画側が「不明」として飛ばす）。401 は呼び出し側へ上げる。
-    """
-    for g in groups:
-        for a in g.get("assets") or []:
-            if "stack" in a:
-                continue
-            try:
-                a["stack"] = (c.request("GET", "/assets/%s" % a["id"]) or {}).get("stack")
-            except client.AuthError:
-                raise
-            except client.ApiError:
-                pass
+    """`GET /duplicates` は stack を返さないことがあるので、組の資産を library.fill_stacks で補う。"""
+    library.fill_stacks(c, [a for g in groups for a in g.get("assets") or []])
 
 
 def _dupes_list(argv, base_url):
@@ -612,7 +609,14 @@ def _takeout_fix(argv, base_url):
         assets = library.search_all(c, {})
         plan = takeout.fix_plan(assets, index, min_diff, not args.no_dates, not args.no_geo)
         by_id = {a["id"]: a for a in assets}
-        movers = [e["id"] for e in plan if "dateTimeOriginal" in e and (by_id[e["id"]].get("stack") or {}).get("id")]
+        dated = [by_id[e["id"]] for e in plan if "dateTimeOriginal" in e]
+        # 日時を変える資産がスタックに入っているかを確かめる。分からないまま書くと、スタックの一部だけ日時が動く。
+        library.fill_stacks(c, dated)
+        unknown = [a["id"] for a in dated if "stack" not in a]
+        if unknown:
+            print("immich-api: %s" % library.StackUnknown(unknown), file=sys.stderr)
+            return EXIT_ERROR
+        movers = [a["id"] for a in dated if (a.get("stack") or {}).get("id")]
         members = {}  # スタック id → 仲間を含む資産 id（GET /stacks は読むだけ）
         partners = {}
         for aid in movers:
@@ -620,9 +624,11 @@ def _takeout_fix(argv, base_url):
             if sid not in members:
                 members[sid] = [m["id"] for m in (c.request("GET", "/stacks/%s" % sid) or {}).get("assets") or []]
             partners[aid] = [m for m in members[sid] if m != aid]
-        n_partners = len(takeout.partner_dates(plan, partners))
+        partner_dates = takeout.partner_dates(plan, partners)
+        n_partners = len(partner_dates)
         if args.json:
-            print(json.dumps(plan, ensure_ascii=False, indent=2))
+            out = {"plan": plan, "partners": [dict({"id": pid}, **p) for pid, p in partner_dates.items()]}
+            print(json.dumps(out, ensure_ascii=False, indent=2))
         if not args.apply:
             if not args.json:
                 _print_fix_plan(plan, by_id, n_partners)

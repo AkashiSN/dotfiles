@@ -19,6 +19,13 @@ R_MULTI = "同じ拡張子が複数ある"
 R_NOPARTNER = "相方が無い"
 R_STACKED = "既にスタックに入っている"
 R_NOCAM = "カメラ情報が無い"
+R_UNKNOWN = "スタックの有無を確かめられない"
+
+
+def nostack(x):
+    x = dict(x)
+    del x["stack"]
+    return x
 
 
 def a(i, name, owner="u1", make="Canon", model="R5", stack=None, created="2024-01-01T00:00:00.000Z"):
@@ -89,6 +96,12 @@ class PlanTest(unittest.TestCase):
                              None, RAW, "jpeg", False)
         self.assertEqual(g, [])
         self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_STACKED, ("1", "2"))])
+
+    def test_missing_stack_key_refused(self):
+        g, r = stacking.plan([a("1", "IMG_1.JPG"), nostack(a("2", "IMG_1.CR2"))], None, RAW, "jpeg", False)
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_UNKNOWN, ("1", "2"))])
+        self.assertEqual(stacking.REASON_UNKNOWN_STACK, R_UNKNOWN)
 
     def test_partner_outside_scope(self):
         g, _ = stacking.plan([a("1", "IMG_1.JPG"), a("2", "IMG_1.CR2")], {"1"}, RAW, "jpeg", False)
@@ -205,6 +218,62 @@ class StackRawCliTest(unittest.TestCase):
             srv.routes[("POST", "/api/stacks")] = (201, {"id": "s"})
             code, out, _ = self.run_cli(["stack-raw", "--apply"], srv.url)
         self.assertEqual(code, 0)
+
+    def stack_posts(self, srv):
+        return [r for r in srv.requests if r.path == "/api/stacks"]
+
+    def test_missing_stack_key_filled_then_stacked_refused(self):
+        items = [nostack(a("1", "A.JPG")), nostack(a("2", "A.CR2"))]
+        with FakeImmich() as srv:
+            self.serve(srv, items)
+            srv.routes[("GET", "/api/assets/1")] = (200, a("1", "A.JPG"))
+            srv.routes[("GET", "/api/assets/2")] = (200, a("2", "A.CR2", stack={"id": "s"}))
+            srv.routes[("POST", "/api/stacks")] = (201, {"id": "s2"})
+            code, out, _ = self.run_cli(["stack-raw", "--apply", "--json"], srv.url)
+            posts = self.stack_posts(srv)
+        self.assertEqual(code, 0)
+        self.assertEqual(posts, [])
+        self.assertEqual(json.loads(out)["refusals"][0]["reason"], R_STACKED)
+
+    def test_missing_stack_key_filled_as_unstacked_pairs(self):
+        items = [nostack(a("1", "A.JPG")), a("2", "A.CR2"), nostack(a("9", "Z.JPG"))]
+        with FakeImmich() as srv:
+            self.serve(srv, items)
+            srv.routes[("GET", "/api/assets/1")] = (200, a("1", "A.JPG"))
+            srv.routes[("POST", "/api/stacks")] = (201, {"id": "s2"})
+            code, _, _ = self.run_cli(["stack-raw", "--apply"], srv.url)
+            posts = [r.body for r in self.stack_posts(srv)]
+            gets = [r.path for r in srv.requests if r.method == "GET"]
+        self.assertEqual(code, 0)
+        self.assertEqual(posts, [{"assetIds": ["1", "2"]}])
+        # 組の候補でない資産（相方の RAW が無い Z.JPG）までは確かめに行かない
+        self.assertEqual(gets, ["/api/assets/1"])
+
+    def test_missing_stack_key_get_fails_refused(self):
+        items = [nostack(a("1", "A.JPG")), a("2", "A.CR2")]
+        with FakeImmich() as srv:
+            self.serve(srv, items)
+            srv.routes[("GET", "/api/assets/1")] = (500, {"message": "x"})
+            srv.routes[("POST", "/api/stacks")] = (201, {"id": "s2"})
+            code, out, _ = self.run_cli(["stack-raw", "--apply"], srv.url)
+            posts = self.stack_posts(srv)
+        self.assertEqual(code, 0)
+        self.assertEqual(posts, [])
+        self.assertIn(R_UNKNOWN, out)
+
+    def test_apply_sends_nothing_for_stacked_or_multi(self):
+        items = [a("1", "A.JPG", stack={"id": "s"}), a("2", "A.CR2", stack={"id": "s"}),
+                 a("3", "B.JPG"), a("4", "B.JPG"), a("5", "B.CR2"),
+                 a("6", "C.JPG"), a("7", "C.CR2"), a("8", "C.CR2")]
+        items[3]["originalFileName"] = "b.jpg"  # 名前の大小違いでも同じ鍵（JPEG が 2 枚）
+        with FakeImmich() as srv:
+            self.serve(srv, items)
+            srv.routes[("POST", "/api/stacks")] = (201, {"id": "s2"})
+            code, out, _ = self.run_cli(["stack-raw", "--apply", "--json"], srv.url)
+            posts = self.stack_posts(srv)
+        self.assertEqual(code, 0)
+        self.assertEqual(posts, [])
+        self.assertEqual(sorted(r["reason"] for r in json.loads(out)["refusals"]), sorted([R_STACKED, R_MULTI, R_MULTI]))
 
     def test_bad_primary_is_usage_error(self):
         code, _, _ = self.run_cli(["stack-raw", "--primary", "x"], "http://127.0.0.1:1")
