@@ -20,6 +20,9 @@ R_NOPARTNER = "相方が無い"
 R_STACKED = "既にスタックに入っている"
 R_NOCAM = "カメラ情報が無い"
 R_UNKNOWN = "スタックの有無を確かめられない"
+R_FAR = "撮影日時が離れている"
+T2015 = "2015-05-03T01:02:03.000Z"
+T2026 = "2026-08-10T04:05:06.000Z"
 
 
 def nostack(x):
@@ -28,8 +31,10 @@ def nostack(x):
     return x
 
 
-def a(i, name, owner="u1", make="Canon", model="R5", stack=None, created="2024-01-01T00:00:00.000Z"):
+def a(i, name, owner="u1", make="Canon", model="R5", stack=None, created="2024-01-01T00:00:00.000Z", taken=None):
     exif = {}
+    if taken is not None:
+        exif["dateTimeOriginal"] = taken
     if make is not None:
         exif["make"] = make
     if model is not None:
@@ -137,6 +142,76 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([x.reason for x in r], [R_NOPARTNER])
 
 
+class TimeTieBreakTest(unittest.TestCase):
+    def plan(self, items, primary="jpeg"):
+        return stacking.plan(items, None, RAW, primary, False)
+
+    def test_wrap_around_picks_same_second_pair(self):
+        g, r = self.plan([a("1", "IMG_0110.JPG", taken=T2015), a("2", "IMG_0110.JPG", taken=T2026),
+                          a("3", "IMG_0110.CR2", taken="2026-08-10T13:05:06.000+09:00")])
+        self.assertEqual(g, [stacking.Group("2", ("2", "3"), True)])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_MULTI, ("1",))])
+
+    def test_two_years_two_groups(self):
+        g, r = self.plan([a("1", "IMG_1.JPG", taken=T2015), a("2", "IMG_1.JPG", taken=T2026),
+                          a("3", "IMG_1.CR2", taken=T2026), a("4", "IMG_1.CR2", taken="2015-05-03T01:02:04.000Z")],
+                         primary="raw")
+        self.assertEqual(g, [stacking.Group("4", ("4", "1"), True), stacking.Group("3", ("3", "2"), True)])
+        self.assertEqual(r, [])
+
+    def test_ambiguous_within_two_seconds_refused(self):
+        g, r = self.plan([a("1", "IMG_1.JPG", taken="2026-08-10T04:05:05.000Z"),
+                          a("2", "IMG_1.JPG", taken="2026-08-10T04:05:07.000Z"),
+                          a("3", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_MULTI, ("1", "2", "3"))])
+
+    def test_stacked_in_time_pair_refused(self):
+        g, r = self.plan([a("1", "IMG_1.JPG", taken=T2015), a("2", "IMG_1.JPG", taken=T2026, stack={"id": "s"}),
+                          a("3", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_STACKED, ("2", "3")), (R_MULTI, ("1",))])
+
+    def test_unknown_stack_in_time_pair_refused(self):
+        g, r = self.plan([a("1", "IMG_1.JPG", taken=T2015), nostack(a("2", "IMG_1.JPG", taken=T2026)),
+                          a("3", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_UNKNOWN, ("2", "3")), (R_MULTI, ("1",))])
+
+    def test_missing_time_in_multi_key_refused(self):
+        g, r = self.plan([a("1", "IMG_1.JPG"), a("2", "IMG_1.JPG", taken=T2026),
+                          a("3", "IMG_1.CR2", taken=T2026), a("4", "IMG_1.CR2")])
+        self.assertEqual(g, [stacking.Group("2", ("2", "3"), True)])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_MULTI, ("1", "4"))])
+
+    def test_offsetless_or_bad_time_is_unusable(self):
+        g, r = self.plan([a("1", "IMG_1.JPG", taken="2026-08-10T04:05:06"), a("2", "IMG_1.JPG", taken="x"),
+                          a("3", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [])
+        self.assertEqual([x.reason for x in r], [R_MULTI])
+
+    def test_single_pair_years_apart_refused(self):
+        g, r = self.plan([a("1", "IMG_1.JPG", taken="2023-08-10T04:05:06.000Z"), a("2", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_FAR, ("1", "2"))])
+        self.assertEqual(stacking.REASON_FAR_APART, R_FAR)
+
+    def test_single_pair_nine_hours_apart_paired(self):
+        g, r = self.plan([a("1", "IMG_1.JPG", taken="2026-08-10T13:05:06.000Z"), a("2", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [stacking.Group("1", ("1", "2"))])
+        self.assertFalse(g[0].by_time)
+        self.assertEqual(r, [])
+
+    def test_single_pair_one_time_missing_paired(self):
+        g, r = self.plan([a("1", "IMG_1.JPG"), a("2", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [stacking.Group("1", ("1", "2"))])
+        self.assertEqual(r, [])
+
+    def test_single_pair_stacked_wins_over_far(self):
+        _, r = self.plan([a("1", "IMG_1.JPG", taken=T2015, stack={"id": "s"}), a("2", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual([x.reason for x in r], [R_STACKED])
+
+
 class StackRawCliTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -181,7 +256,7 @@ class StackRawCliTest(unittest.TestCase):
             code, out, _ = self.run_cli(["stack-raw", "--json", "--primary", "raw"], srv.url)
         data = json.loads(out)
         self.assertEqual(code, 0)
-        self.assertEqual(data["groups"][0], {"primaryId": "2", "memberIds": ["2", "1"]})
+        self.assertEqual(data["groups"][0], {"primaryId": "2", "memberIds": ["2", "1"], "byTime": False})
         self.assertEqual(data["refusals"][0]["reason"], R_NOPARTNER)
 
     def test_album_scope_limits_starts(self):
@@ -274,6 +349,27 @@ class StackRawCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(posts, [])
         self.assertEqual(sorted(r["reason"] for r in json.loads(out)["refusals"]), sorted([R_STACKED, R_MULTI, R_MULTI]))
+
+    def test_time_tie_break_output_and_apply(self):
+        items = [a("1", "IMG_0110.JPG", taken=T2015), a("2", "IMG_0110.JPG", taken=T2026),
+                 a("3", "IMG_0110.CR2", taken=T2026),
+                 a("4", "IMG_0200.JPG", taken=T2015), a("5", "IMG_0200.CR2", taken=T2026),
+                 a("6", "IMG_0300.JPG", taken=T2015), a("7", "IMG_0300.JPG", taken=T2026, stack={"id": "s"}),
+                 a("8", "IMG_0300.CR2", taken=T2026)]
+        with FakeImmich() as srv:
+            self.serve(srv, items)
+            code, out, _ = self.run_cli(["stack-raw"], srv.url)
+            srv.routes[("POST", "/api/stacks")] = (201, {"id": "s2"})
+            code_j, out_j, _ = self.run_cli(["stack-raw", "--apply", "--json"], srv.url)
+            posts = [r.body for r in self.stack_posts(srv)]
+        self.assertEqual((code, code_j), (0, 0))
+        self.assertIn("組める: 1 組", out)
+        self.assertIn("うち撮影時刻で同点を割った: 1 組", out)
+        self.assertIn("%s: 1 件" % R_FAR, out)
+        data = json.loads(out_j)
+        self.assertEqual(data["groups"], [{"primaryId": "2", "memberIds": ["2", "3"], "byTime": True}])
+        # スタック入りの 7 を含む組は送らない
+        self.assertEqual(posts, [{"assetIds": ["2", "3"]}])
 
     def test_bad_primary_is_usage_error(self):
         code, _, _ = self.run_cli(["stack-raw", "--primary", "x"], "http://127.0.0.1:1")

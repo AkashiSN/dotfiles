@@ -245,7 +245,8 @@ def _stack_raw(argv, base_url):
         failed = _apply_stacks(c, groups) if args.apply else []
         if args.json:
             out = {
-                "groups": [{"primaryId": g.primary_id, "memberIds": list(g.member_ids)} for g in groups],
+                "groups": [{"primaryId": g.primary_id, "memberIds": list(g.member_ids), "byTime": g.by_time}
+                           for g in groups],
                 "refusals": [{"reason": r.reason, "assetIds": list(r.asset_ids), "key": r.key} for r in refusals],
             }
             if args.apply:
@@ -279,6 +280,10 @@ def _print_stack_plan(groups, refusals, names, applied, failed):
         print("スタックを作りました: %d 組（失敗 %d 組）" % (len(groups) - len(failed), len(failed)))
     else:
         print("組める: %d 組（表示だけです。作るなら --apply）" % len(groups))
+    by_time = sum(1 for g in groups if g.by_time)
+    if by_time:
+        # 同じ名前・カメラが複数あり、撮影時刻（2 秒以内）で相方を決めた組
+        print("  うち撮影時刻で同点を割った: %d 組" % by_time)
     for g in groups[:EXAMPLE_COUNT]:
         print("  " + " + ".join(names.get(i, i) for i in g.member_ids))
     if len(groups) > EXAMPLE_COUNT:

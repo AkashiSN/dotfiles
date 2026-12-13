@@ -1,13 +1,19 @@
 """JPEG と RAW の組を見つけてスタックにする（stack-raw の計画部）。
 
-組は「所有者 + 拡張子を除いた名前 + カメラの make/model」だけで決める。撮影時刻は使わない
+組は「所有者 + 拡張子を除いた名前 + カメラの make/model」の鍵で決める。撮影時刻は鍵にしない
 （時刻の補正が JPEG だけを書き換えることがあり、ずれた組を取りこぼすため）。
-同じ拡張子の候補が複数あるときは機械が選ばず、組まずに報告する。
+撮影時刻（EXIF の dateTimeOriginal）は同点を割るときだけ使う:
+- 鍵に JPEG と RAW が 1 つずつなら時刻を問わず組む。ただし両方の時刻が読めて 1 日より離れていれば、
+  カメラの連番が一周した別の写真なので組まない。
+- 鍵に同じ拡張子が複数あれば、撮影時刻が 2 秒以内で互いに相手がただ 1 つの (JPEG, RAW) だけを組む。
+  残りは機械が選ばず、組まずに報告する。
 すでにスタックに入っている資産は触らない（`POST /stacks` は既存スタックを呑み込むため）。
-stack キーの無い資産は、入っているかを確かめられないので、その鍵ごと組まない。
+stack キーの無い資産は、入っているかを確かめられないので、その組を組まない。
 """
 
 import collections
+
+import timeutil
 
 RAW_EXTS_DEFAULT = ("CR2", "CR3", "NEF", "ARW", "DNG", "RAF", "ORF", "RW2")
 JPEG_EXTS = ("JPG", "JPEG")
@@ -17,8 +23,14 @@ REASON_NO_PARTNER = "相方が無い"
 REASON_STACKED = "既にスタックに入っている"
 REASON_NO_CAMERA = "カメラ情報が無い"
 REASON_UNKNOWN_STACK = "スタックの有無を確かめられない"
+REASON_FAR_APART = "撮影日時が離れている"
 
-Group = collections.namedtuple("Group", "primary_id member_ids")
+# 同じシャッターの JPEG と RAW とみなす撮影時刻の差（秒）
+MATCH_SECONDS = 2
+# 1 組だけの鍵で、これより離れていれば別の写真とみなす（時差や片側だけの日付修正は通す）
+FAR_SECONDS = 86400
+
+Group = collections.namedtuple("Group", "primary_id member_ids by_time", defaults=(False,))
 Refusal = collections.namedtuple("Refusal", "reason asset_ids key")
 
 
@@ -32,6 +44,48 @@ def _split(name):
 def _camera(asset):
     exif = asset.get("exifInfo") or {}
     return (exif.get("make") or "").strip(), (exif.get("model") or "").strip()
+
+
+def _taken(asset):
+    """EXIF の撮影の瞬間。無い・読めない・オフセットが無いものは None（タイムゾーンを補わない）。"""
+    value = (asset.get("exifInfo") or {}).get("dateTimeOriginal")
+    if not isinstance(value, str):
+        return None
+    try:
+        return timeutil.parse_aware(value)
+    except ValueError:
+        return None
+
+
+def _gap(x, y):
+    return abs((x - y).total_seconds())
+
+
+def _stack_reason(members):
+    """組の資産のスタックの状態で組めない理由。組めるなら None。"""
+    if any(m.get("stack") for m in members):
+        return REASON_STACKED
+    if any("stack" not in m for m in members):
+        return REASON_UNKNOWN_STACK
+    return None
+
+
+def _ordered(jpeg, raw, primary):
+    return (jpeg, raw) if primary == "jpeg" else (raw, jpeg)
+
+
+def _match_by_time(jpegs, raws):
+    """撮影時刻が MATCH_SECONDS 以内で、互いに相手がただ 1 つの (JPEG, RAW) を返す。"""
+    jt = [_taken(j) for j in jpegs]
+    rt = [_taken(r) for r in raws]
+    near = [[jt[i] is not None and rt[k] is not None and _gap(jt[i], rt[k]) <= MATCH_SECONDS
+             for k in range(len(raws))] for i in range(len(jpegs))]
+    pairs = []
+    for i in range(len(jpegs)):
+        ks = [k for k in range(len(raws)) if near[i][k]]
+        if len(ks) == 1 and sum(near[x][ks[0]] for x in range(len(jpegs))) == 1:
+            pairs.append((jpegs[i], raws[ks[0]]))
+    return pairs
 
 
 def plan(assets, start_ids, raw_exts, primary, ignore_camera):
@@ -71,14 +125,32 @@ def plan(assets, start_ids, raw_exts, primary, ignore_camera):
                 continue
             label = "%s (%s %s)" % (label, make, model)
         if len(jpegs) > 1 or len(raws) > 1:
-            refusals.append(Refusal(REASON_MULTI, ids, label))
-        elif not jpegs:
+            paired = set()
+            for jpeg, raw in _match_by_time(jpegs, raws):
+                pair_ids = (jpeg["id"], raw["id"])
+                paired.update(pair_ids)
+                reason = _stack_reason((jpeg, raw))
+                if reason:
+                    refusals.append(Refusal(reason, pair_ids, label))
+                else:
+                    first, second = _ordered(jpeg, raw, primary)
+                    groups.append(Group(first["id"], (first["id"], second["id"]), True))
+            rest = tuple(i for i in ids if i not in paired)
+            if rest:
+                refusals.append(Refusal(REASON_MULTI, rest, label))
+            continue
+        if not jpegs:
             refusals.append(Refusal(REASON_NO_PARTNER, ids, label))
-        elif any(m.get("stack") for m in members):
-            refusals.append(Refusal(REASON_STACKED, ids, label))
-        elif any("stack" not in m for m in members):
-            refusals.append(Refusal(REASON_UNKNOWN_STACK, ids, label))
+            continue
+        jpeg, raw = jpegs[0], raws[0]
+        reason = _stack_reason(members)
+        if reason is None:
+            jt, rt = _taken(jpeg), _taken(raw)
+            if jt is not None and rt is not None and _gap(jt, rt) > FAR_SECONDS:
+                reason = REASON_FAR_APART
+        if reason:
+            refusals.append(Refusal(reason, ids, label))
         else:
-            first, second = (jpegs[0], raws[0]) if primary == "jpeg" else (raws[0], jpegs[0])
+            first, second = _ordered(jpeg, raw, primary)
             groups.append(Group(first["id"], (first["id"], second["id"])))
     return groups, refusals
