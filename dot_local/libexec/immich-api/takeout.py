@@ -103,7 +103,7 @@ def _collect(ssh, names):
 
 
 def _start(ssh, src):
-    cmd = "cd {d} && nohup python3 {d}/takeout_index.py --src {s} --out {o} > {d}/log 2>&1 < /dev/null & echo $! > {d}/pid".format(
+    cmd = "nohup python3 {d}/takeout_index.py --src {s} --out {o} > {d}/log 2>&1 < /dev/null & echo $! > {d}/pid".format(
         d=REMOTE_DIR, s=shlex.quote(src), o=REMOTE_OUT
     )
     _remote(ssh, cmd)

@@ -83,7 +83,7 @@ class TakeoutTest(unittest.TestCase):
         rc, out, _ = self.run_cmd(fake)
         self.assertEqual(rc, 0)
         self.assertEqual(len(fake.started()), 1)
-        self.assertIn("nohup python3", fake.started()[0])
+        self.assertTrue(fake.started()[0].startswith("nohup python3"))
         self.assertIn("'/mnt/hdd/google photos'", fake.started()[0])
         self.assertIn("数時間", out)
         sent = [s for c, s in fake.calls if "cat >" in c]
@@ -117,6 +117,7 @@ class TakeoutTest(unittest.TestCase):
         rec = json.loads(path.read_text().splitlines()[0])
         self.assertEqual(rec, {"sha1": sha("A"), "taken": "t", "geo": None, "path": "p\udcff"})
         self.assertIn("matched", out)
+        self.assertTrue(path.read_text().isascii())
         self.assertEqual(takeout.load_index()[sha("A")]["taken"], "t")
 
     def test_real_join_roundtrip(self):
