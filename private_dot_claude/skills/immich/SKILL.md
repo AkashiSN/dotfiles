@@ -29,8 +29,9 @@ immich-api <METHOD> <path> [JSON | -]     # 本体は引数の JSON か、- で�
 
 - `path` は `/albums` でも `/api/albums` でもよい。クエリはパスに書く（`/albums?shared=true`）。日本語や空白は
   CLI が `%XX` にして送る。
-- `POST /search/metadata` は 1 回で全件を返さない。応答の `assets.nextCursor` が null でなければ、同じ本体に
-  `"cursor": "<nextCursor>"` を足して次のページを取る（`size` は 1 ページの件数）。件数を数えるときも全ページを見る。
+- `POST /search/metadata` は 1 回で全件を返さない。この版のサーバは応答の `assets.nextPage` が null でなければ、同じ本体に
+  `"page": <nextPage を整数にした値>` を足して次のページを取る（`size` は 1 ページの件数）。`nextCursor` を返すサーバなら
+  `"cursor": "<nextCursor>"` を足す（この版では常に null）。件数を数えるときも全ページを見る。
 - 成功は整形 JSON が標準出力、失敗は `HTTP <code>: <message>` が標準エラー。終了コードは 0 成功 / 1 失敗 /
   2 使い方の誤り / 3 未ログイン。
 - バイナリ応答（`/assets/{id}/original` など）は `-o <file>` が要る。

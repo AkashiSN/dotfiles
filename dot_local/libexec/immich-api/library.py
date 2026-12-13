@@ -17,7 +17,10 @@ class StackUnknown(ValueError):
 
 
 def search_all(c, filters):
-    """`POST /search/metadata` を nextCursor が尽きるまで呼び、ゴミ箱のものを除いて返す。"""
+    """`POST /search/metadata` を最後のページまで呼び、ゴミ箱のものを除いて返す。
+
+    次のページは nextCursor（空でない文字列）があれば cursor で、無ければ nextPage を page で送る。
+    """
     body = dict(filters, size=PAGE_SIZE, withExif=True, withStacked=True)
     body.pop("withDeleted", None)
     out, seen = [], set()
@@ -25,13 +28,26 @@ def search_all(c, filters):
         page = (c.request("POST", "/search/metadata", body) or {}).get("assets") or {}
         out.extend(a for a in page.get("items") or [] if not a.get("isTrashed"))
         cursor = page.get("nextCursor")
-        if not cursor:
+        next_page = page.get("nextPage")
+        if cursor and isinstance(cursor, str):
+            key, name, value = ("cursor", cursor), "nextCursor", cursor
+        elif next_page not in (None, ""):
+            key, name, value = ("page", str(next_page)), "nextPage", next_page
+        else:
             return out
-        # 同じ cursor が戻るとページ送りが終わらないので、そこで止める。
-        if cursor in seen:
-            raise client.ApiError(200, "検索のページ送りが進みません（同じ nextCursor %r が返りました）" % cursor)
-        seen.add(cursor)
-        body["cursor"] = cursor
+        # 同じ値が戻るとページ送りが終わらないので、そこで止める。
+        if key in seen:
+            raise client.ApiError(200, "検索のページ送りが進みません（同じ %s %r が返りました）" % (name, value))
+        seen.add(key)
+        body.pop("cursor", None)
+        body.pop("page", None)
+        if key[0] == "cursor":
+            body["cursor"] = cursor
+        else:
+            try:
+                body["page"] = int(next_page)
+            except (TypeError, ValueError):
+                raise client.ApiError(200, "検索の nextPage %r を整数として読めません" % (next_page,))
 
 
 def scope_filters(album_ids, taken_after, taken_before):

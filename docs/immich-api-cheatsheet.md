@@ -273,7 +273,17 @@ Live Photo。主張が曖昧なものは組まず、組めなかった数と例�
 
 ## 実機で確かめること
 
-2026-12-13 の時点で未確認。確かめたらここへ結果を書く。
+2026-12-13 の時点で、下の「確認済み」以外は未確認。確かめたらここへ結果を書く。
+
+確認済み（2026-12-13、Immich v3.4.2）:
+
+- `POST /search/metadata` は `page` / `nextPage` でページを送る。`nextCursor` は常に null で、`{"cursor": "2"}` は
+  `HTTP 400: Invalid cursor`。CLI は `nextCursor` があればそれを、無ければ `nextPage` を `page` に整数で送る（どちらも無ければ終わり）。
+- 検索の結果は `withStacked: true` でも `stack` キーを返さない。`GET /assets/{id}` は、スタックに入っていない資産で
+  `"stack": null` を返す。そのためコマンドは資産ごとにスタックを引く（正しいが、資産が多いと遅い）。
+
+未確認:
+
 
 - `photoTakenTime` が真の UTC の瞬間か。重複している組の元ファイル（EXIF の瞬間・オフセット付き）と Takeout 版の
   `.json` を数組比べる。一定時間ずれていれば、壁時計を UTC として書いている可能性があり、`takeout fix` に読み替えが要る。
@@ -281,8 +291,6 @@ Live Photo。主張が曖昧なものは組まず、組めなかった数と例�
 - `set-time` / `shift-time` 後の `exifInfo.dateTimeOriginal` / `localDateTime` とタイムライン上の位置。
 - `stack-raw --apply` で Web 上に JPEG が代表で出るか。
 - `takeout index` の `.json` との組の成功率と、索引の SHA1 が Immich の `checksum` と一致するか。
-- `POST /search/metadata`（`withStacked` / `withExif`）が `stack` / `exifInfo` のキーを常に返すか。返さないなら
-  `stack-raw` などが資産ごとに `GET /assets/{id}` を引くので遅くなる。
 - `takeout fix --apply` 1 枚で、Web の表示日時が日本時間になるか、位置を入れた写真が地図と地名に出るか。
 
 ## 経緯と設計の判断

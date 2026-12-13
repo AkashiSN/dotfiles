@@ -54,6 +54,36 @@ class SearchAllTest(unittest.TestCase):
         self.assertNotIsInstance(cm.exception, client.AuthError)
         self.assertEqual(n, 2)
 
+    def test_search_all_follows_next_page(self):
+        def pg(items, nxt):
+            return 200, {"assets": {"items": items, "nextCursor": None, "nextPage": nxt}}
+        with FakeImmich() as srv:
+            def route(req):
+                n = (req.body or {}).get("page")
+                if n is None:
+                    return pg([asset("a")], "2")
+                if n == 2:
+                    return pg([asset("b")], "3")
+                return pg([asset("c")], None)
+            srv.routes[("POST", "/api/search/metadata")] = route
+            out = library.search_all(client.Client(srv.url, "t"), {})
+            bodies = [r.body for r in srv.requests]
+        self.assertEqual([a["id"] for a in out], ["a", "b", "c"])
+        self.assertEqual(len(bodies), 3)
+        self.assertNotIn("page", bodies[0])
+        self.assertEqual([bodies[1]["page"], bodies[2]["page"]], [2, 3])
+        self.assertTrue(all("cursor" not in b for b in bodies))
+
+    def test_search_all_stops_on_repeated_next_page(self):
+        with FakeImmich() as srv:
+            srv.routes[("POST", "/api/search/metadata")] = (
+                200, {"assets": {"items": [asset("a")], "nextCursor": None, "nextPage": "2"}})
+            with self.assertRaises(client.ApiError) as cm:
+                library.search_all(client.Client(srv.url, "t"), {})
+            n = len(srv.requests)
+        self.assertIn("nextPage", str(cm.exception))
+        self.assertEqual(n, 2)
+
 
 class FillStacksTest(unittest.TestCase):
     def nostack(self, i):
