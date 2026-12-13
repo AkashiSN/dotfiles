@@ -125,17 +125,21 @@ def plan(assets, start_ids, raw_exts, primary, ignore_camera):
                 continue
             label = "%s (%s %s)" % (label, make, model)
         if len(jpegs) > 1 or len(raws) > 1:
+            # 範囲は起点を絞るだけなので、起点を含まない組は組まず、起点でない資産は報告しない
+            in_scope = (lambda i: True) if start_ids is None else (lambda i: i in start_ids)
             paired = set()
             for jpeg, raw in _match_by_time(jpegs, raws):
                 pair_ids = (jpeg["id"], raw["id"])
                 paired.update(pair_ids)
+                if not any(in_scope(i) for i in pair_ids):
+                    continue
                 reason = _stack_reason((jpeg, raw))
                 if reason:
                     refusals.append(Refusal(reason, pair_ids, label))
                 else:
                     first, second = _ordered(jpeg, raw, primary)
                     groups.append(Group(first["id"], (first["id"], second["id"]), True))
-            rest = tuple(i for i in ids if i not in paired)
+            rest = tuple(i for i in ids if i not in paired and in_scope(i))
             if rest:
                 refusals.append(Refusal(REASON_MULTI, rest, label))
             continue

@@ -207,6 +207,42 @@ class TimeTieBreakTest(unittest.TestCase):
         self.assertEqual(g, [stacking.Group("1", ("1", "2"))])
         self.assertEqual(r, [])
 
+    def test_scope_skips_time_pair_without_start(self):
+        items = [a("1", "IMG_1.JPG", taken=T2015), a("2", "IMG_1.JPG", taken=T2026), a("3", "IMG_1.CR2", taken=T2026)]
+        g, r = stacking.plan(items, {"1"}, RAW, "jpeg", False)
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_MULTI, ("1",))])
+
+    def test_scope_keeps_time_pair_with_start(self):
+        items = [a("1", "IMG_1.JPG", taken=T2015), a("2", "IMG_1.JPG", taken=T2026), a("3", "IMG_1.CR2", taken=T2026)]
+        g, r = stacking.plan(items, {"3"}, RAW, "jpeg", False)
+        self.assertEqual(g, [stacking.Group("2", ("2", "3"), True)])
+        self.assertEqual(r, [])
+
+    def test_match_boundary_two_seconds(self):
+        g, _ = self.plan([a("1", "IMG_1.JPG", taken="2026-08-10T04:05:08.000Z"), a("2", "IMG_1.JPG", taken=T2015),
+                          a("3", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [stacking.Group("1", ("1", "3"), True)])
+        g, r = self.plan([a("1", "IMG_1.JPG", taken="2026-08-10T04:05:08.001Z"), a("2", "IMG_1.JPG", taken=T2015),
+                          a("3", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [])
+        self.assertEqual([x.reason for x in r], [R_MULTI])
+
+    def test_far_boundary_one_day(self):
+        g, _ = self.plan([a("1", "IMG_1.JPG", taken="2026-08-11T04:05:06.000Z"), a("2", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(len(g), 1)
+        g, r = self.plan([a("1", "IMG_1.JPG", taken="2026-08-11T04:05:07.000Z"), a("2", "IMG_1.CR2", taken=T2026)])
+        self.assertEqual(g, [])
+        self.assertEqual([x.reason for x in r], [R_FAR])
+
+    def test_chain_refused(self):
+        # A と B がどちらも X の 2 秒以内（A↔X, B↔X）なら、どれも組まない
+        g, r = self.plan([a("A", "IMG_1.JPG", taken="2026-08-10T04:05:05.000Z"),
+                          a("B", "IMG_1.JPG", taken="2026-08-10T04:05:07.500Z"),
+                          a("X", "IMG_1.CR2", taken=T2026), a("Y", "IMG_1.CR2", taken="2026-08-10T04:05:09.000Z")])
+        self.assertEqual(g, [])
+        self.assertEqual([(x.reason, x.asset_ids) for x in r], [(R_MULTI, ("A", "B", "X", "Y"))])
+
     def test_single_pair_stacked_wins_over_far(self):
         _, r = self.plan([a("1", "IMG_1.JPG", taken=T2015, stack={"id": "s"}), a("2", "IMG_1.CR2", taken=T2026)])
         self.assertEqual([x.reason for x in r], [R_STACKED])
