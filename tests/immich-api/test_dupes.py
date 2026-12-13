@@ -207,6 +207,49 @@ class DupesCliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("boom", err)
 
+    def resolve_with(self, response, groups=None):
+        with FakeImmich() as srv:
+            self.serve(srv, groups=groups)
+            srv.routes[("POST", "/api/duplicates/resolve")] = response
+            return self.run_cli(["dupes", "resolve", "--suggested", "--apply"], srv.url)
+
+    def test_resolve_matches_results_by_id(self):
+        gs = [group("d", [da("a"), da("b")], ["a"]), group("e", [da("x"), da("y")], ["x"])]
+        code, out, err = self.resolve_with((200, [{"id": "e", "success": False, "error": "boom"},
+                                                  {"id": "d", "success": True}]), gs)
+        self.assertEqual(code, 1)
+        self.assertIn("解消しました: 1 組（失敗 1 組、未確認 0 組）", out)
+        self.assertIn("組 e を解消できません: boom", err)
+
+    def test_resolve_missing_entry_is_unconfirmed(self):
+        gs = [group("d", [da("a"), da("b")], ["a"]), group("e", [da("x"), da("y")], ["x"])]
+        code, out, err = self.resolve_with((200, [{"id": "d", "success": True}]), gs)
+        self.assertEqual(code, 1)
+        self.assertIn("解消しました: 1 組（失敗 0 組、未確認 1 組）", out)
+        self.assertIn("組 e は未確認", err)
+
+    def test_resolve_non_list_response_is_unconfirmed(self):
+        code, out, err = self.resolve_with((200, {"ok": True}))
+        self.assertEqual(code, 1)
+        self.assertIn("解消しました: 0 組（失敗 0 組、未確認 1 組）", out)
+        self.assertIn("一覧ではない", err)
+        code, out, _ = self.resolve_with((204, None))
+        self.assertEqual(code, 1)
+        self.assertIn("未確認 1 組", out)
+
+    def test_resolve_timeout_after_post_may_have_run(self):
+        import time
+        import client
+
+        def slow(req):
+            time.sleep(0.6)
+            return 200, [{"id": "d", "success": True}]
+        with mock.patch.object(client, "TIMEOUT_S", 0.2):
+            code, out, err = self.resolve_with(slow)
+        self.assertEqual(code, 1)
+        self.assertIn("解消された可能性があります", err)
+        self.assertNotIn("解消しました", out)
+
     def test_date_from_sets_time_before_resolve(self):
         stack = {"id": "s", "assetCount": 2, "primaryAssetId": "a"}
         a = da("a", stack=stack)

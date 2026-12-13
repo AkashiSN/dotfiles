@@ -586,16 +586,43 @@ def _dupes_resolve(argv, base_url):
             if not result.ok:
                 print("immich-api: 撮影日時を書けなかったため、解消はしていません", file=sys.stderr)
                 return _report_put(result, len(date_ids), "撮影日時を %s にする" % timeutil.to_jst_str(when), "dupes-date-from")
-        results = c.request("POST", "/duplicates/resolve", {"groups": plan})
-        results = results if isinstance(results, list) else []
-        bad = [r for r in results if not r.get("success")]
-        print("解消しました: %d 組（失敗 %d 組）" % (len(plan) - len(bad), len(bad)))
-        for r in bad:
-            print("immich-api: 組 %s を解消できません: %s" % (r.get("id"), r.get("error") or "不明"), file=sys.stderr)
-        print(SYNC_NOTE)
-        return EXIT_ERROR if bad else EXIT_OK
+        try:
+            results = c.request("POST", "/duplicates/resolve", {"groups": plan})
+        except client.TransportError as e:
+            print("immich-api: 解消の応答がありません。サーバでは解消された可能性があります: %s。"
+                  "`immich-api dupes list` で残っている組を確かめてください" % e, file=sys.stderr)
+            return EXIT_ERROR
+        return _report_resolve(plan, results)
 
     return _run_with_client(base_url, work)
+
+
+def _report_resolve(plan, results):
+    """`POST /duplicates/resolve` の応答（{id, success, error?} の一覧）を組の id で突き合わせて報告する。
+
+    応答に結果の無い組は解消できたと数えず「未確認」にする。
+    """
+    if not isinstance(results, list):
+        print("immich-api: 解消の応答が一覧ではないため、結果を確かめられません", file=sys.stderr)
+        results = []
+    by_id = {r["id"]: r for r in results if isinstance(r, dict) and r.get("id") is not None}
+    done, bad, unknown = 0, [], []
+    for p in plan:
+        r = by_id.get(p["duplicateId"])
+        if r is None:
+            unknown.append(p["duplicateId"])
+        elif r.get("success") is True:
+            done += 1
+        else:
+            bad.append((p["duplicateId"], r.get("error") or "不明"))
+    print("解消しました: %d 組（失敗 %d 組、未確認 %d 組）" % (done, len(bad), len(unknown)))
+    for dup_id, error in bad:
+        print("immich-api: 組 %s を解消できません: %s" % (dup_id, error), file=sys.stderr)
+    for dup_id in unknown:
+        print("immich-api: 組 %s は未確認です（応答に結果がありません）。`immich-api dupes list` で確かめてください" % dup_id,
+              file=sys.stderr)
+    print(SYNC_NOTE)
+    return EXIT_ERROR if bad or unknown else EXIT_OK
 
 
 def _dupes(argv, base_url):
