@@ -16,6 +16,7 @@ import guard  # noqa: E402
 import library  # noqa: E402
 import session  # noqa: E402
 import stacking  # noqa: E402
+import timefix  # noqa: E402
 import timeutil  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_AUTH = 0, 1, 2, 3
@@ -24,6 +25,7 @@ DEFAULT_DURATION = "12h"
 JST = datetime.timezone(datetime.timedelta(hours=9))
 SESSION_COMMANDS = ("login", "logout", "status")
 EXAMPLE_COUNT = 5
+TIME_EXAMPLES = 10
 
 
 def _token_for(url):
@@ -189,6 +191,18 @@ def _status(base_url):
     return EXIT_OK
 
 
+def _check_taken(args):
+    """--taken-after / --taken-before が offset 付きの日時か確かめる。不正なら使い方の誤りとして 2 を返す。"""
+    for opt in ("taken_after", "taken_before"):
+        value = getattr(args, opt)
+        if value:
+            try:
+                timeutil.parse_aware(value)
+            except ValueError as e:
+                return _usage_error("--%s: %s" % (opt.replace("_", "-"), e))
+    return None
+
+
 def _stack_raw(argv, base_url):
     parser = argparse.ArgumentParser(prog="immich-api stack-raw", description="JPEG と RAW の組をスタックにする（既定は表示だけ）")
     parser.add_argument("--album", action="append", default=[], metavar="ID", help="起点にするアルバム（複数可）")
@@ -203,6 +217,9 @@ def _stack_raw(argv, base_url):
     raw_exts = tuple(e.strip().lstrip(".").upper() for e in args.raw_ext.split(",") if e.strip())
     if not raw_exts:
         return _usage_error("--raw-ext が空です")
+    bad = _check_taken(args)
+    if bad is not None:
+        return bad
     state = session.load(base_url)
     if state and state["expired"]:
         print("immich-api: ログインの期限が切れています。`immich-api login` してください", file=sys.stderr)
@@ -275,13 +292,142 @@ def _print_stack_plan(groups, refusals, names, applied, failed):
             print("  例 [%s] %s" % (r.reason, ", ".join(names.get(i, i) for i in r.asset_ids)))
 
 
+def _time_line(a, now, then):
+    fmt = lambda dt: timeutil.to_jst_str(dt) if dt else "不明"  # noqa: E731
+    return "  %s: %s → %s" % (a.get("originalFileName") or a["id"], fmt(now), fmt(then))
+
+
+def _finish_time(c, targets, label, lines, apply_fn, args):
+    """表示と --apply を共通に行い、終了コードを返す。"""
+    if args.apply:
+        failed = apply_fn()
+        ok = len(targets) - sum(n for n, _ in failed)
+        print("%sを書きました: %d 件（失敗 %d 件）" % (label, ok, len(targets) - ok))
+        for n, msg in failed:
+            print("immich-api: %d 件を書けません: %s" % (n, msg), file=sys.stderr)
+        return EXIT_ERROR if failed else EXIT_OK
+    print("%s: %d 件（表示だけです。書くなら --apply）" % (label, len(targets)))
+    for line in lines[:TIME_EXAMPLES]:
+        print(line)
+    if len(lines) > TIME_EXAMPLES:
+        print("  ほか %d 件" % (len(lines) - TIME_EXAMPLES))
+    return EXIT_OK
+
+
+def _run_with_client(base_url, work):
+    """ログイン状態を確かめ、work(c) を実行して API の失敗を終了コードにする。"""
+    state = session.load(base_url)
+    if state and state["expired"]:
+        print("immich-api: ログインの期限が切れています。`immich-api login` してください", file=sys.stderr)
+        return EXIT_AUTH
+    c = client.Client(base_url, _token_for(base_url))
+    try:
+        return work(c)
+    except client.AuthError:
+        print("HTTP 401: 未ログイン、または期限切れです。`immich-api login` してください", file=sys.stderr)
+        return EXIT_AUTH
+    except client.TransportError as e:
+        print("immich-api: 接続できません: %s" % e, file=sys.stderr)
+        return EXIT_ERROR
+    except client.ApiError as e:
+        print("HTTP %d: %s" % (e.status, e), file=sys.stderr)
+        return EXIT_ERROR
+
+
+def _set_time(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api set-time", description="撮影日時を指定した瞬間にする（スタックの仲間も。既定は表示だけ）")
+    parser.add_argument("when", nargs="?", metavar="ISO", help="例 2019-08-12T14:03:00+09:00（オフセット必須）")
+    parser.add_argument("--from", dest="from_id", metavar="ID", help="この資産の撮影日時をコピーする")
+    parser.add_argument("--ids", nargs="+", default=[], metavar="ID", help="対象の資産")
+    parser.add_argument("--apply", action="store_true", help="実際に書く")
+    args = parser.parse_args(argv)
+    if (args.when is None) == (args.from_id is None):
+        return _usage_error("日時（位置引数）か --from のどちらか一方を指定してください")
+    if not args.ids:
+        return _usage_error("--ids を指定してください")
+    value = None
+    if args.when is not None:
+        try:
+            value = timeutil.parse_aware(args.when)
+        except ValueError as e:
+            return _usage_error(str(e))
+
+    def work(c):
+        try:
+            targets, when = timefix.set_time_plan(c, args.ids, value, args.from_id)
+        except ValueError as e:
+            print("immich-api: %s" % e, file=sys.stderr)
+            return EXIT_ERROR
+        lines = [_time_line(a, library.current_instant(a), when) for a in targets]
+        ids = [a["id"] for a in targets]
+        return _finish_time(c, targets, "撮影日時を %s にする" % timeutil.to_jst_str(when), lines,
+                            lambda: timefix.apply_set_time(c, ids, when), args)
+
+    return _run_with_client(base_url, work)
+
+
+def _join_by(argv):
+    out = []
+    for i, a in enumerate(argv):
+        if i > 0 and argv[i - 1] == "--by":
+            out[-1] = "--by=" + a
+        else:
+            out.append(a)
+    return out
+
+
+def _shift_time(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api shift-time", description="撮影日時を一律にずらす（スタックの仲間も。既定は表示だけ）")
+    parser.add_argument("--by", required=True, metavar="SHIFT", help="+1h30m / -90 / -2h（単位なしは分）")
+    parser.add_argument("--ids", nargs="+", default=[], metavar="ID", help="対象の資産")
+    parser.add_argument("--album", action="append", default=[], metavar="ID", help="対象のアルバム（複数可）")
+    parser.add_argument("--taken-after", metavar="ISO", help="この時刻以降に撮ったもの")
+    parser.add_argument("--taken-before", metavar="ISO", help="この時刻以前に撮ったもの")
+    parser.add_argument("--apply", action="store_true", help="実際に書く")
+    # `--by -1h` は argparse が別のオプションと見るので、`--by=-1h` の形にそろえる。
+    argv = _join_by(argv)
+    args = parser.parse_args(argv)
+    try:
+        minutes = timeutil.parse_shift(args.by)
+    except ValueError as e:
+        return _usage_error(str(e))
+    bad = _check_taken(args)
+    if bad is not None:
+        return bad
+    if not (args.ids or args.album or args.taken_after or args.taken_before):
+        return _usage_error("対象を --ids / --album / --taken-after / --taken-before で指定してください")
+
+    def work(c):
+        found = timefix.fetch_assets(c, args.ids)
+        if args.album or args.taken_after or args.taken_before:
+            for f in library.scope_filters(args.album, args.taken_after, args.taken_before):
+                found.extend(library.search_all(c, f))
+        unique = {}
+        for a in found:
+            unique.setdefault(a["id"], a)
+        targets = library.expand_stacks(c, list(unique.values()))
+        delta = datetime.timedelta(minutes=minutes)
+        lines = []
+        for a in targets:
+            now = library.current_instant(a)
+            lines.append(_time_line(a, now, now + delta if now else None))
+        ids = [a["id"] for a in targets]
+        return _finish_time(c, targets, "撮影日時を %+d 分ずらす" % minutes, lines,
+                            lambda: timefix.apply_shift(c, ids, minutes), args)
+
+    return _run_with_client(base_url, work)
+
+
+COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time}
+
+
 def main(argv):
-    if argv and argv[0] == "stack-raw":
+    if argv and argv[0] in COMMANDS:
         base_url = _base_url()
         if base_url is None:
             return EXIT_USAGE
         try:
-            return _stack_raw(argv[1:], base_url)
+            return COMMANDS[argv[0]](argv[1:], base_url)
         except SystemExit as e:
             return EXIT_OK if e.code in (0, None) else EXIT_USAGE
     if argv and argv[0] in SESSION_COMMANDS:

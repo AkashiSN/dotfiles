@@ -210,6 +210,11 @@ class StackRawCliTest(unittest.TestCase):
         code, _, _ = self.run_cli(["stack-raw", "--primary", "x"], "http://127.0.0.1:1")
         self.assertEqual(code, 2)
 
+    def test_offsetless_taken_after_is_usage_error(self):
+        code, _, err = self.run_cli(["stack-raw", "--taken-after", "2019-08-12"], "http://127.0.0.1:1")
+        self.assertEqual(code, 2)
+        self.assertIn("オフセット", err)
+
     def test_401_exits_3(self):
         with FakeImmich() as srv:
             srv.routes[("POST", "/api/search/metadata")] = (401, {"message": "no"})
