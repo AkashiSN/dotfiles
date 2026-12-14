@@ -276,20 +276,22 @@ def analysis_data(song: Path):
     phrases, vox = phrase_groups(cache, db, sec_bars)
     bars = [dict(bar=i, start=db[i], end=db[i + 1], vox=round(vox[i], 3)) for i in range(len(db) - 1)]
     return dict(song=str(song), duration=dur, bpm=a1["bpm"], beats=a1["beats"], beat_positions=a1["beat_positions"],
-                attacks=_attacks(song, a1["beats"]), downbeats=db, bars=bars,
+                attacks=_attacks(song, a1["beats"], cache), downbeats=db, bars=bars,
                 sections=sections, phrases=phrases, cache=str(cache))
 
 
-def _attacks(song: Path, beats):
+def _attacks(song: Path, beats, cache: Path):
     """拍ごとに、実際に音が大きくなり始める瞬間（音の立ち上がり）の時刻を返す.
 
     拍の検出値は音のピークと立ち上がりの間に来る。映像の切り替えは立ち上がりに合わせると気持ちよく感じる
-    ので、拍の前後 60ms にある立ち上がりへ寄せる（見つからなければ拍のまま）。
+    ので、拍の前後 60ms にある立ち上がりへ寄せる（見つからなければ拍のまま）。立ち上がりは分離したドラム
+    から探す（歌や伴奏に引っ張られず、キックやスネアの位置を拾える。全部の音からより多くの拍で見つかる）。
     """
     import librosa
     import numpy as np
 
-    y = _load(song, 22050)
+    drums = cache / "demix" / "htdemucs" / "track" / "drums.wav"
+    y = _load(drums if drums.exists() else song, 22050)
     hop = 64  # 約 3ms
     env = librosa.onset.onset_strength(y=y, sr=22050, hop_length=hop)
     peaks = librosa.onset.onset_detect(onset_envelope=env, sr=22050, hop_length=hop, units="frames")
@@ -356,9 +358,64 @@ def _markers_edl(frames, fps, title, start_tc="01:00:00:00", src_offset=0.0, col
     return "\n".join(lines)
 
 
+RESOLVE_MODULES = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules"
+RESOLVE_TAG = "song-sections"
+
+
+def _resolve_markers(song: Path, data, every, align, lead, color="Mint"):
+    """Resolve の今のタイムラインで、この曲のクリップの上に切り替え点のマーカーを打つ.
+
+    タイムライン上のフレーム = クリップの頭 + 曲のフレーム − クリップの左のトリム。曲のファイルの時間軸で解析して
+    いるので、頭の無音やトリムはこの式で吸収される。前に打ったこのツールのマーカーは消してから打ち直す。
+    """
+    sys.path.append(os.environ.get("RESOLVE_SCRIPT_API", "").rstrip("/") + "/Modules" if os.environ.get(
+        "RESOLVE_SCRIPT_API") else RESOLVE_MODULES)
+    try:
+        import DaVinciResolveScript as dvr
+    except ImportError:
+        raise RuntimeError("DaVinci Resolve のスクリプト用モジュールが見つかりません（Resolve Studio が必要）")
+    resolve = dvr.scriptapp("Resolve")
+    if resolve is None:
+        raise RuntimeError("Resolve に繋がりません。Resolve を起動し、環境設定 → システム → 一般 →「外部スクリプトに使用」を"
+                           "「ローカル」にしてください")
+    tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
+    if tl is None:
+        raise RuntimeError("Resolve でタイムラインが開かれていません")
+    fps = float(tl.GetSetting("timelineFrameRate"))
+    fps = {23.976: 24000 / 1001, 29.97: 30000 / 1001, 59.94: 60000 / 1001}.get(round(fps, 3), fps)
+    frames = _cut_points(data, every, align, lead, fps)
+    items = []
+    for t in range(1, tl.GetTrackCount("audio") + 1):
+        for it in tl.GetItemListInTrack("audio", t) or []:
+            mp = it.GetMediaPoolItem()
+            if mp and Path(mp.GetClipProperty("File Path") or "").resolve() == song:
+                items.append(it)
+    if not items:
+        raise RuntimeError(f"今のタイムライン「{tl.GetName()}」の音声トラックに {song.name} のクリップがありません")
+    tl.DeleteMarkerByCustomData(RESOLVE_TAG)
+    t0 = tl.GetStartFrame()
+    n = 0
+    for it in items:
+        start, end, left = it.GetStart(), it.GetEnd(), it.GetLeftOffset()
+        for f in frames:
+            tf = start + f - left
+            if start <= tf < end and tl.AddMarker(tf - t0, color, f"切り替え {n + 1}",
+                                                  f"{every} / {align} / 前倒し {lead:g}f", 1, RESOLVE_TAG):
+                n += 1
+    return dict(timeline=tl.GetName(), clips=len(items), markers=n, fps=round(fps, 3))
+
+
 def beats_cmd(args):
     song = Path(args.song).resolve()
     data = analysis_data(song)
+    if args.resolve:
+        try:
+            r = _resolve_markers(song, data, args.every, args.align, args.lead, args.color)
+        except RuntimeError as e:
+            sys.exit(str(e))
+        print(f"Resolve のタイムライン「{r['timeline']}」の {r['clips']} クリップに {r['markers']} 個のマーカーを打ちました"
+              f"（{r['fps']}fps。前に打ったこのツールのマーカーは消しました）")
+        return
     fps = args.fps
     frames = _cut_points(data, args.every, args.align, args.lead, fps)
     od = Path(args.out).resolve() if args.out else _default_dir(song)
@@ -497,7 +554,8 @@ code{background:rgba(127,127,127,.12);padding:1px 5px;border-radius:4px}
 <div class="row">前倒し <input type="number" id="bLead" value="1" step="1" min="-6" max="12"> フレーム
 fps <select id="bFps"><option value="23.976" selected>23.976</option><option value="24">24</option><option value="25">25</option><option value="29.97">29.97</option><option value="30">30</option><option value="50">50</option><option value="59.94">59.94</option><option value="60">60</option></select></div>
 <div class="row">曲を置いた位置 <input type="text" id="bStart" value="01:00:00:00" style="min-width:110px;width:110px"> 曲の <input type="number" id="bOff" value="0" step="0.01" style="width:70px"> 秒目から再生</div>
-<div class="row"><button id="bEdl">マーカーを書き出す（EDL）</button><button id="bCsv">CSV</button><span class="hint" id="bCount"></span></div>
+<div class="row"><button id="bRes" hidden title="起動中の Resolve の今のタイムラインで、この曲のクリップの上に打つ（位置・トリム・fps はタイムラインから取る）">Resolve に直接打つ</button><button id="bEdl">マーカーを書き出す（EDL）</button><button id="bCsv">CSV</button><span class="hint" id="bCount"></span></div>
+<div class="hint" id="bMsg"></div>
 </div><div>
 <div style="display:flex;gap:14px;align-items:center"><div id="flash" style="width:192px;height:108px;border-radius:8px;background:#1e3a8a;display:flex;align-items:center;justify-content:center;color:#fff;font-size:28px;font-variant-numeric:tabular-nums">A</div>
 <div><div class="row">音の遅れの補正 <input type="number" id="bLat" value="0" step="10" style="width:70px"> ms</div>
@@ -600,6 +658,7 @@ try{const ac=new (window.AudioContext||window.webkitAudioContext)();const l=(ac.
 function flashTick(){if(!CUTT.length)return;const t=au.currentTime-(+$('bLat').value||0)/1000;let lo=0,hi=CUTT.length;while(lo<hi){const m=(lo+hi)>>1;if(CUTT[m]<=t)lo=m+1;else hi=m}const f=$('flash');const k=lo;const on=k%2===1;f.style.background=on?'#b45309':'#1e3a8a';f.textContent=on?'B':'A'}
 refreshCuts();
 if(!D.attacks)$('beatp').hidden=true;
+if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('/api/resolve',{method:'POST',body:JSON.stringify({every:$('bEvery').value,align:$('bAlign').value,lead:+$('bLead').value||0})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個打ちました（${r.fps}fps。前に打ったこのツールのマーカーは消した）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
 
 // ---------- 編集とプレビュー（song-sections serve で開いたときだけ） ----------
 const rmRows=[],muRows=[];
@@ -1150,6 +1209,13 @@ def serve(args):
                     self._json(dict(id=pid, url=f"/preview/{pid}.wav", duration=out.shape[1] / cutter.sr,
                                     joins=joins, kept=keep, peaks=_peaks_of(out.mean(0)[::5]), trimmed=trimmed,
                                     name=name))
+                elif self.path == "/api/resolve":
+                    try:
+                        r = _resolve_markers(song, data, body.get("every", "bar"), body.get("align", "attack"),
+                                             float(body.get("lead", 1)))
+                    except RuntimeError as e:
+                        raise ValueError(str(e))
+                    self._json(r)
                 elif self.path == "/api/save":
                     pv = previews[str(body["id"])]
                     name = pv["name"] + ".wav"
@@ -1232,6 +1298,10 @@ def main():
     b.add_argument("--start", default="01:00:00:00", help="曲のクリップを置いたタイムラインの位置（既定 01:00:00:00）")
     b.add_argument("--offset", type=float, default=0.0, help="曲の何秒目からクリップを再生しているか（既定 0）")
     b.add_argument("-o", "--out", help="書き出す先（既定: 曲のフォルダの analysis/）")
+    b.add_argument("--resolve", action="store_true",
+                   help="EDL を書かず、起動中の Resolve の今のタイムラインで、この曲のクリップの上に直接マーカーを打つ"
+                        "（fps・位置・トリムはタイムラインから取る。Studio が必要）")
+    b.add_argument("--color", default="Mint", help="--resolve で打つマーカーの色（既定 Mint）")
     b.set_defaults(fn=beats_cmd)
     args = p.parse_args()
     args.fn(args)
