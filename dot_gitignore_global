@@ -8,5 +8,8 @@ docs/superpowers/
 # codex hooks
 .codex/hooks.json
 
+# claude worktree
+.claude/worktree/
+
 # codegraph
 .codegraph
