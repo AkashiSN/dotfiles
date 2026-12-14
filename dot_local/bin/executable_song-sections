@@ -1,0 +1,1185 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11,<3.12"
+# dependencies = [
+#   "allin1==1.1.0",
+#   "madmom @ git+https://github.com/CPJKU/madmom",
+#   "torch>=2.4",
+#   "torchaudio>=2.4",
+#   "demucs>=4.0.1",
+#   "librosa>=0.10",
+#   "soundfile>=0.12",
+#   "scipy>=1.11",
+#   "numpy>=1.26",
+# ]
+# ///
+"""曲の構成（イントロ / Aメロ / サビ …）を解析し、指定したセクションを違和感なく削除する.
+
+（引数が曲だけ）  解析して HTML / JSON を書き出し、ローカルのサーバーで画面を開く（analyze + serve）。
+analyze  曲を解析して <出力先>/<曲名>.sections.json と、聴きながら確かめる <曲名>.sections.html を作る。
+           - allin1 で拍・小節の頭・セクション（intro / verse / chorus / bridge …）を推定
+           - Demucs で歌・ドラム・ベース・その他に分離
+           - 4 小節ごとのフレーズを似ているもの同士で同じ文字（a, b, c …）にまとめる
+serve    解析の画面に、セクションの「残す / 消す」の切り替え・プレビュー・保存を付けて開く。
+cut      小節の範囲を指定して削除し、つないだ音声を書き出す。つなぎ目ごとに
+           - 前後の小節の頭どうしで、和音と音色がいちばん似ている組を前後 1 小節から選ぶ
+           - 伴奏（元の音 − 歌）は小節の頭の直前で短くクロスフェードする
+           - 歌（BS-RoFormer で分離）は、前側を小節の頭までの声の途切れ目か言葉の切れ目で止め、
+             後ろ側を声の途切れ目から入れる（消した部分の言葉を残さず、次のフレーズの食い込みは残す）
+           - つなぎ目の前後だけ分離音源を合成し、それ以外は元の音をそのまま使う
+           - 前後の無音を削る。--mute で指定した小節の楽器を消せる
+         書き出しの名前には設定を全部入れる（名前から同じ物を作り直せる）。
+
+例:
+  song-sections song.flac                                     # 解析 → 画面を開く
+  song-sections cut song.flac --remove 8-16 --remove 48-56   # → analysis/song_削除8-16_48-56.wav
+    （小節番号は analyze の HTML / JSON の bar。範囲は「始まり-終わり」で終わりは含まない）
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import sys
+import types
+from pathlib import Path
+
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "song-sections"
+
+
+# --------------------------------------------------------------------------------------
+# allin1 は NATTEN 0.15 の関数 API を使うが、NATTEN は macOS でビルドできず新しい版には
+# その API が無い。同じ計算（近傍アテンション）を PyTorch だけで書いたものを差し込む。
+# --------------------------------------------------------------------------------------
+def _install_natten_shim():
+    import torch
+
+    def idx(n, k, dev):
+        start = (torch.arange(n, device=dev) - k // 2).clamp(0, n - k)
+        return start[:, None] + torch.arange(k, device=dev)
+
+    def groups(length, d, dev):
+        return [torch.arange(g, length, d, device=dev) for g in range(d)]
+
+    def qk1(q, k, rpb, K, dil):
+        B, h, L, D = q.shape
+        out = q.new_empty(B, h, L, K)
+        for pos in groups(L, dil, q.device):
+            n = len(pos)
+            ix = idx(n, K, q.device)
+            a = (q[:, :, pos].unsqueeze(3) * k[:, :, pos][:, :, ix]).sum(-1)
+            rel = ix - torch.arange(n, device=q.device)[:, None] + K - 1
+            out[:, :, pos] = a + rpb[:, rel].unsqueeze(0)
+        return out
+
+    def av1(attn, v, K, dil):
+        B, h, L, D = v.shape
+        out = v.new_empty(B, h, L, D)
+        for pos in groups(L, dil, v.device):
+            ix = idx(len(pos), K, v.device)
+            out[:, :, pos] = (attn[:, :, pos].unsqueeze(-1) * v[:, :, pos][:, :, ix]).sum(3)
+        return out
+
+    def qk2(q, k, rpb, K, dil):
+        B, h, H, W, D = q.shape
+        out = q.new_empty(B, h, H, W, K * K)
+        for pr in groups(H, dil, q.device):
+            for pc in groups(W, dil, q.device):
+                n, m = len(pr), len(pc)
+                ir, ic = idx(n, K, q.device), idx(m, K, q.device)
+                qg = q[:, :, pr][:, :, :, pc]
+                kk = k[:, :, pr][:, :, :, pc][:, :, ir][:, :, :, :, ic].permute(0, 1, 2, 4, 3, 5, 6)
+                a = (qg[:, :, :, :, None, None] * kk).sum(-1)
+                rr = ir - torch.arange(n, device=q.device)[:, None] + K - 1
+                rc = ic - torch.arange(m, device=q.device)[:, None] + K - 1
+                a = a + rpb[:, rr[:, None, :, None], rc[None, :, None, :]].unsqueeze(0)
+                sub = out[:, :, pr]
+                sub[:, :, :, pc] = a.reshape(B, h, n, m, K * K)
+                out[:, :, pr] = sub
+        return out
+
+    def av2(attn, v, K, dil):
+        B, h, H, W, D = v.shape
+        out = v.new_empty(B, h, H, W, D)
+        for pr in groups(H, dil, v.device):
+            for pc in groups(W, dil, v.device):
+                n, m = len(pr), len(pc)
+                ir, ic = idx(n, K, v.device), idx(m, K, v.device)
+                vv = v[:, :, pr][:, :, :, pc][:, :, ir][:, :, :, :, ic].permute(0, 1, 2, 4, 3, 5, 6)
+                ag = attn[:, :, pr][:, :, :, pc].reshape(B, h, n, m, K, K)
+                sub = out[:, :, pr]
+                sub[:, :, :, pc] = (ag.unsqueeze(-1) * vv).sum((4, 5))
+                out[:, :, pr] = sub
+        return out
+
+    mod = types.ModuleType("natten")
+    fn = types.ModuleType("natten.functional")
+    fn.natten1dqkrpb, fn.natten1dav, fn.natten2dqkrpb, fn.natten2dav = qk1, av1, qk2, av2
+    mod.functional = fn
+    sys.modules["natten"] = mod
+    sys.modules["natten.functional"] = fn
+
+
+STEMS = ("vocals", "drums", "bass", "other")
+STEMS6 = ("guitar", "piano")  # htdemucs_6s でだけ分けられる楽器（--mute で使うときに分離する）
+
+
+def _cache_dir(song: Path) -> Path:
+    h = hashlib.sha1()
+    with open(song, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    d = CACHE / h.hexdigest()[:16]
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _wav(song: Path, cache: Path) -> Path:
+    """allin1 / demucs は名前で成果物を探すので、ASCII 名の wav にして渡す."""
+    w = cache / "track.wav"
+    if not w.exists():
+        import subprocess
+
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(song), "-ar", "44100", str(w)], check=True)
+    return w
+
+
+def _device():
+    import torch
+
+    return "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+
+
+ROFORMER = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+
+
+def roformer_vocals(song: Path, cache: Path) -> Path:
+    """BS-RoFormer で歌だけを分離する（Demucs より歌が太く、楽器の混ざりが少ない）.
+
+    audio-separator は allin1 / Demucs と依存がぶつかりうるので、uv で別の環境を作って動かす。
+    """
+    out = cache / "roformer" / "vocals.wav"
+    if out.exists():
+        return out
+    import glob
+    import subprocess
+
+    print("BS-RoFormer で歌を分離しています…", file=sys.stderr)
+    d = cache / "roformer"
+    d.mkdir(exist_ok=True)
+    subprocess.run(["uv", "run", "-q", "--python", "3.11", "--with", "audio-separator[cpu]>=0.30", "audio-separator",
+                    str(_wav(song, cache)), "--model_filename", ROFORMER, "--model_file_dir", str(CACHE / "models"),
+                    "--output_dir", str(d), "--output_format", "WAV", "--single_stem", "Vocals"], check=True)
+    Path(glob.glob(str(d / "*Vocals*.wav"))[0]).rename(out)
+    return out
+
+
+def run_allin1(song: Path):
+    cache = _cache_dir(song)
+    out = cache / "allin1.json"
+    if out.exists():
+        return cache, json.loads(out.read_text())
+    _install_natten_shim()
+    import subprocess
+
+    import allin1
+
+    wav = _wav(song, cache)
+    stem_dir = cache / "demix" / "htdemucs" / "track"
+    if not all((stem_dir / f"{s}.wav").exists() for s in STEMS):
+        print("Demucs で音源を分離しています…", file=sys.stderr)
+        subprocess.run([sys.executable, "-m", "demucs", "-n", "htdemucs", "-d", _device(), "-o", str(cache / "demix"),
+                        str(wav)], check=True)
+    print("allin1 で構成を解析しています…", file=sys.stderr)
+    # 解析モデルは MPS の一部演算に未対応なので CPU で動かす（1 曲 1 分ほど）
+    r = allin1.analyze(str(wav), device="cpu", demix_dir=str(cache / "demix"), spec_dir=str(cache / "spec"),
+                       keep_byproducts=True, multiprocess=False)
+    data = dict(bpm=r.bpm, beats=r.beats, downbeats=r.downbeats, beat_positions=r.beat_positions,
+                segments=[dict(start=s.start, end=s.end, label=s.label) for s in r.segments])
+    out.write_text(json.dumps(data))
+    return cache, data
+
+
+def _load(path: Path, sr: int, mono=True):
+    import librosa
+
+    y, _ = librosa.load(str(path), sr=sr, mono=mono)
+    return y
+
+
+def phrase_groups(cache: Path, downbeats, section_bars, n_bars_per_phrase=4):
+    """小節ごとの和音の動き（歌と伴奏）で、似ているフレーズに同じ文字を付ける."""
+    import librosa
+    import numpy as np
+    from scipy.cluster.hierarchy import fcluster, linkage
+
+    sr, hop = 22050, 512
+    stem_dir = cache / "demix" / "htdemucs" / "track"
+    v = _load(stem_dir / "vocals.wav", sr)
+    acc = _load(stem_dir / "other.wav", sr) + _load(stem_dir / "bass.wav", sr)
+    fr = librosa.time_to_frames(np.asarray(downbeats), sr=sr, hop_length=hop)
+    sub = np.sort(np.r_[fr, (fr[:-1] + fr[1:]) // 2, (3 * fr[:-1] + fr[1:]) // 4, (fr[:-1] + 3 * fr[1:]) // 4])
+    nb = len(fr) - 1
+
+    def feat(y):
+        X = librosa.util.sync(librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop), sub, aggregate=np.mean)
+        return np.stack([X[:, 1 + 4 * i: 5 + 4 * i].T.ravel() for i in range(nb)])
+
+    vr = librosa.feature.rms(y=v, hop_length=hop)[0]
+    vox = np.array([vr[fr[i]:fr[i + 1]].mean() for i in range(nb)])
+    vox = vox / (vox.max() + 1e-9)
+    F = np.hstack([feat(v) * (vox[:, None] > 0.15), 0.7 * feat(acc)])
+    F = F - F.mean(1, keepdims=True)
+    F /= np.linalg.norm(F, axis=1, keepdims=True) + 1e-9
+    # セクションの頭から 4 小節ずつ区切る（イントロが 6 小節のような曲でもフレーズの頭がずれない）
+    spans = []
+    for b0, b1 in section_bars:
+        for s in range(b0, b1, n_bars_per_phrase):
+            spans.append((s, min(s + n_bars_per_phrase, b1)))
+    starts = [a for a, _ in spans]
+    blocks = [F[a:b].ravel() for a, b in spans]
+    L = max(len(b) for b in blocks)
+    B = np.stack([np.pad(b, (0, L - len(b))) for b in blocks])
+    lab = fcluster(linkage(B, "average", metric="cosine"), t=0.45, criterion="distance") if len(B) > 1 else [1]
+    names: dict[int, str] = {}
+    phrases = []
+    for (a, b), l in zip(spans, lab):
+        names.setdefault(int(l), "abcdefghijklmnopqrstuvwxyz"[len(names) % 26])
+        phrases.append(dict(bar0=a, bar1=b, group=names[int(l)]))
+    return phrases, vox.tolist()
+
+
+def analysis_data(song: Path):
+    import numpy as np
+    import soundfile as sf
+
+    cache, a1 = run_allin1(song)
+    db = list(a1["downbeats"])
+    dur = sf.info(str(song)).duration
+    if db[-1] < dur - 0.5:
+        db.append(dur)
+    beat = 60.0 / a1["bpm"]
+
+    def bar_of(t):
+        """t 以降で最初の小節の頭。歌の食い込み（アウフタクト）で拍の途中から始まるセクションは次の小節に属する."""
+        return int(np.searchsorted(db, t - 0.25 * beat))
+
+    sections = []
+    for i, s in enumerate(a1["segments"]):
+        b0, b1 = bar_of(s["start"]), min(bar_of(s["end"]), len(db) - 1)
+        sections.append(dict(index=i, label=s["label"], start=s["start"], end=s["end"], bar0=b0, bar1=b1,
+                             pickup=round(max(db[b0] - s["start"], 0), 3) if b0 < len(db) else 0))
+    sec_bars = [(s["bar0"], s["bar1"]) for s in sections if s["bar1"] > s["bar0"]]
+    phrases, vox = phrase_groups(cache, db, sec_bars)
+    bars = [dict(bar=i, start=db[i], end=db[i + 1], vox=round(vox[i], 3)) for i in range(len(db) - 1)]
+    return dict(song=str(song), duration=dur, bpm=a1["bpm"], beats=a1["beats"], beat_positions=a1["beat_positions"],
+                attacks=_attacks(song, a1["beats"], cache), downbeats=db, bars=bars,
+                sections=sections, phrases=phrases, cache=str(cache))
+
+
+def _attacks(song: Path, beats, cache: Path):
+    """拍ごとに、実際に音が大きくなり始める瞬間（音の立ち上がり）の時刻を返す.
+
+    拍の検出値は音のピークと立ち上がりの間に来る。映像の切り替えは立ち上がりに合わせると気持ちよく感じる
+    ので、拍の前後 60ms にある立ち上がりへ寄せる（見つからなければ拍のまま）。立ち上がりは分離したドラム
+    から探す（歌や伴奏に引っ張られず、キックやスネアの位置を拾える。全部の音からより多くの拍で見つかる）。
+    """
+    import librosa
+    import numpy as np
+
+    drums = cache / "demix" / "htdemucs" / "track" / "drums.wav"
+    y = _load(drums if drums.exists() else song, 22050)
+    hop = 64  # 約 3ms
+    env = librosa.onset.onset_strength(y=y, sr=22050, hop_length=hop)
+    peaks = librosa.onset.onset_detect(onset_envelope=env, sr=22050, hop_length=hop, units="frames")
+    starts = librosa.frames_to_time(librosa.onset.onset_backtrack(peaks, env), sr=22050, hop_length=hop)
+    out = []
+    for t in beats:
+        if len(starts):
+            i = int(np.argmin(np.abs(starts - t)))
+            out.append(round(float(starts[i]), 4) if abs(starts[i] - t) <= 0.06 else round(float(t), 4))
+        else:
+            out.append(round(float(t), 4))
+    return out
+
+
+def _cut_points(data, every="bar", align="attack", lead=1, fps=24000 / 1001):
+    """映像の切り替え点（曲の頭からのフレーム番号）.
+
+    every: beat（拍ごと）/ bar（小節の頭）/ 2bar / 4bar。align: attack（音の立ち上がり）/ beat（検出した拍）。
+    lead フレーム前倒しし、フレームへは切り捨てる（映像の切り替えが音より後ろにならない）。
+    """
+    import math
+
+    beats, pos_, att = data["beats"], data["beat_positions"], data["attacks"]
+    idx = list(range(len(beats)))
+    if every != "beat":
+        n = {"bar": 1, "2bar": 2, "4bar": 4}[every]
+        heads = [i for i in idx if pos_[i] == 1]
+        idx = heads[::n]
+    out = []
+    for i in idx:
+        t = (att[i] if align == "attack" else beats[i]) - lead / fps
+        f = math.floor(t * fps + 1e-6)
+        if f >= 0:
+            out.append(f)
+    return sorted(set(out))
+
+
+def _tc(frame, fps):
+    n = round(fps)
+    return f"{frame // (3600 * n):02d}:{frame // (60 * n) % 60:02d}:{frame // n % 60:02d}:{frame % n:02d}"
+
+
+def _parse_tc(tc, fps):
+    n = round(fps)
+    h, m, sec, f = (int(x) for x in tc.replace(";", ":").split(":"))
+    return ((h * 60 + m) * 60 + sec) * n + f
+
+
+def _markers_edl(frames, fps, title, start_tc="01:00:00:00", src_offset=0.0, color="ResolveColorBlue"):
+    """Resolve の「タイムラインマーカーを EDL から読み込む」で読める EDL.
+
+    start_tc は曲のクリップを置いたタイムラインの位置、src_offset は曲の何秒目からそのクリップを再生しているか。
+    """
+    base = _parse_tc(start_tc, fps) - round(src_offset * fps)
+    lines = [f"TITLE: {title}", "FCM: NON-DROP FRAME", ""]
+    k = 0
+    for f in frames:
+        t = base + f
+        if t < _parse_tc(start_tc, fps):
+            continue
+        k += 1
+        a, b = _tc(t, fps), _tc(t + 1, fps)
+        lines += [f"{k:03d}  001      V     C        {a} {b} {a} {b}  ", f" |C:{color} |M:切り替え {k} |D:1", ""]
+    return "\n".join(lines)
+
+
+RESOLVE_MODULES = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules"
+RESOLVE_TAG = "song-sections"
+
+
+def _resolve_markers(song: Path, data, every, align, lead, color="Mint"):
+    """Resolve の今のタイムラインで、この曲のクリップに切り替え点のクリップマーカーを打つ.
+
+    クリップマーカーの位置はメディア（曲のファイル）の頭から数えたフレームで、クリップを動かしても頭をトリム
+    しても音の同じ所に付いてくる。曲のファイルの時間軸で解析しているので、曲のフレームをそのまま渡せばよい
+    （頭の無音やトリムも関係ない）。曲全体の切り替え点を打つので、後でクリップを伸ばしても出てくる。
+    マーカーには曲ごとの印（customData）を付け、打ち直すときは同じ曲のマーカーだけ消す。以前の版が打った
+    タイムラインマーカー（同じ曲の印、または曲を区別しない印でこの曲のクリップの範囲にあるもの）も片付ける。
+    """
+    sys.path.append(os.environ.get("RESOLVE_SCRIPT_API", "").rstrip("/") + "/Modules" if os.environ.get(
+        "RESOLVE_SCRIPT_API") else RESOLVE_MODULES)
+    try:
+        import DaVinciResolveScript as dvr
+    except ImportError:
+        raise RuntimeError("DaVinci Resolve のスクリプト用モジュールが見つかりません（Resolve Studio が必要）")
+    resolve = dvr.scriptapp("Resolve")
+    if resolve is None:
+        raise RuntimeError("Resolve に繋がりません。Resolve を起動し、環境設定 → システム → 一般 →「外部スクリプトに使用」を"
+                           "「ローカル」にしてください")
+    tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
+    if tl is None:
+        raise RuntimeError("Resolve でタイムラインが開かれていません")
+    fps = float(tl.GetSetting("timelineFrameRate"))
+    fps = {23.976: 24000 / 1001, 29.97: 30000 / 1001, 59.94: 60000 / 1001}.get(round(fps, 3), fps)
+    frames = _cut_points(data, every, align, lead, fps)
+    items = []
+    for t in range(1, tl.GetTrackCount("audio") + 1):
+        for it in tl.GetItemListInTrack("audio", t) or []:
+            mp = it.GetMediaPoolItem()
+            if mp and Path(mp.GetClipProperty("File Path") or "").resolve() == song:
+                items.append(it)
+    if not items:
+        raise RuntimeError(f"今のタイムライン「{tl.GetName()}」の音声トラックに {song.name} のクリップがありません")
+    tag = f"{RESOLVE_TAG}:{song.name}:{hashlib.sha1(str(song).encode()).hexdigest()[:8]}"
+
+    def mine(cd):
+        return cd in (tag, RESOLVE_TAG)
+
+    # 以前の版が打ったタイムラインマーカーを片付ける
+    t0 = tl.GetStartFrame()
+    spans = [(it.GetStart(), it.GetEnd()) for it in items]
+    removed = 0
+    for fid, m in list((tl.GetMarkers() or {}).items()):
+        cd = m.get("customData", "")
+        if cd == tag or (cd == RESOLVE_TAG and any(a <= fid + t0 < b for a, b in spans)):
+            removed += bool(tl.DeleteMarkerAtFrame(fid))
+    n = 0
+    for it in items:
+        # Resolve の DeleteMarkerByCustomData は 1 回に 1 個しか消さないので、1 個ずつ消す
+        for fid, m in list((it.GetMarkers() or {}).items()):
+            if mine(m.get("customData", "")):
+                removed += bool(it.DeleteMarkerAtFrame(fid))
+        for k, f in enumerate(frames, 1):
+            if it.AddMarker(f, color, f"{song.stem} 切り替え {k}", f"{every} / {align} / 前倒し {lead:g}f", 1, tag):
+                n += 1
+    return dict(timeline=tl.GetName(), clips=len(items), markers=n, removed=removed, fps=round(fps, 3))
+
+
+def beats_cmd(args):
+    song = Path(args.song).resolve()
+    data = analysis_data(song)
+    if args.resolve:
+        try:
+            r = _resolve_markers(song, data, args.every, args.align, args.lead, args.color)
+        except RuntimeError as e:
+            sys.exit(str(e))
+        print(f"Resolve のタイムライン「{r['timeline']}」の {r['clips']} クリップに、クリップマーカーを計 {r['markers']} 個打ちました"
+              f"（{r['fps']}fps。クリップを動かしても付いてくる。この曲の前のマーカー {r['removed']} 個は消しました。"
+              f"ほかの曲のマーカーは残っています）")
+        return
+    fps = args.fps
+    frames = _cut_points(data, args.every, args.align, args.lead, fps)
+    od = Path(args.out).resolve() if args.out else _default_dir(song)
+    od.mkdir(parents=True, exist_ok=True)
+    name = f"{song.stem}_切り替え点_{args.every}_{args.align}_前倒し{args.lead:g}f_{fps:g}fps"
+    if args.start != "01:00:00:00" or args.offset:
+        name += f"_{args.start.replace(':', '')}から_曲{args.offset:g}秒から"
+    edl = od / f"{name}.edl"
+    edl.write_text(_markers_edl(frames, fps, name, args.start, args.offset), encoding="utf-8")
+    csv = od / f"{name}.csv"
+    with open(csv, "w", encoding="utf-8") as f:
+        f.write("曲のフレーム,曲の秒,タイムコード\n")
+        base = _parse_tc(args.start, fps) - round(args.offset * fps)
+        for fr in frames:
+            f.write(f"{fr},{fr / fps:.3f},{_tc(base + fr, fps)}\n")
+    print(f"{len(frames)} 点 → {edl}")
+    print(f"        {csv}")
+    print("Resolve: メディアプールでタイムラインを右クリック →「タイムライン」→「読み込み」→「タイムラインマーカー（EDL から）」")
+
+
+def analyze(args):
+    song = Path(args.song).resolve()
+    out = analysis_data(song)
+    od = Path(args.out).resolve() if args.out else _default_dir(song)
+    od.mkdir(parents=True, exist_ok=True)
+    stem = song.stem
+    (od / f"{stem}.sections.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
+    _write_html(od / f"{stem}.sections.html", out, song)
+    for s in out["sections"]:
+        print(f"[{s['index']:2d}] bar {s['bar0']:3d}-{s['bar1']:3d}  {s['start']:7.2f}-{s['end']:7.2f}s  {s['label']}")
+    print("phrases: " + " ".join(f"{p['bar0']}:{p['group']}" for p in out["phrases"]))
+    print(f"→ {od / (stem + '.sections.html')}")
+    if args.cmd == "analyze":
+        print(f"  削除してつなぐ所を画面で試すなら: song-sections {args.song}")
+
+
+def _peaks_of(x, n=1600):
+    import numpy as np
+
+    seg = np.array_split(np.abs(x), n)
+    p = np.array([s.max() if len(s) else 0 for s in seg])
+    return (p / (p.max() + 1e-9)).round(3).tolist()
+
+
+def _peaks(song: Path, n=8000):
+    return _peaks_of(_load(song, 8000), n)
+
+
+# 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/song-sections/page.html に置く。
+# __TITLE__ と __DATA__ を曲名と解析結果に置き換えて使う
+PAGE = Path(__file__).resolve().parent.parent / "libexec" / "song-sections" / "page.html"
+
+
+def _page(data, song: Path, src: str, server=False):
+    payload = dict(data)
+    payload["peaks"] = _peaks(song)
+    payload["src"] = src
+    payload["server"] = server
+    payload["name"] = song.stem
+    return PAGE.read_text(encoding="utf-8").replace("__TITLE__", html.escape(song.stem)).replace(
+        "__DATA__", json.dumps(payload, ensure_ascii=False).replace("</", "<\\/"))
+
+
+def _write_html(path: Path, data, song: Path):
+    path.write_text(_page(data, song, os.path.relpath(song, path.parent)), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------------------
+# cut
+# --------------------------------------------------------------------------------------
+def _parse_ranges(specs):
+    out = []
+    for s in specs:
+        a, b = s.split("-")
+        a, b = float(a), float(b)
+        if not a < b:
+            raise ValueError(f"範囲の始まりが終わりより後ろです: {s}")
+        out.append((a, b))
+    out.sort()
+    for (a0, b0), (a1, b1) in zip(out, out[1:]):
+        if a1 < b0:
+            raise ValueError(f"範囲が重なっています: {a0:g}-{b0:g} と {a1:g}-{b1:g}")
+    # 接している範囲（8-12 と 12-16）は 1 つの範囲にする
+    merged = []
+    for a, b in out:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _mmss(t):
+    return f"{int(t // 60)}:{t % 60:04.1f}"
+
+
+class Cutter:
+    """曲・歌の分離結果・特徴量を読み込んでおき、削除範囲を変えながら何度でもつなぎ直す."""
+
+    def __init__(self, song: Path):
+        import librosa
+        import numpy as np
+        import soundfile as sf
+
+        self.song = song
+        self.cache, a1 = run_allin1(song)
+        y, sr = sf.read(str(song), always_2d=True)
+        self.y = y.T.astype(np.float64)  # (ch, n)
+        self.sr = sr
+        self.voc = self.read_stem(roformer_vocals(song, self.cache))
+        db = list(a1["downbeats"])
+        self.dur = self.y.shape[1] / sr
+        if db[-1] < self.dur - 0.5:
+            db.append(self.dur)
+        self.db = db
+        self.beat = 60.0 / a1["bpm"]
+        self._parts = {}
+
+        # 和音と音色の特徴（つなぐ 2 点の前後が似ているかを測る）
+        self.hop = 512
+        mono = librosa.resample(self.y.mean(0), orig_sr=sr, target_sr=22050)
+        self.C = librosa.feature.chroma_cqt(y=mono, sr=22050, hop_length=self.hop)
+        M = librosa.feature.mfcc(y=mono, sr=22050, hop_length=self.hop, n_mfcc=20)
+        self.Mz = (M - M.mean(1, keepdims=True)) / (M.std(1, keepdims=True) + 1e-9)
+        # 歌の音量の包絡（声の途切れ目・言葉の切れ目を探す）
+        self.vr = librosa.feature.rms(y=librosa.resample(self.voc.mean(0), orig_sr=sr, target_sr=22050),
+                                      frame_length=1024, hop_length=128)[0]
+        self.vref = np.percentile(self.vr, 95) + 1e-9
+        # 曲の中で普通に出てくる、隣り合うサンプルの差の大きさ（打撃音の立ち上がりなど）
+        self.jump_p9999 = float(np.percentile(np.abs(np.diff(self.y.mean(0))), 99.99))
+
+    def read_stem(self, path):
+        import librosa
+        import numpy as np
+        import soundfile as sf
+
+        x, ssr = sf.read(str(path), always_2d=True)
+        x = x.T
+        if ssr != self.sr:
+            x = librosa.resample(x, orig_sr=ssr, target_sr=self.sr)
+        if x.shape[0] != self.y.shape[0]:
+            x = np.repeat(x.mean(0, keepdims=True), self.y.shape[0], 0)
+        return np.pad(x, ((0, 0), (0, max(0, self.y.shape[1] - x.shape[1]))))[:, : self.y.shape[1]]
+
+    def pos(self, b):
+        """小節番号（40.5 = 40 小節の真ん中 = 3 拍目の頭）を秒にする."""
+        import numpy as np
+
+        db = self.db
+        i = int(np.floor(b))
+        if i >= len(db) - 1:
+            return db[-1]
+        return db[i] + (b - i) * (db[i + 1] - db[i])
+
+    def vox_at(self, t, w=0.06):
+        import librosa
+
+        f0, f1 = librosa.time_to_frames([max(t - w, 0), t + w], sr=22050, hop_length=128)
+        f0 = min(int(f0), len(self.vr) - 1)
+        return float(self.vr[f0:max(int(f1), f0 + 1)].max() / self.vref)
+
+    def parts(self, model, names):
+        if model not in self._parts:
+            dm = self.cache / "demix" / model / "track"
+            if not all((dm / f"{n}.wav").exists() for n in names):
+                import subprocess
+
+                print(f"Demucs（{model}）で音源を分離しています…", file=sys.stderr)
+                subprocess.run([sys.executable, "-m", "demucs", "-n", model, "-d", _device(), "-o",
+                                str(self.cache / "demix"), str(_wav(self.song, self.cache))], check=True)
+            self._parts[model] = {n: self.read_stem(dm / f"{n}.wav") for n in names}
+        return self._parts[model]
+
+    def render(self, remove, mute=(), search=True, xfade_ms=20.0, trim_silence=True):
+        """削除範囲（"8-24" の並び）と楽器を消す指定（"guitar:40-40.5"）から、つないだ音とつなぎ目の情報を返す."""
+        import librosa
+        import numpy as np
+
+        y, voc, sr, db, beat, pos, vox_at = self.y, self.voc, self.sr, self.db, self.beat, self.pos, self.vox_at
+        dur = self.dur
+
+        # 指定した小節で楽器を 1 つ消す（例: ギターソロの頭だけ残して歌の語尾を伸ばすときにギターを抜く）。
+        # 元の音からその楽器を引くと分離の誤差が残るので、その区間はほかの楽器の分離結果を足し合わせて作る
+        for spec in mute or []:
+            name, rng = spec.split(":")
+            b0, b1 = (float(x) for x in rng.split("-"))
+            if name in STEMS:
+                parts = self.parts("htdemucs", STEMS)
+            elif name in STEMS6:
+                parts = self.parts("htdemucs_6s", ("vocals", "drums", "bass", "other") + STEMS6)
+            else:
+                raise ValueError(f"消せる楽器は {', '.join(STEMS + STEMS6)} のどれか: {name}")
+            t0, t1 = pos(b0), pos(b1)
+            # ほかのパートにもその楽器の音がにじんでいるので、その楽器が強い時間・周波数の成分を抑える
+            w0, w1 = max(int((t0 - 0.3) * sr), 0), min(int((t1 + 0.3) * sr), y.shape[1])
+            Gm = np.abs(librosa.stft(parts[name][:, w0:w1], n_fft=2048, hop_length=512)) ** 2
+
+            def suppress(x):
+                X = librosa.stft(x[:, w0:w1], n_fft=2048, hop_length=512)
+                P = np.abs(X) ** 2
+                out = x.copy()
+                out[:, w0:w1] = librosa.istft(X * (P / (P + 2.0 * Gm + 1e-12)), hop_length=512, length=w1 - w0)
+                return out
+
+            # 歌のパートは抑えない（歌と楽器は同じ音域で重なるので、抑えると歌が痩せる。分離した歌には、
+            # 歌っていない所で楽器がほとんど混ざっていないので、そのまま使ってよい）
+            cleaned = {n: (x if n == "vocals" else suppress(x)) for n, x in parts.items() if n != name}
+            rest = sum(cleaned.values())
+            if name != "vocals":
+                # 歌はつなぎ目と同じ BS-RoFormer の分離結果を使う
+                rest = rest - cleaned["vocals"] + voc
+                rest_voc = voc
+            else:
+                rest_voc = np.zeros_like(voc)
+            g = np.zeros(y.shape[1])
+            fade = int(0.03 * sr)
+            i0, i1 = int(round(t0 * sr)), int(round(t1 * sr))
+            g[i0:i1] = 1
+            g[max(i0 - fade, 0):i0] = np.linspace(0, 1, i0 - max(i0 - fade, 0), endpoint=False)
+            g[i1:i1 + fade] = np.linspace(1, 0, len(g[i1:i1 + fade]), endpoint=False)
+            y = y * (1 - g) + rest * g
+            voc = voc * (1 - g) + rest_voc * g
+
+        # 伴奏 = 元の音 − 歌。分離の誤差も伴奏側に入るので、歌 + 伴奏 は元の音と完全に一致する
+        inst = y - voc
+
+        C, Mz, hop = self.C, self.Mz, self.hop
+
+        def ctx(t, sign):
+            """t の直前（sign=-1）または直後（+1）の 2 拍の特徴."""
+            a, b = (t - 2 * beat, t) if sign < 0 else (t, t + 2 * beat)
+            f0, f1 = librosa.time_to_frames([max(a, 0), max(b, 0.05)], sr=22050, hop_length=hop)
+            f1 = max(f1, f0 + 1)
+            c = C[:, f0:f1].mean(1)
+            return np.r_[c / (np.linalg.norm(c) + 1e-9), 0.3 * Mz[:, f0:f1].mean(1) / 20]
+
+        def sim(u, v):
+            return float(u @ v / (np.linalg.norm(u) * np.linalg.norm(v) + 1e-9))
+
+        # 後ろ側の歌を入れる位置の候補: つなぎ目の 2.5 拍前〜2.5 拍後。前は 2 拍前から歌い出すアウフタクト、
+        # 後ろは消す部分の語尾が小節の頭を越えて伸びている分を待てる範囲
+        vcands = np.arange(-2.5 * beat, 2.5 * beat + 1e-9, beat / 8)
+
+        def best_vocal(ta, tb):
+            """前側の歌を止める位置 ra と、後ろ側の歌を入れる位置 rb を選ぶ.
+
+            どちらも声が途切れている瞬間を選ぶ。両側で同時に途切れる瞬間が無いとき（前側は次のフレーズの
+            食い込みが始まり、後ろ側は消す部分の語尾がまだ鳴っている）は ra < rb にし、間は伴奏だけにする。
+            """
+            vB = np.array([vox_at(tb + r) for r in vcands])
+            # 前側の歌は小節の頭までに止める。頭の後の歌（頭で歌い出す言葉や、頭を越えて伸びる音）は消す部分の
+            # 歌として聞こえる。止める位置は声の谷（言葉と言葉の切れ目）を 1/32 拍刻みで探す
+            racs = np.arange(-2.5 * beat, 0.03 + 1e-9, beat / 32)
+            vAs = [vox_at(ta + r, w=0.025) for r in racs]
+            best = None
+            for ra, va in zip(racs, vAs):
+                for k in range(len(vcands)):
+                    rb = vcands[k]
+                    if rb < ra:
+                        continue
+                    c = max(va, vB[k]) + 0.02 * (abs(ra) + abs(rb)) / beat + 0.03 * (rb - ra) / beat
+                    if best is None or c < best[0]:
+                        best = (c, float(ra), float(rb))
+            return best
+
+        # つなぎ目の前後 W 秒は分離音源から合成する（歌の切り替えは最大 2.5 拍前後、そこにフェードが収まる長さ）
+        W = max(3.5 * beat, 1.5)
+        last = len(db) - 1  # 最後の小節の終わり（曲の終わり）
+        ranges = _parse_ranges(remove)
+        # 曲の頭から・曲の終わりまでの削除は、つながずにそこから始める / そこで終える
+        if ranges and ranges[0][0] <= 0 and ranges[0][1] >= last:
+            raise ValueError("残る部分がありません")
+        start, end = 0.0, dur
+        if ranges and ranges[0][0] <= 0:
+            start = pos(ranges.pop(0)[1])
+        if ranges and ranges[-1][1] >= last:
+            end = pos(ranges.pop()[0])
+        if not start < end:
+            raise ValueError("残る部分がありません")
+
+        def fail(a, b):
+            return ValueError(f"範囲 {a:g}-{b:g} はつなげません: 小節は 0〜{last} で、つなぎ目の前後には残す部分が "
+                              f"{W:.1f} 秒ずつ（2 つのつなぎ目の間は {2 * W:.1f} 秒）要ります。範囲を広げて"
+                              "曲の頭・終わりや隣の範囲とまとめるか、間を空けてください")
+
+        # 範囲ごとの候補（前後 1 小節ずらした組）。前後の合成区間が曲の残す部分に収まるものだけ
+        cands = []
+        for a, b in ranges:
+            cs = []
+            for da in (-1, 0, 1) if search else (0,):
+                for dbb in (-1, 0, 1) if search else (0,):
+                    ia, ib = a + da, b + dbb
+                    if not (0 < ia < ib < last):
+                        continue
+                    ta, tb = pos(ia), pos(ib)
+                    if ta - W < start or tb + W > end:
+                        continue
+                    # 「つなぎ目の前 = 本来 tb の前に来る音」「つなぎ目の後 = 本来 ta の後に来る音」が似ているほど自然
+                    sc = sim(ctx(ta, -1), ctx(tb, -1)) + sim(ctx(ta, +1), ctx(tb, +1))
+                    vc = best_vocal(ta, tb)
+                    # 指定どおりの位置を優先し、歌が鳴ったまま切り替わる組は避ける
+                    total = sc - 0.3 * (abs(da) + abs(dbb)) - 0.5 * vc[0]
+                    cs.append((total, sc, ia, ib, vc, ta, tb))
+            if not cs:
+                raise fail(a, b)
+            cands.append(cs)
+
+        # 隣り合うつなぎ目の合成区間が重ならない（間が 2W 以上ある）組み合わせのうち、合計がいちばん良いものを選ぶ。
+        # 前の範囲の候補を先に決めると、次の範囲で詰まることがあるので、全体で選ぶ（範囲ごとに候補は 9 個まで）
+        dp = [[(c[0], None) for c in cands[0]]] if cands else []
+        for i in range(1, len(cands)):
+            row = []
+            for c in cands[i]:
+                prevs = [(dp[i - 1][k][0], k) for k, p in enumerate(cands[i - 1])
+                         if dp[i - 1][k][0] is not None and c[5] - W >= p[6] + W]
+                row.append((max(prevs)[0] + c[0], max(prevs)[1]) if prevs else (None, None))
+            if all(v is None for v, _ in row):
+                raise fail(*ranges[i])
+            dp.append(row)
+        chosen = []
+        if dp:
+            k = max((v, k) for k, (v, _) in enumerate(dp[-1]) if v is not None)[1]
+            for i in range(len(cands) - 1, -1, -1):
+                chosen.append(cands[i][k])
+                k = dp[i][k][1]
+            chosen.reverse()
+        joins = []
+        for _, sc, ia, ib, (vcost, ra, rb), ta, tb in chosen:
+            joins.append(dict(bar_from=ia, bar_to=ib, t_from=ta, t_to=tb, score=round(sc, 3), vocal_out=round(ra, 3),
+                              vocal_in=round(rb, 3), vocal_level=round(vcost, 3)))
+
+        # 出力を組み立てる: 元の音を区間ごとにつなぎ、つなぎ目の前後 W 秒だけ分離音源から合成する
+        keep = []
+        cur = start
+        for j in joins:
+            keep.append((cur, j["t_from"]))
+            cur = j["t_to"]
+        keep.append((cur, end))
+
+        def S(t):
+            return int(round(t * sr))
+
+        xf_inst = int(xfade_ms / 1000 * sr)
+        xf_voc = int(0.04 * sr)
+        xf_mix = int(0.08 * sr)
+
+        def limit(x, ceil=0.98):
+            """つなぎ目で歌と伴奏が別の場所から重なると音圧が元より上がるので、そこだけ抑える."""
+            from scipy.ndimage import maximum_filter1d, uniform_filter1d
+
+            env = maximum_filter1d(np.abs(x).max(0), size=int(0.012 * sr))
+            env = uniform_filter1d(maximum_filter1d(env, size=int(0.03 * sr)), size=int(0.03 * sr))
+            return x * np.minimum(1.0, ceil / np.maximum(env, 1e-9))
+
+        def ramp(n):
+            x = np.linspace(0, 1, n, endpoint=False)
+            return np.sin(0.5 * np.pi * x) ** 2  # sum-to-one fade for correlated (same-song) audio
+
+        out = y[:, S(keep[0][0]): S(keep[0][1])].copy()
+        for j, (k0, k1) in zip(joins, keep[1:]):
+            ta, tb = j["t_from"], j["t_to"]
+            # 合成区間: 出力上で ta-W .. ta+W。前半は A 側（ta の前）、後半は B 側（tb の後）
+            nA = S(W)
+            pre_orig = out[:, -nA:]  # 置き換える前の元の音（A 側）
+            out = out[:, :-nA]
+
+            def seg(arr, t0, t1):
+                return arr[:, S(t0): S(t1)]
+
+            def pair(arr):
+                A = seg(arr, ta - W, ta + W)
+                B = seg(arr, tb - W, tb + W)
+                n = min(A.shape[1], B.shape[1])
+                return A[:, :n], B[:, :n], n
+
+            def switch(arr, r, xf):
+                """arr を出力上 ta+r で A→B に切り替えた 2W 秒の信号."""
+                A, B, n = pair(arr)
+                c = nA + int(round(r * sr))
+                g = np.zeros(n)
+                g[c:] = 1
+                s0 = max(c - xf, 0)
+                g[s0:c] = ramp(c - s0)
+                return A * (1 - g) + B * g
+
+            def switch_gap(arr, ra, rb, xf):
+                """前側を ta+ra で止め、後ろ側を ta+rb から入れる（ra < rb の間は無音）."""
+                A, B, n = pair(arr)
+                ca, cb = nA + int(round(ra * sr)), nA + int(round(rb * sr))
+                gA = np.ones(n)
+                gA[ca + xf:] = 0
+                gA[ca:ca + xf] = 1 - ramp(len(gA[ca:ca + xf]))
+                gB = np.zeros(n)
+                gB[cb:] = 1
+                s0 = max(cb - xf, 0)
+                gB[s0:cb] = ramp(cb - s0)
+                return A * gA + B * gB
+
+            inst_r = -xfade_ms / 1000 * 0.5 - 0.005  # 小節の頭の打撃音の手前で終える
+            mixw = switch(inst, inst_r + xfade_ms / 2000, xf_inst) + switch_gap(voc, j["vocal_out"] - xf_voc / sr,
+                                                                                j["vocal_in"] + xf_voc / sr / 2, xf_voc)
+            postB = seg(y, tb + W, k1)
+            # 元の音 → 合成 → 元の音 の切り替えは、両者がほぼ同じ音なので短いフェードで聞こえない
+            g = np.ones(mixw.shape[1])
+            g[:xf_mix] = ramp(xf_mix)
+            g[-xf_mix:] = 1 - ramp(xf_mix)
+            head = pre_orig[:, :xf_mix] * (1 - g[:xf_mix])
+            tailB = seg(y, tb + W - xf_mix / sr, tb + W)
+            tail = tailB[:, : xf_mix] * (1 - g[-xf_mix:])[: tailB.shape[1]]
+            mixw = limit(mixw) * g
+            mixw[:, :xf_mix] += head
+            mixw[:, -tail.shape[1]:] += tail
+            out = np.concatenate([out, mixw, postB], axis=1)
+
+        # 曲の途中から始める・途中で終えるときは、切れ目にプチッと音が出ないよう短いフェードをかける
+        if start > 0:
+            n = min(int(0.01 * sr), out.shape[1])
+            out[:, :n] *= np.linspace(0, 1, n, endpoint=False)
+        if end < dur:
+            n = min(int(0.05 * sr), out.shape[1])
+            out[:, out.shape[1] - n:] *= np.linspace(1, 0, n)
+
+        peak = np.abs(out).max()
+        if peak > 1.0:
+            out *= 1.0 / peak
+
+        # 前後の無音を削る: -60dBFS を超える最初と最後の音の手前・後ろで切り、短いフェードで切れ目を消す
+        head_cut = tail_cut = 0.0
+        if trim_silence:
+            env = np.abs(out).max(0)
+            loud = np.flatnonzero(env > 10 ** (-60 / 20))
+            if len(loud):
+                i0 = max(int(loud[0]) - int(0.005 * sr), 0)
+                i1 = min(int(loud[-1]) + int(0.05 * sr), out.shape[1])
+                head_cut, tail_cut = i0 / sr, (out.shape[1] - i1) / sr
+                out = out[:, i0:i1].copy()
+                fi, fo = min(int(0.005 * sr), out.shape[1]), min(int(0.05 * sr), out.shape[1])
+                out[:, :fi] *= np.linspace(0, 1, fi)
+                out[:, out.shape[1] - fo:] *= np.linspace(1, 0, fo)
+        self.trimmed = (round(head_cut, 3), round(tail_cut, 3))
+
+        # つなぎ目の前後 0.5 秒で、隣り合うサンプルの差がいちばん大きい所を、元の曲の同じ音の所と比べる。
+        # 元の曲より大きく、しかも曲の中で普通に出てくる差（打撃音の立ち上がりなど）も超えていれば、
+        # つなぎ目で生まれた段差（プチッという音）
+        mo, my = out.mean(0), self.y.mean(0)
+        t_out = 0.0
+
+        def cut_mid_note(t):
+            """歌を切り替える所が、声の途切れ目でも言葉の切れ目（前後 0.15 秒の声の半分以下の谷）でもない."""
+            lv = vox_at(t, w=0.02)
+            around = max(vox_at(t + dt, w=0.02) for dt in np.linspace(-0.15, 0.15, 13))
+            return lv > 0.15 and lv > 0.5 * around
+
+        for j, (k0, k1) in zip(joins, keep):
+            t_out += k1 - k0
+            j["t_out"] = round(t_out - head_cut, 3)
+            i, w = int(round(j["t_out"] * sr)), int(0.5 * sr)
+            d = np.abs(np.diff(mo[max(i - w, 0): i + w]))
+            k = int(np.argmax(d))
+            rel = (k - min(w, i)) / sr
+            src = (j["t_to"] if rel >= 0 else j["t_from"]) + rel
+            si = int(round(src * sr))
+            ref = np.abs(np.diff(my[max(si - 200, 0): si + 200])).max()
+            j["click"] = bool(d[k] > ref * 1.2 + 0.02 and d[k] > self.jump_p9999)
+            j["mid_note"] = bool(cut_mid_note(j["t_from"] + j["vocal_out"]) or cut_mid_note(j["t_to"] + j["vocal_in"]))
+            j["warnings"] = (["歌を音の途中で切り替えている"] if j["mid_note"] else []) + (
+                ["つなぎ目に音の段差がある"] if j["click"] else [])
+        return out, joins, keep
+
+    def write(self, out, dst: Path):
+        import soundfile as sf
+
+        sf.write(str(dst), out.T, self.sr, subtype="PCM_24" if dst.suffix.lower() in (".wav", ".flac") else None)
+
+
+def _join_line(j):
+    return (f"  {_mmss(j['t_out'])}  bar {j['bar_from']:g} → {j['bar_to']:g}（元 {_mmss(j['t_from'])} → "
+            f"{_mmss(j['t_to'])}）  似ている度 {j['score']:.2f} / 2  歌 {j['vocal_out']*1000:+.0f}ms で止めて "
+            f"{j['vocal_in']*1000:+.0f}ms から（声の残り {j['vocal_level']:.2f}）"
+            + ("  ⚠ " + "、".join(j["warnings"]) if j["warnings"] else ""))
+
+
+def cut(args):
+    if not args.remove and not args.trim:
+        sys.exit("--remove を指定してください")
+    c = Cutter(Path(args.song).resolve())
+    try:
+        out, joins, keep = c.render(args.remove, args.mute or [], args.search, args.xfade_ms, args.trim)
+    except ValueError as e:
+        sys.exit(str(e))
+    name = _default_name(c.song.stem, args.remove, args.mute or [], args.search, args.trim, args.xfade_ms) + ".wav"
+    dst = Path(args.output) if args.output else _default_dir(c.song)
+    if dst.is_dir() or not dst.suffix:
+        dst = dst / name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    c.write(out, dst)
+    h, t = c.trimmed
+    print(f"{dst}  {_mmss(out.shape[1] / c.sr)}（元 {_mmss(c.dur)}）" + (f"  前の無音 {h:.2f} 秒・後ろの無音 {t:.2f} 秒を削除" if h or t else ""))
+    for j in joins:
+        print(_join_line(j))
+    if args.report:
+        Path(args.report).write_text(json.dumps(dict(joins=joins, kept=keep), ensure_ascii=False, indent=1))
+
+
+def _default_name(stem, remove, mute=(), search=True, trim=True, xfade_ms=20.0):
+    """書き出すファイル名の既定。作ったときの設定を全部入れ、名前から同じ物を作り直せるようにする.
+
+    曲名_削除8-24_40-56[_guitar40-40.5抜き][_探索なし][_無音残し][_xfade40ms]。範囲が無ければ 曲名_無音削除。
+    既定どおりの設定（探索あり・無音を削る・xfade 20ms）は名前に入れない。
+    """
+    name = f"{stem}_削除" + "_".join(remove) if remove else f"{stem}_無音削除"
+    for m in mute or []:
+        name += "_" + m.replace(":", "") + "抜き"
+    if not search:
+        name += "_探索なし"
+    if not trim:
+        name += "_無音残し"
+    if float(xfade_ms) != 20.0:
+        name += f"_xfade{float(xfade_ms):g}ms"
+    return name
+
+
+def _default_dir(song: Path) -> Path:
+    """解析結果と書き出しの既定の置き場所: 曲と同じフォルダの analysis/."""
+    return song.parent / "analysis"
+
+
+def serve(args):
+    """解析の画面に削除範囲の編集とプレビューを付けて、ローカルの HTTP サーバーで開く."""
+    import shutil
+    import tempfile
+    import threading
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    song = Path(args.song).resolve()
+    outdir = Path(args.out).resolve() if args.out else _default_dir(song)
+    print("解析結果を読み込んでいます…", file=sys.stderr)
+    data = analysis_data(song)
+    cutter = Cutter(song)
+    page = _page(data, song, "/audio/original", server=True).encode()
+    tmp = Path(tempfile.mkdtemp(prefix="song-sections-"))
+    previews = {}
+    lock = threading.Lock()
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body: bytes, ctype):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, obj, code=200):
+            self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+        def _file(self, path: Path, ctype):
+            # <audio> のシークには Range 要求への応答が要る
+            size = path.stat().st_size
+            rng = self.headers.get("Range")
+            start, end = 0, size - 1
+            if rng and rng.startswith("bytes="):
+                a, _, b = rng[6:].partition("-")
+                start = int(a) if a else max(size - int(b), 0)
+                end = int(b) if a and b else size - 1
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            with open(path, "rb") as f:
+                f.seek(start)
+                remain = end - start + 1
+                while remain > 0:
+                    chunk = f.read(min(1 << 20, remain))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    remain -= len(chunk)
+
+        def _allowed(self, post=False):
+            """この画面からの要求だけを受け付ける.
+
+            127.0.0.1 で待ち受けても、ブラウザで開いたほかのサイトからは要求を送れる（Host を書き換える
+            DNS rebinding や、フォームのクロスオリジン送信）。Host と Origin がこのサーバーであることを確かめ、
+            POST は Content-Type を application/json に限る（ほかのサイトからこれを付けて送るにはプリフライトが
+            要り、このサーバーは CORS を許可しないので、ブラウザが送らない）。
+            """
+            port = self.server.server_address[1]
+            hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            ok = self.headers.get("Host", "") in hosts
+            if post:
+                origin = self.headers.get("Origin")
+                ok = ok and (origin is None or origin in {f"http://{h}" for h in hosts}) and \
+                    self.headers.get("Content-Type", "").split(";")[0].strip() == "application/json"
+            if not ok:
+                self._send(403, b"forbidden", "text/plain")
+            return ok
+
+        def do_GET(self):
+            if not self._allowed():
+                return
+            if self.path in ("/", "/index.html"):
+                self._send(200, page, "text/html; charset=utf-8")
+            elif self.path == "/audio/original":
+                ext = song.suffix.lower().lstrip(".")
+                self._file(song, {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}.get(ext, "audio/" + ext))
+            elif self.path.startswith("/preview/"):
+                pid = self.path.split("/")[-1].split(".")[0]
+                if pid in previews:
+                    self._file(previews[pid]["path"], "audio/wav")
+                else:
+                    self._send(404, b"not found", "text/plain")
+            else:
+                self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            if not self._allowed(post=True):
+                return
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("要求の形が違います")
+                if self.path == "/api/cut":
+                    remove = [r for r in body.get("remove", []) if r]
+                    mute = [m for m in body.get("mute", []) if m]
+                    if not remove and not body.get("trim", True):
+                        raise ValueError("削除する範囲がありません")
+                    with lock:
+                        out, joins, keep = cutter.render(remove, mute, bool(body.get("search", True)),
+                                                         float(body.get("xfade_ms", 20)), bool(body.get("trim", True)))
+                        trimmed = cutter.trimmed
+                        pid = str(len(previews) + 1)
+                        path = tmp / f"{pid}.wav"
+                        cutter.write(out, path)
+                    name = _default_name(song.stem, remove, mute, bool(body.get("search", True)),
+                                         bool(body.get("trim", True)), float(body.get("xfade_ms", 20)))
+                    previews[pid] = dict(path=path, name=name)
+                    self._json(dict(id=pid, url=f"/preview/{pid}.wav", duration=out.shape[1] / cutter.sr,
+                                    joins=joins, kept=keep, peaks=_peaks_of(out.mean(0)[::5]), trimmed=trimmed,
+                                    name=name))
+                elif self.path == "/api/resolve":
+                    try:
+                        r = _resolve_markers(song, data, body.get("every", "bar"), body.get("align", "attack"),
+                                             float(body.get("lead", 1)))
+                    except RuntimeError as e:
+                        raise ValueError(str(e))
+                    self._json(r)
+                elif self.path == "/api/save":
+                    pv = previews[str(body["id"])]
+                    name = pv["name"] + ".wav"
+                    outdir.mkdir(parents=True, exist_ok=True)
+                    dst = outdir / name
+                    shutil.copyfile(pv["path"], dst)
+                    print(f"保存: {dst}", file=sys.stderr)
+                    self._json(dict(path=str(dst)))
+                else:
+                    self._send(404, b"not found", "text/plain")
+            except (ValueError, KeyError) as e:
+                self._json(dict(error=str(e)), 400)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), H)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    print(f"→ {url}（Ctrl-C で終了。保存先 {outdir}）", file=sys.stderr)
+    if not args.no_open:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def open_(args):
+    """解析して HTML と JSON を書き出し、そのまま画面（サーバー）を開く."""
+    analyze(args)
+    serve(args)
+
+
+COMMANDS = ("open", "analyze", "cut", "serve", "beats")
+
+
+def main():
+    # 「song-sections 曲」だけなら open（解析 → 画面を開く）
+    if len(sys.argv) > 1 and sys.argv[1] not in COMMANDS and not sys.argv[1].startswith("-"):
+        sys.argv.insert(1, "open")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = p.add_subparsers(dest="cmd", required=True)
+    o = sp.add_parser("open", help="解析して HTML を書き出し、画面（ローカルのサーバー）を開く。「song-sections 曲」と同じ")
+    o.add_argument("song")
+    o.add_argument("-o", "--out", help="解析結果と「保存」の書き出し先（既定: 曲のフォルダの analysis/）")
+    o.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
+    o.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
+    o.set_defaults(fn=open_)
+    a = sp.add_parser("analyze", help="構成を解析して JSON と確認用 HTML を作る")
+    a.add_argument("song")
+    a.add_argument("-o", "--out", help="出力先ディレクトリ（既定: 曲のフォルダの analysis/）")
+    a.set_defaults(fn=analyze)
+    c = sp.add_parser("cut", help="小節の範囲を削除してつなぐ")
+    c.add_argument("song")
+    c.add_argument("--remove", action="append", default=[], metavar="BAR0-BAR1",
+                   help="削除する小節（終わりは含まない）。40.5 のように半端も可（3 拍目の頭）。複数指定可")
+    c.add_argument("-o", "--output", help="書き出す先。ディレクトリならその中に既定の名前で（既定: 曲のフォルダの analysis/。"
+                                          "名前は 曲名_削除8-24_40-56 のように設定が分かるもの）")
+    c.add_argument("--no-search", dest="search", action="store_false",
+                   help="つなぎ位置を前後 1 小節から探さず、指定した小節の頭で切る")
+    c.add_argument("--xfade-ms", type=float, default=20, help="伴奏のクロスフェードの長さ（既定 20ms）")
+    c.add_argument("--mute", action="append", metavar="STEM:BAR0-BAR1",
+                   help="指定した小節で楽器を消す（vocals / drums / bass / other / guitar / piano）。複数指定可")
+    c.add_argument("--keep-silence", dest="trim", action="store_false", help="前後の無音を削らない（既定は削る）")
+    c.add_argument("--report", help="つなぎ目の情報を JSON で書き出す")
+    c.set_defaults(fn=cut)
+    v = sp.add_parser("serve", help="解析の画面で削除範囲を選び、つないだ音をその場で聴く（ローカルのサーバー）")
+    v.add_argument("song")
+    v.add_argument("-o", "--out", help="「保存」で書き出す先（既定: 曲のフォルダの analysis/）")
+    v.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
+    v.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
+    v.set_defaults(fn=serve)
+    b = sp.add_parser("beats", help="映像の切り替え点（拍・小節の頭）を Resolve のマーカー EDL と CSV に書き出す")
+    b.add_argument("song")
+    b.add_argument("--every", choices=("beat", "bar", "2bar", "4bar"), default="bar",
+                   help="間隔: beat（拍ごと）/ bar（小節の頭。既定）/ 2bar / 4bar")
+    b.add_argument("--align", choices=("attack", "beat"), default="attack",
+                   help="attack（音が大きくなり始める瞬間。既定）/ beat（検出した拍）")
+    b.add_argument("--lead", type=float, default=1, help="映像を何フレーム前倒しにするか（既定 1）")
+    b.add_argument("--fps", type=float, default=24000 / 1001, help="タイムラインのフレームレート（既定 23.976）")
+    b.add_argument("--start", default="01:00:00:00", help="曲のクリップを置いたタイムラインの位置（既定 01:00:00:00）")
+    b.add_argument("--offset", type=float, default=0.0, help="曲の何秒目からクリップを再生しているか（既定 0）")
+    b.add_argument("-o", "--out", help="書き出す先（既定: 曲のフォルダの analysis/）")
+    b.add_argument("--resolve", action="store_true",
+                   help="EDL を書かず、起動中の Resolve の今のタイムラインで、この曲のクリップにクリップマーカーを打つ"
+                        "（クリップを動かしても付いてくる。fps はタイムラインから取る。Studio が必要）")
+    b.add_argument("--color", default="Mint", help="--resolve で打つマーカーの色（既定 Mint）")
+    b.set_defaults(fn=beats_cmd)
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
