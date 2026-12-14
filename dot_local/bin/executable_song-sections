@@ -927,6 +927,8 @@ class Cutter:
         last = len(db) - 1  # 最後の小節の終わり（曲の終わり）
         ranges = _parse_ranges(remove)
         # 曲の頭から・曲の終わりまでの削除は、つながずにそこから始める / そこで終える
+        if ranges and ranges[0][0] <= 0 and ranges[0][1] >= last:
+            raise ValueError("残る部分がありません")
         start, end = 0.0, dur
         if ranges and ranges[0][0] <= 0:
             start = pos(ranges.pop(0)[1])
@@ -935,35 +937,56 @@ class Cutter:
         if not start < end:
             raise ValueError("残る部分がありません")
 
-        joins = []
-        prev = start  # 前のつなぎ目の後ろ側の位置（合成区間はそこから W 秒）
+        def fail(a, b):
+            return ValueError(f"範囲 {a:g}-{b:g} はつなげません: 小節は 0〜{last} で、つなぎ目の前後には残す部分が "
+                              f"{W:.1f} 秒ずつ（2 つのつなぎ目の間は {2 * W:.1f} 秒）要ります。範囲を広げて"
+                              "曲の頭・終わりや隣の範囲とまとめるか、間を空けてください")
+
+        # 範囲ごとの候補（前後 1 小節ずらした組）。前後の合成区間が曲の残す部分に収まるものだけ
+        cands = []
         for a, b in ranges:
-            best = None
+            cs = []
             for da in (-1, 0, 1) if search else (0,):
                 for dbb in (-1, 0, 1) if search else (0,):
                     ia, ib = a + da, b + dbb
                     if not (0 < ia < ib < last):
                         continue
                     ta, tb = pos(ia), pos(ib)
-                    # 前後の合成区間が、残す部分（前のつなぎ目の合成区間の後 〜 曲の終わり）に収まること
-                    if ta - W < prev + (W if joins else 0) or tb + W > end:
+                    if ta - W < start or tb + W > end:
                         continue
                     # 「つなぎ目の前 = 本来 tb の前に来る音」「つなぎ目の後 = 本来 ta の後に来る音」が似ているほど自然
                     sc = sim(ctx(ta, -1), ctx(tb, -1)) + sim(ctx(ta, +1), ctx(tb, +1))
                     vc = best_vocal(ta, tb)
                     # 指定どおりの位置を優先し、歌が鳴ったまま切り替わる組は避ける
                     total = sc - 0.3 * (abs(da) + abs(dbb)) - 0.5 * vc[0]
-                    if best is None or total > best[0]:
-                        best = (total, sc, ia, ib, vc)
-            if best is None:
-                raise ValueError(f"範囲 {a:g}-{b:g} はつなげません: 小節は 0〜{last} で、つなぎ目の前後には残す部分が "
-                                 f"{W:.1f} 秒ずつ（2 つのつなぎ目の間は {2 * W:.1f} 秒）要ります。範囲を広げて"
-                                 "曲の頭・終わりや隣の範囲とまとめるか、間を空けてください")
-            _, sc, ia, ib, (vcost, ra, rb) = best
-            ta, tb = pos(ia), pos(ib)
+                    cs.append((total, sc, ia, ib, vc, ta, tb))
+            if not cs:
+                raise fail(a, b)
+            cands.append(cs)
+
+        # 隣り合うつなぎ目の合成区間が重ならない（間が 2W 以上ある）組み合わせのうち、合計がいちばん良いものを選ぶ。
+        # 前の範囲の候補を先に決めると、次の範囲で詰まることがあるので、全体で選ぶ（範囲ごとに候補は 9 個まで）
+        dp = [[(c[0], None) for c in cands[0]]] if cands else []
+        for i in range(1, len(cands)):
+            row = []
+            for c in cands[i]:
+                prevs = [(dp[i - 1][k][0], k) for k, p in enumerate(cands[i - 1])
+                         if dp[i - 1][k][0] is not None and c[5] - W >= p[6] + W]
+                row.append((max(prevs)[0] + c[0], max(prevs)[1]) if prevs else (None, None))
+            if all(v is None for v, _ in row):
+                raise fail(*ranges[i])
+            dp.append(row)
+        chosen = []
+        if dp:
+            k = max((v, k) for k, (v, _) in enumerate(dp[-1]) if v is not None)[1]
+            for i in range(len(cands) - 1, -1, -1):
+                chosen.append(cands[i][k])
+                k = dp[i][k][1]
+            chosen.reverse()
+        joins = []
+        for _, sc, ia, ib, (vcost, ra, rb), ta, tb in chosen:
             joins.append(dict(bar_from=ia, bar_to=ib, t_from=ta, t_to=tb, score=round(sc, 3), vocal_out=round(ra, 3),
                               vocal_in=round(rb, 3), vocal_level=round(vcost, 3)))
-            prev = tb
 
         # 出力を組み立てる: 元の音を区間ごとにつなぎ、つなぎ目の前後 W 秒だけ分離音源から合成する
         keep = []
