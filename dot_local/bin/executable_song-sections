@@ -449,7 +449,7 @@ def beats_cmd(args):
             f.write(f"{fr},{fr / fps:.3f},{_tc(base + fr, fps)}\n")
     print(f"{len(frames)} 点 → {edl}")
     print(f"        {csv}")
-    print("Resolve: タイムラインを右クリック →「読み込み」→「タイムラインマーカー（EDL から）」")
+    print("Resolve: メディアプールでタイムラインを右クリック →「タイムライン」→「読み込み」→「タイムラインマーカー（EDL から）」")
 
 
 def analyze(args):
@@ -570,7 +570,7 @@ code{background:rgba(127,127,127,.12);padding:1px 5px;border-radius:4px}
 <div class="row">前倒し <input type="number" id="bLead" value="1" step="1" min="-6" max="12"> フレーム
 fps <select id="bFps"><option value="23.976" selected>23.976</option><option value="24">24</option><option value="25">25</option><option value="29.97">29.97</option><option value="30">30</option><option value="50">50</option><option value="59.94">59.94</option><option value="60">60</option></select></div>
 <div class="row">曲を置いた位置 <input type="text" id="bStart" value="01:00:00:00" style="min-width:110px;width:110px"> 曲の <input type="number" id="bOff" value="0" step="0.01" style="width:70px"> 秒目から再生</div>
-<div class="row"><button id="bRes" hidden title="起動中の Resolve の今のタイムラインで、この曲のクリップの上に打つ（位置・トリム・fps はタイムラインから取る。打ち直すとこの曲のマーカーだけ置き換わる）">Resolve に直接打つ</button><button id="bEdl">マーカーを書き出す（EDL）</button><button id="bCsv">CSV</button><span class="hint" id="bCount"></span></div>
+<div class="row"><button id="bRes" hidden title="起動中の Resolve の今のタイムラインで、この曲のクリップの上に打つ（位置・トリム・fps はタイムラインから取る。打ち直すとこの曲のマーカーだけ置き換わる）">Resolve に直接打つ</button><button id="bEdl" title="Resolve では、メディアプールでタイムラインを右クリック →「タイムライン」→「読み込み」→「タイムラインマーカー（EDL から）」で読み込む（ファイル → 読み込み の「タイムライン」「プリコンフォーム EDL」ではない）">マーカーを書き出す（EDL）</button><button id="bCsv">CSV</button><span class="hint" id="bCount"></span></div>
 <div class="hint" id="bMsg"></div>
 </div><div>
 <div style="display:flex;gap:14px;align-items:center"><div id="flash" style="width:192px;height:108px;border-radius:8px;background:#1e3a8a;display:flex;align-items:center;justify-content:center;color:#fff;font-size:28px;font-variant-numeric:tabular-nums">A</div>
