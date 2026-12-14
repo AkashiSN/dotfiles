@@ -363,11 +363,13 @@ RESOLVE_TAG = "song-sections"
 
 
 def _resolve_markers(song: Path, data, every, align, lead, color="Mint"):
-    """Resolve の今のタイムラインで、この曲のクリップの上に切り替え点のマーカーを打つ.
+    """Resolve の今のタイムラインで、この曲のクリップに切り替え点のクリップマーカーを打つ.
 
-    タイムライン上のフレーム = クリップの頭 + 曲のフレーム − クリップの左のトリム。曲のファイルの時間軸で解析して
-    いるので、頭の無音やトリムはこの式で吸収される。マーカーには曲ごとの印（customData）を付け、打ち直すときは
-    同じ曲のマーカーだけ消す（ほかの曲のマーカーや、手で打ったマーカーは残る）。
+    クリップマーカーの位置はメディア（曲のファイル）の頭から数えたフレームで、クリップを動かしても頭をトリム
+    しても音の同じ所に付いてくる。曲のファイルの時間軸で解析しているので、曲のフレームをそのまま渡せばよい
+    （頭の無音やトリムも関係ない）。曲全体の切り替え点を打つので、後でクリップを伸ばしても出てくる。
+    マーカーには曲ごとの印（customData）を付け、打ち直すときは同じ曲のマーカーだけ消す。以前の版が打った
+    タイムラインマーカー（同じ曲の印、または曲を区別しない印でこの曲のクリップの範囲にあるもの）も片付ける。
     """
     sys.path.append(os.environ.get("RESOLVE_SCRIPT_API", "").rstrip("/") + "/Modules" if os.environ.get(
         "RESOLVE_SCRIPT_API") else RESOLVE_MODULES)
@@ -393,22 +395,27 @@ def _resolve_markers(song: Path, data, every, align, lead, color="Mint"):
                 items.append(it)
     if not items:
         raise RuntimeError(f"今のタイムライン「{tl.GetName()}」の音声トラックに {song.name} のクリップがありません")
-    t0 = tl.GetStartFrame()
     tag = f"{RESOLVE_TAG}:{song.name}:{hashlib.sha1(str(song).encode()).hexdigest()[:8]}"
+
+    def mine(cd):
+        return cd in (tag, RESOLVE_TAG)
+
+    # 以前の版が打ったタイムラインマーカーを片付ける
+    t0 = tl.GetStartFrame()
     spans = [(it.GetStart(), it.GetEnd()) for it in items]
     removed = 0
     for fid, m in list((tl.GetMarkers() or {}).items()):
         cd = m.get("customData", "")
-        # 曲を区別しない古い印（RESOLVE_TAG だけ）は、この曲のクリップの範囲にあるものをこの曲のものとみなす
         if cd == tag or (cd == RESOLVE_TAG and any(a <= fid + t0 < b for a, b in spans)):
             removed += bool(tl.DeleteMarkerAtFrame(fid))
     n = 0
     for it in items:
-        start, end, left = it.GetStart(), it.GetEnd(), it.GetLeftOffset()
-        for f in frames:
-            tf = start + f - left
-            if start <= tf < end and tl.AddMarker(tf - t0, color, f"{song.stem} 切り替え {n + 1}",
-                                                  f"{every} / {align} / 前倒し {lead:g}f", 1, tag):
+        # Resolve の DeleteMarkerByCustomData は 1 回に 1 個しか消さないので、1 個ずつ消す
+        for fid, m in list((it.GetMarkers() or {}).items()):
+            if mine(m.get("customData", "")):
+                removed += bool(it.DeleteMarkerAtFrame(fid))
+        for k, f in enumerate(frames, 1):
+            if it.AddMarker(f, color, f"{song.stem} 切り替え {k}", f"{every} / {align} / 前倒し {lead:g}f", 1, tag):
                 n += 1
     return dict(timeline=tl.GetName(), clips=len(items), markers=n, removed=removed, fps=round(fps, 3))
 
@@ -421,8 +428,9 @@ def beats_cmd(args):
             r = _resolve_markers(song, data, args.every, args.align, args.lead, args.color)
         except RuntimeError as e:
             sys.exit(str(e))
-        print(f"Resolve のタイムライン「{r['timeline']}」の {r['clips']} クリップに {r['markers']} 個のマーカーを打ちました"
-              f"（{r['fps']}fps。この曲の前のマーカー {r['removed']} 個は消しました。ほかの曲のマーカーは残っています）")
+        print(f"Resolve のタイムライン「{r['timeline']}」の {r['clips']} クリップに、クリップマーカーを計 {r['markers']} 個打ちました"
+              f"（{r['fps']}fps。クリップを動かしても付いてくる。この曲の前のマーカー {r['removed']} 個は消しました。"
+              f"ほかの曲のマーカーは残っています）")
         return
     fps = args.fps
     frames = _cut_points(data, args.every, args.align, args.lead, fps)
@@ -666,7 +674,7 @@ try{const ac=new (window.AudioContext||window.webkitAudioContext)();const l=(ac.
 function flashTick(){if(!CUTT.length)return;const t=au.currentTime-(+$('bLat').value||0)/1000;let lo=0,hi=CUTT.length;while(lo<hi){const m=(lo+hi)>>1;if(CUTT[m]<=t)lo=m+1;else hi=m}const f=$('flash');const k=lo;const on=k%2===1;f.style.background=on?'#b45309':'#1e3a8a';f.textContent=on?'B':'A'}
 refreshCuts();
 if(!D.attacks)$('beatp').hidden=true;
-if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('/api/resolve',{method:'POST',body:JSON.stringify({every:$('bEvery').value,align:$('bAlign').value,lead:+$('bLead').value||0})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個打ちました（${r.fps}fps。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
+if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('/api/resolve',{method:'POST',body:JSON.stringify({every:$('bEvery').value,align:$('bAlign').value,lead:+$('bLead').value||0})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個のクリップマーカーを打ちました（${r.fps}fps。クリップを動かしても付いてくる。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
 
 // ---------- 編集とプレビュー（song-sections serve で開いたときだけ） ----------
 const rmRows=[],muRows=[];
@@ -1307,8 +1315,8 @@ def main():
     b.add_argument("--offset", type=float, default=0.0, help="曲の何秒目からクリップを再生しているか（既定 0）")
     b.add_argument("-o", "--out", help="書き出す先（既定: 曲のフォルダの analysis/）")
     b.add_argument("--resolve", action="store_true",
-                   help="EDL を書かず、起動中の Resolve の今のタイムラインで、この曲のクリップの上に直接マーカーを打つ"
-                        "（fps・位置・トリムはタイムラインから取る。Studio が必要）")
+                   help="EDL を書かず、起動中の Resolve の今のタイムラインで、この曲のクリップにクリップマーカーを打つ"
+                        "（クリップを動かしても付いてくる。fps はタイムラインから取る。Studio が必要）")
     b.add_argument("--color", default="Mint", help="--resolve で打つマーカーの色（既定 Mint）")
     b.set_defaults(fn=beats_cmd)
     args = p.parse_args()
