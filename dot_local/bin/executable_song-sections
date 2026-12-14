@@ -275,8 +275,108 @@ def analysis_data(song: Path):
     sec_bars = [(s["bar0"], s["bar1"]) for s in sections if s["bar1"] > s["bar0"]]
     phrases, vox = phrase_groups(cache, db, sec_bars)
     bars = [dict(bar=i, start=db[i], end=db[i + 1], vox=round(vox[i], 3)) for i in range(len(db) - 1)]
-    return dict(song=str(song), duration=dur, bpm=a1["bpm"], beats=a1["beats"], downbeats=db, bars=bars,
+    return dict(song=str(song), duration=dur, bpm=a1["bpm"], beats=a1["beats"], beat_positions=a1["beat_positions"],
+                attacks=_attacks(song, a1["beats"]), downbeats=db, bars=bars,
                 sections=sections, phrases=phrases, cache=str(cache))
+
+
+def _attacks(song: Path, beats):
+    """拍ごとに、実際に音が大きくなり始める瞬間（音の立ち上がり）の時刻を返す.
+
+    拍の検出値は音のピークと立ち上がりの間に来る。映像の切り替えは立ち上がりに合わせると気持ちよく感じる
+    ので、拍の前後 60ms にある立ち上がりへ寄せる（見つからなければ拍のまま）。
+    """
+    import librosa
+    import numpy as np
+
+    y = _load(song, 22050)
+    hop = 64  # 約 3ms
+    env = librosa.onset.onset_strength(y=y, sr=22050, hop_length=hop)
+    peaks = librosa.onset.onset_detect(onset_envelope=env, sr=22050, hop_length=hop, units="frames")
+    starts = librosa.frames_to_time(librosa.onset.onset_backtrack(peaks, env), sr=22050, hop_length=hop)
+    out = []
+    for t in beats:
+        if len(starts):
+            i = int(np.argmin(np.abs(starts - t)))
+            out.append(round(float(starts[i]), 4) if abs(starts[i] - t) <= 0.06 else round(float(t), 4))
+        else:
+            out.append(round(float(t), 4))
+    return out
+
+
+def _cut_points(data, every="bar", align="attack", lead=1, fps=24000 / 1001):
+    """映像の切り替え点（曲の頭からのフレーム番号）.
+
+    every: beat（拍ごと）/ bar（小節の頭）/ 2bar / 4bar。align: attack（音の立ち上がり）/ beat（検出した拍）。
+    lead フレーム前倒しし、フレームへは切り捨てる（映像の切り替えが音より後ろにならない）。
+    """
+    import math
+
+    beats, pos_, att = data["beats"], data["beat_positions"], data["attacks"]
+    idx = list(range(len(beats)))
+    if every != "beat":
+        n = {"bar": 1, "2bar": 2, "4bar": 4}[every]
+        heads = [i for i in idx if pos_[i] == 1]
+        idx = heads[::n]
+    out = []
+    for i in idx:
+        t = (att[i] if align == "attack" else beats[i]) - lead / fps
+        f = math.floor(t * fps + 1e-6)
+        if f >= 0:
+            out.append(f)
+    return sorted(set(out))
+
+
+def _tc(frame, fps):
+    n = round(fps)
+    return f"{frame // (3600 * n):02d}:{frame // (60 * n) % 60:02d}:{frame // n % 60:02d}:{frame % n:02d}"
+
+
+def _parse_tc(tc, fps):
+    n = round(fps)
+    h, m, sec, f = (int(x) for x in tc.replace(";", ":").split(":"))
+    return ((h * 60 + m) * 60 + sec) * n + f
+
+
+def _markers_edl(frames, fps, title, start_tc="01:00:00:00", src_offset=0.0, color="ResolveColorBlue"):
+    """Resolve の「タイムラインマーカーを EDL から読み込む」で読める EDL.
+
+    start_tc は曲のクリップを置いたタイムラインの位置、src_offset は曲の何秒目からそのクリップを再生しているか。
+    """
+    base = _parse_tc(start_tc, fps) - round(src_offset * fps)
+    lines = [f"TITLE: {title}", "FCM: NON-DROP FRAME", ""]
+    k = 0
+    for f in frames:
+        t = base + f
+        if t < _parse_tc(start_tc, fps):
+            continue
+        k += 1
+        a, b = _tc(t, fps), _tc(t + 1, fps)
+        lines += [f"{k:03d}  001      V     C        {a} {b} {a} {b}  ", f" |C:{color} |M:切り替え {k} |D:1", ""]
+    return "\n".join(lines)
+
+
+def beats_cmd(args):
+    song = Path(args.song).resolve()
+    data = analysis_data(song)
+    fps = args.fps
+    frames = _cut_points(data, args.every, args.align, args.lead, fps)
+    od = Path(args.out).resolve() if args.out else _default_dir(song)
+    od.mkdir(parents=True, exist_ok=True)
+    name = f"{song.stem}_切り替え点_{args.every}_{args.align}_前倒し{args.lead:g}f_{fps:g}fps"
+    if args.start != "01:00:00:00" or args.offset:
+        name += f"_{args.start.replace(':', '')}から_曲{args.offset:g}秒から"
+    edl = od / f"{name}.edl"
+    edl.write_text(_markers_edl(frames, fps, name, args.start, args.offset), encoding="utf-8")
+    csv = od / f"{name}.csv"
+    with open(csv, "w", encoding="utf-8") as f:
+        f.write("曲のフレーム,曲の秒,タイムコード\n")
+        base = _parse_tc(args.start, fps) - round(args.offset * fps)
+        for fr in frames:
+            f.write(f"{fr},{fr / fps:.3f},{_tc(base + fr, fps)}\n")
+    print(f"{len(frames)} 点 → {edl}")
+    print(f"        {csv}")
+    print("Resolve: タイムラインを右クリック →「読み込み」→「タイムラインマーカー（EDL から）」")
 
 
 def analyze(args):
@@ -383,11 +483,28 @@ code{background:rgba(127,127,127,.12);padding:1px 5px;border-radius:4px}
 <div class="lname">セクション（allin1 の推定。クリックで頭から再生）</div><div class="band" id="sec"></div>
 <div class="lname">4 小節ごとのフレーズ（同じ文字 = 似たメロディと和音）</div><div class="band" id="phr"></div>
 <div class="lname">歌の量（分離した歌の音量）</div><div class="band" id="vox"></div>
+<div class="lname">映像の切り替え点（下の設定で変わる）</div><div class="band" id="cuts" style="height:18px"></div>
 <div id="ovs"></div>
 <div class="head" id="head"></div>
 </div></div>
 <div class="hint">⌘ / ctrl を押しながらスクロールで拡大縮小。拡大中は横にスクロールできる（再生中は再生位置を追う）。</div>
 
+<div class="panel" id="beatp">
+<b>映像の切り替え点</b> <span class="hint">（Resolve で映像を音楽に合わせて切り替える位置。再生しながら右の四角で合っているか確かめ、マーカーとして書き出す）</span>
+<div class="cols" style="margin-top:8px"><div>
+<div class="row">間隔 <select id="bEvery"><option value="beat">拍ごと</option><option value="bar" selected>小節の頭</option><option value="2bar">2 小節ごと</option><option value="4bar">4 小節ごと</option></select>
+合わせる所 <select id="bAlign"><option value="attack" selected>音の立ち上がり</option><option value="beat">検出した拍</option></select></div>
+<div class="row">前倒し <input type="number" id="bLead" value="1" step="1" min="-6" max="12"> フレーム
+fps <select id="bFps"><option value="23.976" selected>23.976</option><option value="24">24</option><option value="25">25</option><option value="29.97">29.97</option><option value="30">30</option><option value="50">50</option><option value="59.94">59.94</option><option value="60">60</option></select></div>
+<div class="row">曲を置いた位置 <input type="text" id="bStart" value="01:00:00:00" style="min-width:110px;width:110px"> 曲の <input type="number" id="bOff" value="0" step="0.01" style="width:70px"> 秒目から再生</div>
+<div class="row"><button id="bEdl">マーカーを書き出す（EDL）</button><button id="bCsv">CSV</button><span class="hint" id="bCount"></span></div>
+</div><div>
+<div style="display:flex;gap:14px;align-items:center"><div id="flash" style="width:192px;height:108px;border-radius:8px;background:#1e3a8a;display:flex;align-items:center;justify-content:center;color:#fff;font-size:28px;font-variant-numeric:tabular-nums">A</div>
+<div><div class="row">音の遅れの補正 <input type="number" id="bLat" value="0" step="10" style="width:70px"> ms</div>
+<div class="hint" style="max-width:300px">再生すると、切り替え点ごとに四角が A / B と入れ替わる（映像のカットの代わり）。Bluetooth のイヤホンでは音が 100〜200ms 遅れるので、ここで補正するか有線で確かめる。</div></div></div>
+</div></div>
+<div class="hint" style="margin-top:6px">ズレて聞こえるとき: 人は拍ちょうどより、音が大きくなり始める瞬間か少し前の切り替えを気持ちよく感じる（1〜2 フレーム前倒しがよく合う）。拍はフレームの間に来るので、ここではフレームへ切り捨てて音より後ろにならないようにしている。曲の頭の無音を切ったクリップに置き換えたときは、「曲の何秒目から再生」で合わせる。</div>
+</div>
 <div class="panel" id="edit" hidden>
 <div class="cols">
 <div>
@@ -425,6 +542,7 @@ const PAL=['#93c5fd','#fca5a5','#fde68a','#86efac','#c4b5fd','#f9a8d4','#67e8f9'
 const fmt=t=>Math.floor(t/60)+':'+(t%60).toFixed(1).padStart(4,'0');
 const DB=D.downbeats;
 const PV=[];  // 作ったプレビュー（tick から参照するので先に用意する）
+let CUTS=[],CUTT=[];  // 映像の切り替え点（曲のフレーム / 秒。tick から参照する）
 function pos(b){const i=Math.floor(b);if(i>=DB.length-1)return DB[DB.length-1];return DB[i]+(b-i)*(DB[i+1]-DB[i])}
 function barAt(t,half){let i=DB.findIndex(x=>x>t);if(i<0)i=DB.length;i-=1;if(i<0)return 0;const f=(t-DB[i])/((DB[i+1]||T)-DB[i]);return half?i+Math.round(f*2)/2:i+Math.round(f)}
 function barExact(t){let i=DB.findIndex(x=>x>t);if(i<0)i=DB.length;i-=1;if(i<0)return 0;return i+(t-DB[i])/((DB[i+1]||T)-DB[i])}
@@ -445,7 +563,7 @@ const barStep=()=>Z>=6?1:Z>=3?2:4;
 function barLabels(){const el=$('bars');el.innerHTML='';const st=barStep();D.bars.forEach(b=>{if(b.bar%st)return;const s=document.createElement('span');s.style.left=pct(b.start);s.textContent=b.bar;el.appendChild(s)})}
 barLabels();
 D.sections.forEach(s=>{const[t0,t1]=secT(s);const tr=document.createElement('tr');tr.innerHTML=`<td>${s.index}</td><td>${s.label}</td><td>${s.bar0}–${s.bar1}（${s.bar1-s.bar0} 小節）</td><td>${fmt(t0)}–${fmt(t1)}${pickup(s)?`<span class="hint">（歌い出し ${fmt(s.start)}）</span>`:''}</td><td>${(t1-t0).toFixed(1)}s</td>`;tr.onclick=()=>play(au,s.start);$('tb').querySelector('tbody').appendChild(tr)});
-function drawWave(cv,peaks,dur,marks){let r=devicePixelRatio||1;if(cv.clientWidth*r>30000)r=30000/cv.clientWidth;cv.width=cv.clientWidth*r;cv.height=(cv.clientHeight||90)*r;const c=cv.getContext('2d');c.clearRect(0,0,cv.width,cv.height);c.fillStyle=getComputedStyle(document.body).color;c.globalAlpha=.55;const n=peaks.length,w=cv.width/n;peaks.forEach((p,i)=>{const h=p*cv.height*.9;c.fillRect(i*w,(cv.height-h)/2,Math.max(w,1),h)});c.globalAlpha=.25;(marks||[]).forEach(t=>c.fillRect(cv.width*t/dur,0,r,cv.height))}
+function drawWave(cv,peaks,dur,marks){let r=devicePixelRatio||1;if(cv.clientWidth*r>30000)r=30000/cv.clientWidth;cv.width=cv.clientWidth*r;cv.height=(cv.clientHeight||90)*r;const c=cv.getContext('2d');c.clearRect(0,0,cv.width,cv.height);c.fillStyle=getComputedStyle(document.body).color;c.globalAlpha=.55;const n=peaks.length,W=cv.width;if(n>=W){for(let x=0;x<W;x++){let m=0;for(let i=Math.floor(x*n/W),e=Math.floor((x+1)*n/W);i<e;i++)if(peaks[i]>m)m=peaks[i];const h=m*cv.height*.9;c.fillRect(x,(cv.height-h)/2,1,h)}}else{const w=W/n;peaks.forEach((p,i)=>{const h=p*cv.height*.9;c.fillRect(i*w,(cv.height-h)/2,Math.max(w,1),h)})}c.globalAlpha=.25;(marks||[]).forEach(t=>c.fillRect(cv.width*t/dur,0,r,cv.height))}
 const cv=$('cv');
 const draw=()=>drawWave(cv,D.peaks,T,D.bars.filter(b=>b.bar%barStep()==0).map(b=>b.start));
 draw();addEventListener('resize',()=>{draw();redrawPreviews()});
@@ -460,10 +578,28 @@ function follow(t){if(au.paused||Z<=1)return;const x=t/T*$('wrap').clientWidth;i
 function play(a,t){[au,$('pa')].forEach(x=>{if(x!==a)x.pause()});a.currentTime=Math.max(0,t);a.play()}
 $('pp').onclick=()=>au.paused?play(au,au.currentTime):au.pause();
 au.onplay=()=>$('pp').textContent='❚❚ 停止';au.onpause=()=>$('pp').textContent='▶ 再生';
-(function tick(){const t=au.currentTime;$('head').style.left=pct(t);follow(t);const b=D.bars.findIndex(b=>t<b.end);$('now').textContent=`${fmt(t)} / bar ${b<0?D.bars.length:b}`;tickPreviews();requestAnimationFrame(tick)})();
+(function tick(){const t=au.currentTime;$('head').style.left=pct(t);follow(t);if(typeof flashTick==='function')flashTick();const b=D.bars.findIndex(b=>t<b.end);$('now').textContent=`${fmt(t)} / bar ${b<0?D.bars.length:b}`;tickPreviews();requestAnimationFrame(tick)})();
 cv.addEventListener('mousemove',e=>{const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;$('hover').textContent=`カーソル ${fmt(t)} ・ bar ${barExact(t).toFixed(2)}`});
 cv.addEventListener('mouseleave',()=>$('hover').textContent='');
 $('foot').innerHTML=D.server?'':'削除してつなぐ所を画面で試すなら: <code>song-sections 曲</code>（解析してこの画面をサーバーで開く）';
+
+// ---------- 映像の切り替え点 ----------
+function bFps(){const v=+$('bFps').value;return v===23.976?24000/1001:v===29.97?30000/1001:v===59.94?60000/1001:v}
+function cutPoints(){const fps=bFps(),lead=+$('bLead').value||0,every=$('bEvery').value,al=$('bAlign').value;let idx=D.beats.map((_,i)=>i);
+if(every!=='beat'){const n={bar:1,'2bar':2,'4bar':4}[every];idx=idx.filter(i=>D.beat_positions[i]===1).filter((_,k)=>k%n===0)}
+const s=new Set();idx.forEach(i=>{const t=(al==='attack'?D.attacks[i]:D.beats[i])-lead/fps;const f=Math.floor(t*fps+1e-6);if(f>=0)s.add(f)});return[...s].sort((a,b)=>a-b)}
+function tcOf(f,fps){const n=Math.round(fps);const p=x=>String(x).padStart(2,'0');return`${p(Math.floor(f/(3600*n)))}:${p(Math.floor(f/(60*n))%60)}:${p(Math.floor(f/n)%60)}:${p(f%n)}`}
+function parseTc(tc,fps){const n=Math.round(fps);const[h,m,s,f]=tc.replace(/;/g,':').split(':').map(Number);return((h*60+m)*60+s)*n+f}
+function refreshCuts(){if(!D.attacks)return;const fps=bFps();CUTS=cutPoints();CUTT=CUTS.map(f=>f/fps);const el=$('cuts');el.innerHTML='';CUTT.forEach(t=>{const d=document.createElement('div');d.style.left=pct(t);d.style.width='1px';d.style.background='var(--acc)';d.style.border='0';d.style.borderRadius='0';d.style.padding='0';el.appendChild(d)});$('bCount').textContent=`${CUTS.length} 点`}
+function bName(){const lead=+$('bLead').value||0;let n=`${D.name}_切り替え点_${$('bEvery').value}_${$('bAlign').value}_前倒し${lead}f_${+$('bFps').value}fps`;if($('bStart').value!=='01:00:00:00'||+$('bOff').value)n+=`_${$('bStart').value.replace(/:/g,'')}から_曲${+$('bOff').value}秒から`;return n}
+function dl(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));a.download=name;a.click()}
+$('bEdl').onclick=()=>{const fps=bFps(),st=parseTc($('bStart').value,fps),base=st-Math.round(+$('bOff').value*fps);const L=[`TITLE: ${bName()}`,'FCM: NON-DROP FRAME',''];let k=0;CUTS.forEach(f=>{const t=base+f;if(t<st)return;k++;const a=tcOf(t,fps),b=tcOf(t+1,fps);L.push(`${String(k).padStart(3,'0')}  001      V     C        ${a} ${b} ${a} ${b}  `,` |C:ResolveColorBlue |M:切り替え ${k} |D:1`,'')});dl(bName()+'.edl',L.join('\n'))};
+$('bCsv').onclick=()=>{const fps=bFps(),base=parseTc($('bStart').value,fps)-Math.round(+$('bOff').value*fps);dl(bName()+'.csv','曲のフレーム,曲の秒,タイムコード\n'+CUTS.map(f=>`${f},${(f/fps).toFixed(3)},${tcOf(base+f,fps)}`).join('\n')+'\n')};
+['bEvery','bAlign','bLead','bFps'].forEach(id=>$(id).addEventListener('input',refreshCuts));
+try{const ac=new (window.AudioContext||window.webkitAudioContext)();const l=(ac.outputLatency||ac.baseLatency||0)*1000;if(l)$('bLat').value=Math.round(l);ac.close()}catch(e){}
+function flashTick(){if(!CUTT.length)return;const t=au.currentTime-(+$('bLat').value||0)/1000;let lo=0,hi=CUTT.length;while(lo<hi){const m=(lo+hi)>>1;if(CUTT[m]<=t)lo=m+1;else hi=m}const f=$('flash');const k=lo;const on=k%2===1;f.style.background=on?'#b45309':'#1e3a8a';f.textContent=on?'B':'A'}
+refreshCuts();
+if(!D.attacks)$('beatp').hidden=true;
 
 // ---------- 編集とプレビュー（song-sections serve で開いたときだけ） ----------
 const rmRows=[],muRows=[];
@@ -1046,7 +1182,7 @@ def open_(args):
     serve(args)
 
 
-COMMANDS = ("open", "analyze", "cut", "serve")
+COMMANDS = ("open", "analyze", "cut", "serve", "beats")
 
 
 def main():
@@ -1085,6 +1221,18 @@ def main():
     v.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
     v.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
     v.set_defaults(fn=serve)
+    b = sp.add_parser("beats", help="映像の切り替え点（拍・小節の頭）を Resolve のマーカー EDL と CSV に書き出す")
+    b.add_argument("song")
+    b.add_argument("--every", choices=("beat", "bar", "2bar", "4bar"), default="bar",
+                   help="間隔: beat（拍ごと）/ bar（小節の頭。既定）/ 2bar / 4bar")
+    b.add_argument("--align", choices=("attack", "beat"), default="attack",
+                   help="attack（音が大きくなり始める瞬間。既定）/ beat（検出した拍）")
+    b.add_argument("--lead", type=float, default=1, help="映像を何フレーム前倒しにするか（既定 1）")
+    b.add_argument("--fps", type=float, default=24000 / 1001, help="タイムラインのフレームレート（既定 23.976）")
+    b.add_argument("--start", default="01:00:00:00", help="曲のクリップを置いたタイムラインの位置（既定 01:00:00:00）")
+    b.add_argument("--offset", type=float, default=0.0, help="曲の何秒目からクリップを再生しているか（既定 0）")
+    b.add_argument("-o", "--out", help="書き出す先（既定: 曲のフォルダの analysis/）")
+    b.set_defaults(fn=beats_cmd)
     args = p.parse_args()
     args.fn(args)
 
