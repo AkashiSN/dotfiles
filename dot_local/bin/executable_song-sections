@@ -674,7 +674,7 @@ try{const ac=new (window.AudioContext||window.webkitAudioContext)();const l=(ac.
 function flashTick(){if(!CUTT.length)return;const t=au.currentTime-(+$('bLat').value||0)/1000;let lo=0,hi=CUTT.length;while(lo<hi){const m=(lo+hi)>>1;if(CUTT[m]<=t)lo=m+1;else hi=m}const f=$('flash');const k=lo;const on=k%2===1;f.style.background=on?'#b45309':'#1e3a8a';f.textContent=on?'B':'A'}
 refreshCuts();
 if(!D.attacks)$('beatp').hidden=true;
-if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('/api/resolve',{method:'POST',body:JSON.stringify({every:$('bEvery').value,align:$('bAlign').value,lead:+$('bLead').value||0})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個のクリップマーカーを打ちました（${r.fps}fps。クリップを動かしても付いてくる。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
+if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('/api/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({every:$('bEvery').value,align:$('bAlign').value,lead:+$('bLead').value||0})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個のクリップマーカーを打ちました（${r.fps}fps。クリップを動かしても付いてくる。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
 
 // ---------- 編集とプレビュー（song-sections serve で開いたときだけ） ----------
 const rmRows=[],muRows=[];
@@ -704,7 +704,7 @@ c.innerHTML=`<h3>版 ${r.id}<span class="hint">${fmt(r.duration)}（元 ${fmt(T)
 const ctl=document.createElement('div');ctl.className='ctl';const pb=document.createElement('button');pb.textContent='▶ 頭から';pb.onclick=()=>playPv(r,0);const st=document.createElement('button');st.textContent='❚❚ 停止';st.onclick=()=>$('pa').pause();ctl.append(pb,st);
 const back=document.createElement('button');back.textContent='この設定を編集に戻す';back.onclick=()=>{[...rmRows].forEach(()=>{});$('rm').innerHTML='';rmRows.length=0;$('mu').innerHTML='';muRows.length=0;sp.remove.forEach(x=>{const[a,b]=x.split('-');addRm(+a,+b)});sp.mute.forEach(x=>{const[n,rg]=x.split(':');const[a,b]=rg.split('-');addMu(n,+a,+b)});$('search').checked=sp.search;$('trim').checked=sp.trim!==false;$('edit').scrollIntoView({behavior:'smooth'})};ctl.append(back);
 const sv=document.createElement('button');sv.textContent='保存';sv.title='設定が分かる名前で書き出す（名前から同じ物を作り直せる）';const msg=document.createElement('span');msg.className='hint';msg.textContent=r.name+'.wav';
-sv.onclick=async()=>{sv.disabled=true;const res=await fetch('/api/save',{method:'POST',body:JSON.stringify({id:r.id})}).then(x=>x.json());sv.disabled=false;msg.textContent=res.error?res.error:'保存しました: '+res.path};ctl.append(sv,msg);c.appendChild(ctl);
+sv.onclick=async()=>{sv.disabled=true;const res=await fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:r.id})}).then(x=>x.json());sv.disabled=false;msg.textContent=res.error?res.error:'保存しました: '+res.path};ctl.append(sv,msg);c.appendChild(ctl);
 const w=document.createElement('div');w.className='wrap';const pcv=document.createElement('canvas');pcv.style.height='70px';w.appendChild(pcv);
 r.joins.forEach(j=>{const m=document.createElement('div');m.className='jm'+(j.warnings.length?' w':'');m.style.left=(100*j.t_out/r.duration)+'%';w.appendChild(m)});
 const head=document.createElement('div');head.className='head';head.style.display='none';w.appendChild(head);c.appendChild(w);
@@ -719,7 +719,7 @@ if(D.server){$('edit').hidden=false;$('wlabel').textContent='波形（クリッ�
 document.querySelectorAll('.lname').forEach(l=>{if(l.textContent.startsWith('セクション'))l.textContent='セクション（allin1 の推定。クリックで残す / 消す、▶ で再生）';if(l.textContent.startsWith('4 小節'))l.textContent='4 小節ごとのフレーズ（同じ文字 = 似たメロディと和音。クリックで残す / 消す）'});
 $('addrm').onclick=()=>addRm('','');$('addmu').onclick=()=>addMu('guitar','','');
 $('go').onclick=async()=>{const sp=spec();if(!sp.remove.length&&!sp.trim){$('status').innerHTML='<span class="err">削除する範囲を入れてください</span>';return}$('go').disabled=true;$('status').textContent='作っています…（初めて使う楽器の分離は数分かかる）';const t0=performance.now();
-try{const res=await fetch('/api/cut',{method:'POST',body:JSON.stringify(sp)}).then(x=>x.json());if(res.error){$('status').innerHTML=`<span class="err">${res.error}</span>`}else{$('status').textContent=`版 ${res.id} を作りました（${((performance.now()-t0)/1000).toFixed(1)} 秒）`;card(res,sp)}}catch(e){$('status').innerHTML=`<span class="err">サーバーに繋がりません（song-sections serve は動いていますか）</span>`}$('go').disabled=false}}
+try{const res=await fetch('/api/cut',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sp)}).then(x=>x.json());if(res.error){$('status').innerHTML=`<span class="err">${res.error}</span>`}else{$('status').textContent=`版 ${res.id} を作りました（${((performance.now()-t0)/1000).toFixed(1)} 秒）`;card(res,sp)}}catch(e){$('status').innerHTML=`<span class="err">サーバーに繋がりません（song-sections serve は動いていますか）</span>`}$('go').disabled=false}}
 </script>
 """
 
@@ -739,7 +739,14 @@ def _parse_ranges(specs):
     for (a0, b0), (a1, b1) in zip(out, out[1:]):
         if a1 < b0:
             raise ValueError(f"範囲が重なっています: {a0:g}-{b0:g} と {a1:g}-{b1:g}")
-    return out
+    # 接している範囲（8-12 と 12-16）は 1 つの範囲にする
+    merged = []
+    for a, b in out:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+    return merged
 
 
 def _mmss(t):
@@ -808,7 +815,8 @@ class Cutter:
         import librosa
 
         f0, f1 = librosa.time_to_frames([max(t - w, 0), t + w], sr=22050, hop_length=128)
-        return float(self.vr[f0:max(f1, f0 + 1)].max() / self.vref)
+        f0 = min(int(f0), len(self.vr) - 1)
+        return float(self.vr[f0:max(int(f1), f0 + 1)].max() / self.vref)
 
     def parts(self, model, names):
         if model not in self._parts:
@@ -914,15 +922,32 @@ class Cutter:
                         best = (c, float(ra), float(rb))
             return best
 
+        # つなぎ目の前後 W 秒は分離音源から合成する（歌の切り替えは最大 2.5 拍前後、そこにフェードが収まる長さ）
+        W = max(3.5 * beat, 1.5)
+        last = len(db) - 1  # 最後の小節の終わり（曲の終わり）
+        ranges = _parse_ranges(remove)
+        # 曲の頭から・曲の終わりまでの削除は、つながずにそこから始める / そこで終える
+        start, end = 0.0, dur
+        if ranges and ranges[0][0] <= 0:
+            start = pos(ranges.pop(0)[1])
+        if ranges and ranges[-1][1] >= last:
+            end = pos(ranges.pop()[0])
+        if not start < end:
+            raise ValueError("残る部分がありません")
+
         joins = []
-        for a, b in _parse_ranges(remove):
+        prev = start  # 前のつなぎ目の後ろ側の位置（合成区間はそこから W 秒）
+        for a, b in ranges:
             best = None
             for da in (-1, 0, 1) if search else (0,):
                 for dbb in (-1, 0, 1) if search else (0,):
                     ia, ib = a + da, b + dbb
-                    if not (0 < ia < ib < len(db) - 1 + 1e-9):
+                    if not (0 < ia < ib < last):
                         continue
                     ta, tb = pos(ia), pos(ib)
+                    # 前後の合成区間が、残す部分（前のつなぎ目の合成区間の後 〜 曲の終わり）に収まること
+                    if ta - W < prev + (W if joins else 0) or tb + W > end:
+                        continue
                     # 「つなぎ目の前 = 本来 tb の前に来る音」「つなぎ目の後 = 本来 ta の後に来る音」が似ているほど自然
                     sc = sim(ctx(ta, -1), ctx(tb, -1)) + sim(ctx(ta, +1), ctx(tb, +1))
                     vc = best_vocal(ta, tb)
@@ -931,20 +956,22 @@ class Cutter:
                     if best is None or total > best[0]:
                         best = (total, sc, ia, ib, vc)
             if best is None:
-                raise ValueError(f"範囲 {a:g}-{b:g} は曲の外です（小節は 1〜{len(db) - 2}）")
+                raise ValueError(f"範囲 {a:g}-{b:g} はつなげません: 小節は 0〜{last} で、つなぎ目の前後には残す部分が "
+                                 f"{W:.1f} 秒ずつ（2 つのつなぎ目の間は {2 * W:.1f} 秒）要ります。範囲を広げて"
+                                 "曲の頭・終わりや隣の範囲とまとめるか、間を空けてください")
             _, sc, ia, ib, (vcost, ra, rb) = best
             ta, tb = pos(ia), pos(ib)
             joins.append(dict(bar_from=ia, bar_to=ib, t_from=ta, t_to=tb, score=round(sc, 3), vocal_out=round(ra, 3),
                               vocal_in=round(rb, 3), vocal_level=round(vcost, 3)))
+            prev = tb
 
         # 出力を組み立てる: 元の音を区間ごとにつなぎ、つなぎ目の前後 W 秒だけ分離音源から合成する
-        W = max(3.5 * beat, 1.5)  # 歌の切り替え（最大 2.5 拍前）とフェードが収まる長さ
         keep = []
-        cur = 0.0
+        cur = start
         for j in joins:
             keep.append((cur, j["t_from"]))
             cur = j["t_to"]
-        keep.append((cur, dur))
+        keep.append((cur, end))
 
         def S(t):
             return int(round(t * sr))
@@ -1020,6 +1047,14 @@ class Cutter:
             mixw[:, :xf_mix] += head
             mixw[:, -tail.shape[1]:] += tail
             out = np.concatenate([out, mixw, postB], axis=1)
+
+        # 曲の途中から始める・途中で終えるときは、切れ目にプチッと音が出ないよう短いフェードをかける
+        if start > 0:
+            n = min(int(0.01 * sr), out.shape[1])
+            out[:, :n] *= np.linspace(0, 1, n, endpoint=False)
+        if end < dur:
+            n = min(int(0.05 * sr), out.shape[1])
+            out[:, out.shape[1] - n:] *= np.linspace(1, 0, n)
 
         peak = np.abs(out).max()
         if peak > 1.0:
@@ -1189,7 +1224,28 @@ def serve(args):
                         return
                     remain -= len(chunk)
 
+        def _allowed(self, post=False):
+            """この画面からの要求だけを受け付ける.
+
+            127.0.0.1 で待ち受けても、ブラウザで開いたほかのサイトからは要求を送れる（Host を書き換える
+            DNS rebinding や、フォームのクロスオリジン送信）。Host と Origin がこのサーバーであることを確かめ、
+            POST は Content-Type を application/json に限る（ほかのサイトからこれを付けて送るにはプリフライトが
+            要り、このサーバーは CORS を許可しないので、ブラウザが送らない）。
+            """
+            port = self.server.server_address[1]
+            hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            ok = self.headers.get("Host", "") in hosts
+            if post:
+                origin = self.headers.get("Origin")
+                ok = ok and (origin is None or origin in {f"http://{h}" for h in hosts}) and \
+                    self.headers.get("Content-Type", "").split(";")[0].strip() == "application/json"
+            if not ok:
+                self._send(403, b"forbidden", "text/plain")
+            return ok
+
         def do_GET(self):
+            if not self._allowed():
+                return
             if self.path in ("/", "/index.html"):
                 self._send(200, page, "text/html; charset=utf-8")
             elif self.path == "/audio/original":
@@ -1205,8 +1261,12 @@ def serve(args):
                 self._send(404, b"not found", "text/plain")
 
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            if not self._allowed(post=True):
+                return
             try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("要求の形が違います")
                 if self.path == "/api/cut":
                     remove = [r for r in body.get("remove", []) if r]
                     mute = [m for m in body.get("mute", []) if m]
