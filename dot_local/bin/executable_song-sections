@@ -276,8 +276,151 @@ def analysis_data(song: Path):
     phrases, vox = phrase_groups(cache, db, sec_bars)
     bars = [dict(bar=i, start=db[i], end=db[i + 1], vox=round(vox[i], 3)) for i in range(len(db) - 1)]
     return dict(song=str(song), duration=dur, bpm=a1["bpm"], beats=a1["beats"], beat_positions=a1["beat_positions"],
-                attacks=_attacks(song, a1["beats"], cache), downbeats=db, bars=bars,
+                attacks=_attacks(song, a1["beats"], cache), hits=_hits(song, a1, cache), picks=_load_picks(song), downbeats=db, bars=bars,
                 sections=sections, phrases=phrases, cache=str(cache))
+
+
+HITS_VERSION = 5
+HIT_KINDS = ("間のあと", "盛り上がり", "強打", "キメ", "歌い出し")
+
+
+def _hits(song: Path, a1, cache: Path):
+    """音ハメの候補: 映像の切り替えを合わせると気持ちよい「目立つ音」を、種類と点数を付けて返す.
+
+    拍の格子とは別に、どれかのパート（分離したドラム・ベース・その他・歌）が立ち上がった瞬間をすべて候補にし、
+    次の手がかりを 0〜1（曲の中での順位）にして点数にする。
+      - 間のあと: 直前 100ms の音量の谷から直後 60ms の山までの差。一瞬静かになってから鳴る音（キメの
+        「ちゃ・ちゃ・ちゃん」やブレイク明け）。ユーザーが選んだ切り替え位置ともっともよく合った手がかり
+      - 盛り上がり: 直後 1 拍（または 1 小節）の音量が直前より大きい。大きいまま続く所
+      - 強打: ドラムの立ち上がりが、前後 2 小節のドラムの立ち上がりの中央値よりどれだけ強いか
+      - キメ: ドラム・ベース・その他が同時に強く立ち上がる
+      - 歌い出し: 歌が無音から立ち上がる
+    時刻は立ち上がりの強さのピーク（音が大きくなり始めて最初に大きく聞こえる所）。結果は曲ごとにキャッシュする。
+    """
+    out = cache / "hits.json"
+    if out.exists():
+        d = json.loads(out.read_text())
+        if d.get("version") == HITS_VERSION:
+            return d["hits"]
+    import librosa
+    import numpy as np
+
+    sr, hop = 22050, 128  # 5.8ms
+    stem_dir = cache / "demix" / "htdemucs" / "track"
+    if not all((stem_dir / f"{s}.wav").exists() for s in STEMS):
+        return []
+    print("音ハメの候補を探しています…", file=sys.stderr)
+    st = {k: _load(stem_dir / f"{k}.wav", sr) for k in STEMS}
+    mix = _load(_wav(song, cache), sr)
+    n = min(len(mix), *(len(v) for v in st.values()))
+    mix = mix[:n]
+    st = {k: v[:n] for k, v in st.items()}
+    beats = np.asarray(a1["beats"])
+    bpos = np.asarray(a1["beat_positions"])
+    beat = 60.0 / a1["bpm"]
+    fs = sr / hop
+
+    env, ons = {}, {}
+    for k, y in st.items():
+        e = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+        e = e / (np.percentile(e, 99) + 1e-9)
+        env[k] = e
+        ons[k] = librosa.onset.onset_detect(onset_envelope=e, sr=sr, hop_length=hop, units="frames", delta=0.05)
+
+    def db(x):
+        return 20 * np.log10(np.maximum(x, 1e-5))
+
+    L = db(librosa.feature.rms(y=mix, frame_length=1024, hop_length=hop)[0])
+    Lf = db(librosa.feature.rms(y=mix, frame_length=512, hop_length=hop // 2)[0])  # 間を見る細かい音量（2.9ms）
+    vr = db(librosa.feature.rms(y=st["vocals"], frame_length=1024, hop_length=hop)[0])
+    quiet_v, loud_v = np.percentile(vr, 40), np.percentile(vr, 60)
+
+    def mean_db(t0, t1, x=L):
+        a = int(np.clip(round(t0 * fs), 0, len(x) - 1))
+        b = int(np.clip(round(t1 * fs), 0, len(x) - 1))
+        return float(db(np.mean(10 ** (x[a:max(b, a + 1)] / 20))))
+
+    # 30ms 以内の立ち上がりは 1 つにまとめる
+    allp = sorted({int(p) for k in ons for p in ons[k]})
+    heads = []
+    for p in allp:
+        if not heads or p - heads[-1] > int(0.03 * fs):
+            heads.append(p)
+    dpk_t = ons["drums"] / fs
+    dpk_v = env["drums"][ons["drums"]]
+    w = int(0.035 * fs)
+    rows = []
+    for p in heads:
+        t = p / fs
+        sl = slice(max(p - w, 0), p + w + 1)
+        s = {k: float(env[k][sl].max()) for k in env}
+        near = dpk_v[np.abs(dpk_t - t) < 8 * beat]
+        q = 2 * p
+        pre = Lf[max(q - int(0.1 * fs * 2), 0):max(q - 1, 1)].min()
+        post = Lf[q:q + int(0.06 * fs * 2)].max() if q < len(Lf) else pre
+        i = int(np.searchsorted(beats, t) - 1)
+        frac = (t - beats[i]) / (beats[i + 1] - beats[i]) if 0 <= i < len(beats) - 1 else 0.0
+        if frac > 0.88:
+            i, frac = i + 1, frac - 1
+        rows.append(dict(
+            t=t, contrast=float(post - pre), peak=float(post),
+            jump=max(mean_db(t, t + beat) - mean_db(t - beat, t), mean_db(t, t + 4 * beat) - mean_db(t - 4 * beat, t)),
+            acc=s["drums"] / (np.median(near) + 1e-9) if len(near) else 0.0,
+            unison=sum(1 for k in ("drums", "bass", "other") if s[k] > 0.35) * min(s["bass"], s["other"], 1.0),
+            vstart=bool(mean_db(t - 0.4, t - 0.03, vr) < quiet_v and mean_db(t, t + 0.3, vr) > loud_v),
+            vocal=s["vocals"],
+            downbeat=bool(0 <= i < len(bpos) and bpos[i] == 1 and abs(frac) < 0.12)))
+    if not rows:
+        return []
+
+    def rank(key):
+        v = np.array([r[key] for r in rows], dtype=float)
+        return np.argsort(np.argsort(v)) / max(len(v) - 1, 1)
+
+    rc, rp, rj, ra, ru, rv = (rank(k) for k in ("contrast", "peak", "jump", "acc", "unison", "vocal"))
+    hits = []
+    for k, r in enumerate(rows):
+        kinds = {
+            "間のあと": rc[k] * (0.5 + 0.5 * rp[k]),
+            "盛り上がり": rj[k] if r["jump"] > 1.5 else 0.0,
+            "強打": ra[k],
+            "キメ": ru[k] if r["unison"] > 0.35 else 0.0,
+            "歌い出し": rv[k] if r["vstart"] else 0.0,
+        }
+        score = (0.45 * rc[k] + 0.25 * rp[k] + 0.15 * ra[k] + 0.1 * ru[k] + 0.1 * r["vstart"] + 0.1 * r["downbeat"]
+                 + 0.1 * (r["jump"] > 2))
+        kind = max(kinds, key=kinds.get)
+        hits.append(dict(t=round(r["t"], 4), kind=kind, score=round(float(score), 3),
+                         kinds={a: round(float(b), 2) for a, b in kinds.items() if b >= 0.6},
+                         gap=round(r["contrast"], 1), jump=round(r["jump"], 1), acc=round(float(r["acc"]), 2)))
+    # 候補はすべて残す。1 フレームより近い候補は、画面が選んでいる fps に合わせてまとめる（mergeHits）。
+    # どれを使うかは人が画面で選び、点数は丸の大きさにだけ使う
+    out.write_text(json.dumps(dict(version=HITS_VERSION, hits=hits), ensure_ascii=False))
+    return hits
+
+
+def _picks_path(song: Path) -> Path:
+    """画面で選んだ音ハメの点の置き場所（曲のフォルダの analysis/）."""
+    return _default_dir(song) / f"{song.stem}.音ハメ.json"
+
+
+def _load_picks(song: Path):
+    """画面で選んだ音ハメの点（曲の秒、昇順）。まだ選んでいなければ空."""
+    p = _picks_path(song)
+    if not p.exists():
+        return []
+    try:
+        return sorted(float(t) for t in json.loads(p.read_text()).get("picks", []))
+    except (ValueError, TypeError, AttributeError):
+        return []
+
+
+def _save_picks(song: Path, picks):
+    ts = sorted({round(float(t), 4) for t in picks if 0 <= float(t)})
+    p = _picks_path(song)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(dict(version=1, picks=ts), ensure_ascii=False))
+    return ts
 
 
 def _attacks(song: Path, beats, cache: Path):
@@ -306,14 +449,18 @@ def _attacks(song: Path, beats, cache: Path):
     return out
 
 
-def _cut_points(data, every="bar", align="attack", lead=1, fps=24000 / 1001):
+def _cut_points(data, every="bar", align="attack", lead=1, fps=24000 / 1001, picks=None):
     """映像の切り替え点（曲の頭からのフレーム番号）.
 
-    every: beat（拍ごと）/ bar（小節の頭）/ 2bar / 4bar。align: attack（音の立ち上がり）/ beat（検出した拍）。
+    every: beat（拍ごと）/ bar（小節の頭）/ 2bar / 4bar / hits（画面で選んだ音ハメの点 picks。秒）。
+    align: attack（音の立ち上がり）/ beat（検出した拍）。hits では align を使わない。
     lead フレーム前倒しし、フレームへは切り捨てる（映像の切り替えが音より後ろにならない）。
     """
     import math
 
+    if every == "hits":
+        ts = data.get("picks") or [] if picks is None else picks
+        return sorted({f for f in (math.floor((t - lead / fps) * fps + 1e-6) for t in ts) if f >= 0})
     beats, pos_, att = data["beats"], data["beat_positions"], data["attacks"]
     idx = list(range(len(beats)))
     if every != "beat":
@@ -362,7 +509,7 @@ RESOLVE_MODULES = "/Library/Application Support/Blackmagic Design/DaVinci Resolv
 RESOLVE_TAG = "song-sections"
 
 
-def _resolve_markers(song: Path, data, every, align, lead, color="Mint"):
+def _resolve_markers(song: Path, data, every, align, lead, color="Mint", picks=None):
     """Resolve の今のタイムラインで、この曲のクリップに切り替え点のクリップマーカーを打つ.
 
     クリップマーカーの位置はメディア（曲のファイル）の頭から数えたフレームで、クリップを動かしても頭をトリム
@@ -386,7 +533,9 @@ def _resolve_markers(song: Path, data, every, align, lead, color="Mint"):
         raise RuntimeError("Resolve でタイムラインが開かれていません")
     fps = float(tl.GetSetting("timelineFrameRate"))
     fps = {23.976: 24000 / 1001, 29.97: 30000 / 1001, 59.94: 60000 / 1001}.get(round(fps, 3), fps)
-    frames = _cut_points(data, every, align, lead, fps)
+    frames = _cut_points(data, every, align, lead, fps, picks)
+    if not frames:
+        raise RuntimeError("打つ点がありません（音ハメは画面で点を選んでから打ってください）")
     items = []
     for t in range(1, tl.GetTrackCount("audio") + 1):
         for it in tl.GetItemListInTrack("audio", t) or []:
@@ -415,7 +564,8 @@ def _resolve_markers(song: Path, data, every, align, lead, color="Mint"):
             if mine(m.get("customData", "")):
                 removed += bool(it.DeleteMarkerAtFrame(fid))
         for k, f in enumerate(frames, 1):
-            if it.AddMarker(f, color, f"{song.stem} 切り替え {k}", f"{every} / {align} / 前倒し {lead:g}f", 1, tag):
+            how = "音ハメ（選んだ点）" if every == "hits" else f"{every} / {align}"
+            if it.AddMarker(f, color, f"{song.stem} 切り替え {k}", f"{how} / 前倒し {lead:g}f", 1, tag):
                 n += 1
     return dict(timeline=tl.GetName(), clips=len(items), markers=n, removed=removed, fps=round(fps, 3))
 
@@ -433,10 +583,13 @@ def beats_cmd(args):
               f"ほかの曲のマーカーは残っています）")
         return
     fps = args.fps
+    if args.every == "hits" and not data["picks"]:
+        sys.exit(f"音ハメの点がまだ選ばれていません。song-sections {args.song} の画面で選んでください（{_picks_path(song)}）")
     frames = _cut_points(data, args.every, args.align, args.lead, fps)
     od = Path(args.out).resolve() if args.out else _default_dir(song)
     od.mkdir(parents=True, exist_ok=True)
-    name = f"{song.stem}_切り替え点_{args.every}_{args.align}_前倒し{args.lead:g}f_{fps:g}fps"
+    how = f"音ハメ{len(frames)}点" if args.every == "hits" else f"{args.every}_{args.align}"
+    name = f"{song.stem}_切り替え点_{how}_前倒し{args.lead:g}f_{fps:g}fps"
     if args.start != "01:00:00:00" or args.offset:
         name += f"_{args.start.replace(':', '')}から_曲{args.offset:g}秒から"
     edl = od / f"{name}.edl"
@@ -480,6 +633,36 @@ def _peaks(song: Path, n=8000):
     return _peaks_of(_load(song, 8000), n)
 
 
+SPEC_VERSION = 1
+
+
+def _spectrogram(song: Path, cache: Path):
+    """音ハメを選ぶ拡大波形の上に出すスペクトログラム（メル尺度、10ms ごと）.
+
+    低い音ほど行を細かく取るメル尺度で 96 行。音量は曲のいちばん大きい所から -80dB までを 0〜255 にし、
+    低い行から順に 1 列ずつ並べたバイト列を base64 にして返す（画面が色を付けて描く）。曲ごとにキャッシュする。
+    """
+    import base64
+
+    out = cache / "spectrogram.json"
+    if out.exists():
+        d = json.loads(out.read_text())
+        if d.get("version") == SPEC_VERSION:
+            return d
+    import librosa
+    import numpy as np
+
+    sr, hop, n_mels = 22050, 220, 96
+    y = _load(_wav(song, cache), sr)
+    m = librosa.feature.melspectrogram(y=y, sr=sr, n_fft=2048, hop_length=hop, n_mels=n_mels, fmin=30, fmax=sr / 2)
+    db = librosa.power_to_db(m, ref=np.max, top_db=80.0)
+    q = np.clip((db + 80.0) / 80.0 * 255, 0, 255).astype(np.uint8)
+    d = dict(version=SPEC_VERSION, bins=n_mels, hop=hop / sr, frames=int(q.shape[1]), fmin=30, fmax=sr / 2,
+             data=base64.b64encode(q.T.tobytes()).decode())
+    out.write_text(json.dumps(d))
+    return d
+
+
 # 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/song-sections/page.html に置く。
 # __TITLE__ と __DATA__ を曲名と解析結果に置き換えて使う
 PAGE = Path(__file__).resolve().parent.parent / "libexec" / "song-sections" / "page.html"
@@ -488,6 +671,9 @@ PAGE = Path(__file__).resolve().parent.parent / "libexec" / "song-sections" / "p
 def _page(data, song: Path, src: str, server=False):
     payload = dict(data)
     payload["peaks"] = _peaks(song)
+    if data.get("hits"):  # 音ハメを選ぶ拡大波形用（5ms ごと）
+        payload["peaks_fine"] = _peaks(song, int(data["duration"] * 200))
+        payload["spec"] = _spectrogram(song, Path(data["cache"]))
     payload["src"] = src
     payload["server"] = server
     payload["name"] = song.stem
@@ -1085,11 +1271,17 @@ def serve(args):
                                     name=name))
                 elif self.path == "/api/resolve":
                     try:
+                        picks = None
+                        if body.get("every") == "hits":
+                            picks = data["picks"] = _save_picks(song, body.get("picks") or [])
                         r = _resolve_markers(song, data, body.get("every", "bar"), body.get("align", "attack"),
-                                             float(body.get("lead", 1)))
+                                             float(body.get("lead", 1)), picks=picks)
                     except RuntimeError as e:
                         raise ValueError(str(e))
                     self._json(r)
+                elif self.path == "/api/picks":
+                    data["picks"] = _save_picks(song, body.get("picks") or [])
+                    self._json(dict(path=str(_picks_path(song)), n=len(data["picks"])))
                 elif self.path == "/api/save":
                     pv = previews[str(body["id"])]
                     name = pv["name"] + ".wav"
@@ -1161,10 +1353,11 @@ def main():
     v.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
     v.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
     v.set_defaults(fn=serve)
-    b = sp.add_parser("beats", help="映像の切り替え点（拍・小節の頭）を Resolve のマーカー EDL と CSV に書き出す")
+    b = sp.add_parser("beats", help="映像の切り替え点（拍・小節の頭・音ハメの候補）を Resolve のマーカー EDL と CSV に書き出す")
     b.add_argument("song")
-    b.add_argument("--every", choices=("beat", "bar", "2bar", "4bar"), default="bar",
-                   help="間隔: beat（拍ごと）/ bar（小節の頭。既定）/ 2bar / 4bar")
+    b.add_argument("--every", choices=("beat", "bar", "2bar", "4bar", "hits"), default="bar",
+                   help="間隔: beat（拍ごと）/ bar（小節の頭。既定）/ 2bar / 4bar / hits（画面で選んだ音ハメの点。"
+                        "analysis/曲.音ハメ.json）")
     b.add_argument("--align", choices=("attack", "beat"), default="attack",
                    help="attack（音が大きくなり始める瞬間。既定）/ beat（検出した拍）")
     b.add_argument("--lead", type=float, default=1, help="映像を何フレーム前倒しにするか（既定 1）")
