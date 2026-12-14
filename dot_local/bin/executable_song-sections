@@ -366,7 +366,8 @@ def _resolve_markers(song: Path, data, every, align, lead, color="Mint"):
     """Resolve の今のタイムラインで、この曲のクリップの上に切り替え点のマーカーを打つ.
 
     タイムライン上のフレーム = クリップの頭 + 曲のフレーム − クリップの左のトリム。曲のファイルの時間軸で解析して
-    いるので、頭の無音やトリムはこの式で吸収される。前に打ったこのツールのマーカーは消してから打ち直す。
+    いるので、頭の無音やトリムはこの式で吸収される。マーカーには曲ごとの印（customData）を付け、打ち直すときは
+    同じ曲のマーカーだけ消す（ほかの曲のマーカーや、手で打ったマーカーは残る）。
     """
     sys.path.append(os.environ.get("RESOLVE_SCRIPT_API", "").rstrip("/") + "/Modules" if os.environ.get(
         "RESOLVE_SCRIPT_API") else RESOLVE_MODULES)
@@ -392,17 +393,24 @@ def _resolve_markers(song: Path, data, every, align, lead, color="Mint"):
                 items.append(it)
     if not items:
         raise RuntimeError(f"今のタイムライン「{tl.GetName()}」の音声トラックに {song.name} のクリップがありません")
-    tl.DeleteMarkerByCustomData(RESOLVE_TAG)
     t0 = tl.GetStartFrame()
+    tag = f"{RESOLVE_TAG}:{song.name}:{hashlib.sha1(str(song).encode()).hexdigest()[:8]}"
+    spans = [(it.GetStart(), it.GetEnd()) for it in items]
+    removed = 0
+    for fid, m in list((tl.GetMarkers() or {}).items()):
+        cd = m.get("customData", "")
+        # 曲を区別しない古い印（RESOLVE_TAG だけ）は、この曲のクリップの範囲にあるものをこの曲のものとみなす
+        if cd == tag or (cd == RESOLVE_TAG and any(a <= fid + t0 < b for a, b in spans)):
+            removed += bool(tl.DeleteMarkerAtFrame(fid))
     n = 0
     for it in items:
         start, end, left = it.GetStart(), it.GetEnd(), it.GetLeftOffset()
         for f in frames:
             tf = start + f - left
-            if start <= tf < end and tl.AddMarker(tf - t0, color, f"切り替え {n + 1}",
-                                                  f"{every} / {align} / 前倒し {lead:g}f", 1, RESOLVE_TAG):
+            if start <= tf < end and tl.AddMarker(tf - t0, color, f"{song.stem} 切り替え {n + 1}",
+                                                  f"{every} / {align} / 前倒し {lead:g}f", 1, tag):
                 n += 1
-    return dict(timeline=tl.GetName(), clips=len(items), markers=n, fps=round(fps, 3))
+    return dict(timeline=tl.GetName(), clips=len(items), markers=n, removed=removed, fps=round(fps, 3))
 
 
 def beats_cmd(args):
@@ -414,7 +422,7 @@ def beats_cmd(args):
         except RuntimeError as e:
             sys.exit(str(e))
         print(f"Resolve のタイムライン「{r['timeline']}」の {r['clips']} クリップに {r['markers']} 個のマーカーを打ちました"
-              f"（{r['fps']}fps。前に打ったこのツールのマーカーは消しました）")
+              f"（{r['fps']}fps。この曲の前のマーカー {r['removed']} 個は消しました。ほかの曲のマーカーは残っています）")
         return
     fps = args.fps
     frames = _cut_points(data, args.every, args.align, args.lead, fps)
@@ -554,7 +562,7 @@ code{background:rgba(127,127,127,.12);padding:1px 5px;border-radius:4px}
 <div class="row">前倒し <input type="number" id="bLead" value="1" step="1" min="-6" max="12"> フレーム
 fps <select id="bFps"><option value="23.976" selected>23.976</option><option value="24">24</option><option value="25">25</option><option value="29.97">29.97</option><option value="30">30</option><option value="50">50</option><option value="59.94">59.94</option><option value="60">60</option></select></div>
 <div class="row">曲を置いた位置 <input type="text" id="bStart" value="01:00:00:00" style="min-width:110px;width:110px"> 曲の <input type="number" id="bOff" value="0" step="0.01" style="width:70px"> 秒目から再生</div>
-<div class="row"><button id="bRes" hidden title="起動中の Resolve の今のタイムラインで、この曲のクリップの上に打つ（位置・トリム・fps はタイムラインから取る）">Resolve に直接打つ</button><button id="bEdl">マーカーを書き出す（EDL）</button><button id="bCsv">CSV</button><span class="hint" id="bCount"></span></div>
+<div class="row"><button id="bRes" hidden title="起動中の Resolve の今のタイムラインで、この曲のクリップの上に打つ（位置・トリム・fps はタイムラインから取る。打ち直すとこの曲のマーカーだけ置き換わる）">Resolve に直接打つ</button><button id="bEdl">マーカーを書き出す（EDL）</button><button id="bCsv">CSV</button><span class="hint" id="bCount"></span></div>
 <div class="hint" id="bMsg"></div>
 </div><div>
 <div style="display:flex;gap:14px;align-items:center"><div id="flash" style="width:192px;height:108px;border-radius:8px;background:#1e3a8a;display:flex;align-items:center;justify-content:center;color:#fff;font-size:28px;font-variant-numeric:tabular-nums">A</div>
@@ -658,7 +666,7 @@ try{const ac=new (window.AudioContext||window.webkitAudioContext)();const l=(ac.
 function flashTick(){if(!CUTT.length)return;const t=au.currentTime-(+$('bLat').value||0)/1000;let lo=0,hi=CUTT.length;while(lo<hi){const m=(lo+hi)>>1;if(CUTT[m]<=t)lo=m+1;else hi=m}const f=$('flash');const k=lo;const on=k%2===1;f.style.background=on?'#b45309':'#1e3a8a';f.textContent=on?'B':'A'}
 refreshCuts();
 if(!D.attacks)$('beatp').hidden=true;
-if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('/api/resolve',{method:'POST',body:JSON.stringify({every:$('bEvery').value,align:$('bAlign').value,lead:+$('bLead').value||0})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個打ちました（${r.fps}fps。前に打ったこのツールのマーカーは消した）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
+if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('/api/resolve',{method:'POST',body:JSON.stringify({every:$('bEvery').value,align:$('bAlign').value,lead:+$('bLead').value||0})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個打ちました（${r.fps}fps。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
 
 // ---------- 編集とプレビュー（song-sections serve で開いたときだけ） ----------
 const rmRows=[],muRows=[];
