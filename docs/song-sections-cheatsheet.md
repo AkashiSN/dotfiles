@@ -175,6 +175,11 @@ vocals / drums / bass / other（4 パート分離）と guitar / piano（初め�
 
 ## 実装メモ
 
+- 画面（analyze の HTML と serve の画面）は `~/.local/libexec/song-sections/page.html`（chezmoi のソースでは
+  `dot_local/libexec/song-sections/page.html`）。CSS と JavaScript も入った 1 枚で、コマンドが `__TITLE__` と `__DATA__`
+  （解析結果の JSON）を置き換えて使う。コマンドはスクリプトの隣の `../libexec/song-sections/` から読むので、
+  スクリプトだけ別の場所へコピーしても画面は作れない。
+
 - allin1 は NATTEN 0.15 の関数 API（`natten1dqkrpb` など）を使うが、NATTEN は macOS でビルドが通らず、
   新しい版にはその API が無い。スクリプトの中に同じ計算を PyTorch だけで書いたものを持ち、
   `sys.modules["natten"]` に差し込んでから allin1 を読み込む。
