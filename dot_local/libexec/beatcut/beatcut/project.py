@@ -22,7 +22,7 @@ SUFFIX = ".beatcut"
 _LOCK = threading.RLock()  # 状態の読み直し・更新をプロセス内で直列にする
 _HELD: dict[Path, int] = {}  # このプロセスが flock を持っているプロジェクトと、入れ子の深さ（_LOCK の中で読み書きする）
 _ANALYSIS_LOCK = threading.Lock()  # _ANALYSIS_HELD の読み書きだけを守る（解析の間は持たない）
-_ANALYSIS_HELD: dict[Path, int] = {}  # 解析の鍵をこのプロセスが持っているプロジェクトと、入れ子の深さ
+_ANALYSIS_HELD: dict[tuple[Path, int], int] = {}  # 解析の鍵を持っている（プロジェクト, スレッド）と、入れ子の深さ
 
 
 class ProjectError(Exception):
@@ -82,12 +82,13 @@ def analysis_lock(root: Path):
     """解析・分離をプロセスの間で 1 つにする（<root>/.analysis.lock の flock）.
 
     長い処理を包むので _LOCK は取らず、ほかのプロジェクトや同じプロジェクトの更新を止めない。
-    同じプロセスの入れ子では取り直さない（別スレッドは flock で待つ）。
+    鍵を持つスレッド自身の入れ子では取り直さない（同じプロセスの別スレッドも flock で待つ）。
     """
     root = Path(root).resolve()
+    key = (root, threading.get_ident())
     with _ANALYSIS_LOCK:
-        if _ANALYSIS_HELD.get(root):
-            _ANALYSIS_HELD[root] += 1
+        if _ANALYSIS_HELD.get(key):
+            _ANALYSIS_HELD[key] += 1
             nested = True
         else:
             nested = False
@@ -96,18 +97,18 @@ def analysis_lock(root: Path):
             yield
         finally:
             with _ANALYSIS_LOCK:
-                _ANALYSIS_HELD[root] -= 1
+                _ANALYSIS_HELD[key] -= 1
         return
     fd = os.open(root / ".analysis.lock", os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         with _ANALYSIS_LOCK:
-            _ANALYSIS_HELD[root] = 1
+            _ANALYSIS_HELD[key] = 1
         try:
             yield
         finally:
             with _ANALYSIS_LOCK:
-                del _ANALYSIS_HELD[root]
+                del _ANALYSIS_HELD[key]
     finally:
         os.close(fd)  # 閉じると flock も外れる
 

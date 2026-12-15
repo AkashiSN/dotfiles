@@ -217,3 +217,23 @@ def test_analysis_lock_does_not_block_project_update(tmp_path):
         assert done.wait(2)
     t.join()
     assert json.loads((p.root / "project.json").read_text())["k"] == 1
+
+
+def test_analysis_lock_blocks_other_thread(tmp_path):
+    import threading
+
+    from beatcut.project import analysis_lock
+
+    root = Project.create(_song(tmp_path)).root
+    entered = threading.Event()
+
+    def other():
+        with analysis_lock(root):
+            entered.set()
+
+    with analysis_lock(root):
+        t = threading.Thread(target=other)
+        t.start()
+        assert not entered.wait(0.3)
+    assert entered.wait(5)
+    t.join()
