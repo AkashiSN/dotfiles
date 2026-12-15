@@ -3,7 +3,8 @@
 # requires-python = ">=3.11,<3.12"
 # dependencies = [
 #   "allin1==1.1.0",
-#   "madmom @ git+https://github.com/CPJKU/madmom",
+#   # コミットを固定しているので uv は git の取得をせずキャッシュを使う。上げるときはここのコミットを変える
+#   "madmom @ git+https://github.com/CPJKU/madmom@27f032e8947204902c675e5e341a3faf5dc86dae",
 #   "torch>=2.4",
 #   "torchaudio>=2.4",
 #   "demucs>=4.0.1",
