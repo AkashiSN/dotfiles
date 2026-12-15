@@ -9,15 +9,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .analysis import FEATURE_HOP, STEMS, STEMS6, _load_picks, ensure_stems, load, load_view, run_into, stem_path
+from .analysis import FEATURE_HOP, STEMS, STEMS6, ensure_stems, load, load_view, run_into, stem_path
 from .project import Project, ProjectError, file_sha1, write_json_atomic
 
 
 def _song_analysis(project: Project, song: Path) -> dict:
-    """曲のプロジェクトの解析（無ければ作る）に、画面で選んだ音ハメの点を足したもの."""
+    """曲のプロジェクトの解析（無ければ作る）."""
     run_into(project)
     d = load(project)
-    d.update(song=str(song), picks=_load_picks(song))
+    d.update(song=str(song))
     return d
 
 

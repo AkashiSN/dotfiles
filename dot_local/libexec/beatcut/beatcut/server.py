@@ -1,91 +1,217 @@
-"""解析の画面とローカルの HTTP サーバー."""
+"""プロジェクトの画面とローカルの HTTP サーバー.
+
+タブは元の曲（キー ""、/o/）と保存した版（キーは版の stem、/v/<stem>/）。画面で変えたもの（削除の編集・
+作った版・マーカーの状態・表示の状態・最後に開いたタブ）は、そのたびにプロジェクトへ保存する。
+"""
 
 from __future__ import annotations
 
 import html
 import json
-import os
 import re
 import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote, unquote
 
-from .analysis import _peaks, _peaks_of, _save_picks, _picks_path, _spectrogram
-from .cutter import Cutter, default_name, save_cut, song_data
-from .markers import apply_resolve, load_state
-from .project import Project, file_sha1
-
+from . import analysis
+from .analysis import _peaks_of
+from .cutter import Cutter, cut_data, default_name, save_cut
+from .markers import INTERVALS, MarkerState, apply_resolve, export, load_state, merged, save_state, state_hash
+from .project import Project, ProjectError, file_sha1
 
 # 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/beatcut/page.html に置く。
-# __TITLE__ と __DATA__ を曲名と解析結果に置き換えて使う
+# __TITLE__ と __DATA__ をタブの名前と埋め込むデータに置き換えて使う
 PAGE = Path(__file__).resolve().parent.parent / "page.html"
+AUDIO_TYPES = {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}
+FPS = {23.976: 24000 / 1001, 29.97: 30000 / 1001, 59.94: 60000 / 1001}
 
 
-def _payload(data, song: Path, src: str, server=False):
-    """画面に埋め込むデータ（解析結果に波形・スペクトログラムを足したもの）."""
-    payload = dict(data)
-    payload["peaks"] = _peaks(song)
-    if data.get("hits"):  # 音ハメを選ぶ拡大波形用（5ms ごと）
-        payload["peaks_fine"] = _peaks(song, int(data["duration"] * 200))
-        payload["spec"] = _spectrogram(song)
-    payload["src"] = src
-    payload["server"] = server
-    payload["name"] = song.stem
-    return payload
+def tab_url(key: str) -> str:
+    return "/o/" if not key else f"/v/{quote(key)}/"
 
 
-def _render(payload):
+def _render(payload: dict) -> str:
     return PAGE.read_text(encoding="utf-8").replace("__TITLE__", html.escape(payload["name"])).replace(
         "__DATA__", json.dumps(payload, ensure_ascii=False).replace("</", "<\\/"))
 
 
-def _page(data, song: Path, src: str, server=False):
-    return _render(_payload(data, song, src, server))
+def _fps(v) -> float:
+    f = float(v)
+    return FPS.get(round(f, 3), f)
 
 
-def _write_html(path: Path, data, song: Path):
-    path.write_text(_page(data, song, os.path.relpath(song, path.parent)), encoding="utf-8")
+def _settings(body: dict) -> dict:
+    """画面の削除の編集（edit と版の設定に共通の形）を検めて正規化する."""
+    remove, mute = body.get("remove", []), body.get("mute", [])
+    if not isinstance(remove, list) or not isinstance(mute, list):
+        raise ValueError("remove / mute は文字列の並びで送ってください")
+    return dict(remove=[str(r) for r in remove if r], mute=[str(m) for m in mute if m],
+                search=bool(body.get("search", True)), trim=bool(body.get("trim", True)),
+                xfade_ms=float(body.get("xfade_ms", 20.0)))
 
 
-def serve(args):
-    """解析の画面に削除範囲の編集とプレビューを付けて、ローカルの HTTP サーバーで開く.
+def _state(body) -> MarkerState:
+    """画面から受けたマーカーの状態。applied は受け取らない（サーバーだけが書く）."""
+    if not isinstance(body, dict):
+        raise ValueError("マーカーの状態の形が違います")
+    st = MarkerState.from_dict({k: v for k, v in body.items() if k != "applied"})
+    if st.interval not in INTERVALS or st.align not in ("attack", "beat"):
+        raise ValueError(f"マーカーの状態の値が違います（interval={st.interval}, align={st.align}）")
+    st.lead = float(st.lead)
+    return st
 
-    / は渡した曲の画面。画面で保存したファイルは /v/<ファイル名（拡張子なし）>/ に、そのファイルの切り替え点・音ハメを
-    選ぶ画面を開く（初めて開いたときに作る）。渡した曲が切った版なら、切り替え点・音ハメの画面だけを開く（削除の編集は
-    しない）。プレビューの版は音が変わったときだけ増やす（同じ音なら前の版を指す）。
-    """
-    import shutil
-    import tempfile
-    from urllib.parse import quote, unquote
-    import threading
-    import webbrowser
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    song = Path(args.song).resolve()
-    print("解析結果を読み込んでいます…", file=sys.stderr)
-    data = song_data(song)
-    project, _ = Project.for_input(song)
-    cutter = None if "cut_from" in data else Cutter(project)
-    # 画面ごとの曲・解析・HTML。"" が渡した曲、ほかは保存したファイル（キーはファイル名の拡張子なし）
-    # 画面の HTML は開くたびに、そのときの音ハメの点を入れて作る（保存した点が読み込み直しで戻らないように）
-    views = {"": dict(song=song, data=data, payload=_payload(data, song, "audio/original", server=True))}
-    tmp = Path(tempfile.mkdtemp(prefix="beatcut-"))
-    previews = {}
-    saved = {}  # 画面で保存したファイル: ファイル名の拡張子なし → パス
-    lock = threading.Lock()
-    vlock = threading.Lock()
+class App:
+    """サーバーが持つもの: プロジェクト、タブごとの解析と画面の波形、つなぎ直し用の Cutter."""
 
-    def view_of(key):
-        if key in views:
-            return views[key]
-        if key not in saved:
-            return None
-        with vlock:
-            if key not in views:
-                dst = saved[key]
-                print(f"{dst.name} の切り替え点の画面を作っています…", file=sys.stderr)
-                d = song_data(dst)
-                views[key] = dict(song=dst, data=d, payload=_payload(d, dst, "audio/original", server=True))
-        return views[key]
+    def __init__(self, project: Project, resolve=None):
+        self.project = project
+        self.resolve = resolve  # None なら打つときに起動中の Resolve へ繋ぐ
+        self._data: dict[str, dict] = {}
+        self._views: dict[str, dict] = {}
+        self._cutter: Cutter | None = None
+        self.lock = threading.Lock()  # 解析の読み込みとキャッシュ
+        self.cut_lock = threading.Lock()  # つなぎ直しと版の番号
+        self.mlock = threading.RLock()  # マーカーの状態の読み直し〜保存（applied を取りこぼさない）
+
+    # タブ ----------------------------------------------------------------------------
+    def keys(self) -> list[str]:
+        return [""] + list(self.project.state.get("cuts", {}))
+
+    def has(self, key: str) -> bool:
+        if not key or key in self.project.state.get("cuts", {}):
+            return True
+        self.project.reload()  # ほかのハンドル（CLI など）が保存した版
+        return key in self.project.state.get("cuts", {})
+
+    def file(self, key: str) -> Path:
+        return self.project.song if not key else self.project.root / self.project.state["cuts"][key]["file"]
+
+    def data(self, key: str) -> dict:
+        with self.lock:
+            if key not in self._data:
+                self._data[key] = analysis.load(self.project) if not key else cut_data(self.project, key)
+            return self._data[key]
+
+    def view(self, key: str) -> dict:
+        """タブの音の波形とスペクトログラム。元の曲は凍結した view.json、版はその音から作る."""
+        with self.lock:
+            if key not in self._views:
+                self._views[key] = analysis.load_view(self.project) if not key else analysis.view_of(self.file(key))
+            return self._views[key]
+
+    def cutter(self) -> Cutter:
+        if self._cutter is None:
+            self._cutter = Cutter(self.project)
+        return self._cutter
+
+    def tab_summary(self, key: str) -> dict:
+        d = self.data(key)
+        st = load_state(self.project, key)
+        return dict(key=key, label=key or self.project.song.stem, url=tab_url(key), duration=d["duration"],
+                    markers=len(merged(d, st)), applied=st.applied is not None and st.applied == state_hash(d, st))
+
+    def summary(self) -> dict:
+        self.project.reload()
+        s = self.project.state
+        return dict(name=self.project.root.name, song=s["song"], last_tab=s.get("last_tab", ""), edit=s["edit"],
+                    previews=[self.card(p) for p in s.get("previews", [])],
+                    tabs=[self.tab_summary(k) for k in self.keys()])
+
+    @staticmethod
+    def card(p: dict) -> dict:
+        return dict(p["card"], id=p["id"], url=f"/preview/{p['id']}.flac", settings=p["settings"])
+
+    def payload(self, key: str) -> dict:
+        p = dict(self.data(key))
+        p.update(self.view(key))
+        st = load_state(self.project, key)
+        summary = self.summary()
+        p.update(key=key, name=key or self.project.song.stem, src="audio", server=True, project=summary,
+                 markers=dict(st.to_dict(), state_hash=state_hash(self.data(key), st)),
+                 view=self.project.state.get("view", {}).get(key, {}))
+        if not key:
+            p.update(edit=summary["edit"], previews=summary["previews"])
+        return p
+
+    # マーカー --------------------------------------------------------------------------
+    def save_markers(self, key: str, st: MarkerState) -> dict:
+        """受けた状態を保存する（applied はディスクの値を残す）."""
+        with self.mlock:
+            st.applied = load_state(self.project, key).applied
+            save_state(self.project, key, st)
+        return dict(state_hash=state_hash(self.data(key), st), applied=st.applied)
+
+    def apply(self, key: str, st: MarkerState) -> dict:
+        with self.mlock:
+            self.save_markers(key, st)
+            try:
+                r = apply_resolve(self.project, key, self.file(key), self.data(key), st, resolve=self.resolve)
+            except RuntimeError as e:
+                raise ValueError(str(e)) from None
+            cur = load_state(self.project, key)
+        return dict(r, state_hash=state_hash(self.data(key), cur), applied=cur.applied)
+
+    # 版 -------------------------------------------------------------------------------
+    def make_preview(self, settings: dict) -> dict:
+        """設定どおりにつなぎ、前の版と音が違えば previews/<id>.flac に置いて previews に記録する."""
+        if not settings["remove"] and not settings["trim"]:
+            raise ValueError("削除する範囲がありません")
+        with self.cut_lock:
+            c = self.cutter()
+            out, joins, keep = c.render(settings["remove"], settings["mute"], settings["search"], settings["xfade_ms"],
+                                        settings["trim"])
+            with tempfile.TemporaryDirectory() as td:
+                wav = Path(td) / "cut.wav"
+                c.write(out, wav)
+                h = file_sha1(wav)
+            self.project.reload()
+            previews = self.project.state.get("previews", [])
+            same = next((p["id"] for p in previews if p["hash"] == h), None)
+            if same:
+                return dict(same=same)
+            pid = str(max((int(p["id"]) for p in previews), default=0) + 1)
+            dst = self.project.previews_dir / f"{pid}.flac"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(f".{pid}.tmp.flac")
+            c.write(out, tmp)
+            tmp.replace(dst)
+            card = dict(duration=out.shape[1] / c.sr, joins=joins, kept=keep, peaks=_peaks_of(out.mean(0)[::5]),
+                        trimmed=list(c.trimmed), name=default_name(self.project.song.stem, **settings))
+            entry = dict(id=pid, settings=settings, hash=h, keep=[[float(a), float(b)] for a, b in keep],
+                         head_cut=float(c.head_cut), joins=joins, card=card)
+            self.project.update(lambda s: s.setdefault("previews", []).append(entry))
+        return self.card(entry)
+
+    def preview(self, pid: str) -> dict:
+        self.project.reload()
+        p = next((p for p in self.project.state.get("previews", []) if p["id"] == pid), None)
+        if p is None:
+            raise KeyError(f"版 {pid} はありません")
+        return p
+
+    def save_preview(self, pid: str) -> dict:
+        import soundfile as sf
+
+        p = self.preview(pid)
+        src = self.project.previews_dir / f"{pid}.flac"
+        if not src.is_file():
+            raise ProjectError(f"版 {pid} の音声がありません: previews/{pid}.flac")
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "cut.wav"
+            x, sr = sf.read(str(src), always_2d=True)
+            sf.write(str(wav), x, sr, subtype="PCM_24")
+            dst, written = save_cut(self.project, wav, p["settings"], p["keep"], p["head_cut"], p["joins"])
+        print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"), file=sys.stderr)
+        return dict(path=str(dst), written=written, tab=tab_url(dst.stem))
+
+
+def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServer:
+    """127.0.0.1:port で待ち受けるサーバー（port=0 なら空いている所）。resolve は Resolve の代わりに使うオブジェクト."""
+    app = App(project, resolve)
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -101,6 +227,16 @@ def serve(args):
 
         def _json(self, obj, code=200):
             self._send(code, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+        def _text(self, code, msg):
+            self._send(code, msg.encode(), "text/plain; charset=utf-8")
+
+        def _redirect(self, code, loc):
+            self.send_response(code)
+            self.send_header("Location", loc)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
 
         def _file(self, path: Path, ctype):
             # <audio> のシークには Range 要求への応答が要る
@@ -151,127 +287,116 @@ def serve(args):
                 self._send(403, b"forbidden", "text/plain")
             return ok
 
-        def _route(self):
-            """要求のパスを（画面, 画面の中のパス）に分ける。/v/<版>/… は保存した版の画面、ほかは渡した曲の画面."""
-            path = self.path.split("?")[0]
-            if not path.startswith("/v/"):
-                return views[""], path
-            _, _, key, *rest = path.split("/", 3)
-            return view_of(unquote(key)), "/" + (rest[0] if rest else "")
+        def _tab(self, path):
+            """/o/… と /v/<stem>/… を（タブのキー, タブの中のパス）に分ける。タブの外なら None."""
+            m = re.fullmatch(r"/o(/.*)?", path) or re.fullmatch(r"/v/([^/]+)(/.*)?", path)
+            if not m:
+                return None
+            key = "" if path.startswith("/o") else unquote(m.group(1))
+            return key, m.groups()[-1]
+
+        def _body(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("要求の形が違います")
+            return body
 
         def do_GET(self):
             if not self._allowed():
                 return
             path = self.path.split("?")[0]
-            if re.fullmatch(r"/v/[^/]+", path):  # 画面の中の相対パスが解決できるよう、/ で終わる形へ
-                self.send_response(301)
-                self.send_header("Location", path + "/")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
             try:
-                v, path = self._route()
-            except Exception as e:  # 保存した版の画面を作れなかった
-                self._send(500, f"この版の画面を作れません: {e}".encode(), "text/plain; charset=utf-8")
-                return
-            if v is None:
-                self._send(404, b"not found", "text/plain")
-            elif path in ("/", "/index.html"):
-                self._send(200, _render(dict(v["payload"], picks=v["data"].get("picks", []))).encode(), "text/html; charset=utf-8")
-            elif path == "/audio/original":
-                ext = v["song"].suffix.lower().lstrip(".")
-                self._file(v["song"], {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}.get(ext, "audio/" + ext))
-            elif path.startswith("/preview/") and v is views[""]:
-                pid = path.split("/")[-1].split(".")[0]
-                if pid in previews:
-                    self._file(previews[pid]["path"], "audio/wav")
+                if path == "/":
+                    project.reload()
+                    key = project.state.get("last_tab", "")
+                    self._redirect(302, tab_url(key if app.has(key) else ""))
+                elif path == "/api/project":
+                    self._json(app.summary())
+                elif m := re.fullmatch(r"/preview/(\d+)\.flac", path):
+                    app.preview(m.group(1))
+                    self._file(project.previews_dir / f"{m.group(1)}.flac", "audio/flac")
+                elif t := self._tab(path):
+                    self._get_tab(path, *t)
                 else:
-                    self._send(404, b"not found", "text/plain")
+                    self._text(404, "not found")
+            except (ProjectError, KeyError) as e:
+                self._text(404 if isinstance(e, KeyError) else 500, f"開けません: {e}")
+
+        def _get_tab(self, path, key, sub):
+            if not app.has(key):
+                self._text(404, "not found")
+            elif sub is None:  # 画面の中の相対パスが解決できるよう、/ で終わる形へ
+                self._redirect(301, path + "/")
+            elif sub in ("/", "/index.html"):
+                page = _render(app.payload(key))
+                project.update(lambda s: s.__setitem__("last_tab", key))
+                self._send(200, page.encode(), "text/html; charset=utf-8")
+            elif sub == "/audio":
+                f = app.file(key)
+                ext = f.suffix.lower().lstrip(".")
+                self._file(f, AUDIO_TYPES.get(ext, "audio/" + ext))
+            elif sub == "/api/markers":
+                with app.mlock:
+                    st = load_state(project, key)
+                self._json(dict(st.to_dict(), state_hash=state_hash(app.data(key), st)))
             else:
-                self._send(404, b"not found", "text/plain")
+                self._text(404, "not found")
 
         def do_POST(self):
             if not self._allowed(post=True):
                 return
+            path = self.path.split("?")[0]
             try:
-                v, path = self._route()
-                if v is None:
-                    self._send(404, b"not found", "text/plain")
-                    return
-                vsong, vdata = v["song"], v["data"]
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-                if not isinstance(body, dict):
-                    raise ValueError("要求の形が違います")
-                if path in ("/api/cut", "/api/save") and (v is not views[""] or cutter is None):
-                    raise ValueError("切った版はこの画面では切れません。元の曲の画面で切ってください")
-                if path == "/api/cut":
-                    remove = [r for r in body.get("remove", []) if r]
-                    mute = [m for m in body.get("mute", []) if m]
-                    settings = dict(remove=remove, mute=mute, search=bool(body.get("search", True)),
-                                    trim=bool(body.get("trim", True)), xfade_ms=float(body.get("xfade_ms", 20)))
-                    if not remove and not settings["trim"]:
-                        raise ValueError("削除する範囲がありません")
-                    with lock:
-                        out, joins, keep = cutter.render(remove, mute, settings["search"], settings["xfade_ms"],
-                                                         settings["trim"])
-                        trimmed, head_cut = cutter.trimmed, cutter.head_cut
-                        pid = str(len(previews) + 1)
-                        wav = tmp / f"{pid}.wav"
-                        cutter.write(out, wav)
-                        h = file_sha1(wav)
-                        same = next((k for k, p in previews.items() if p["hash"] == h), None)
-                        if same:  # 前の版と同じ音なので、版を増やさずその版を指す
-                            wav.unlink()
-                            self._json(dict(same=same))
-                            return
-                        name = default_name(song.stem, **settings)
-                        previews[pid] = dict(path=wav, name=name, keep=keep, head_cut=head_cut, settings=settings,
-                                             joins=joins, hash=h)
-                    self._json(dict(id=pid, url=f"/preview/{pid}.wav", duration=out.shape[1] / cutter.sr,
-                                    joins=joins, kept=keep, peaks=_peaks_of(out.mean(0)[::5]), trimmed=trimmed,
-                                    name=name))
-                elif path == "/api/resolve":
-                    try:
-                        hits = body.get("every") == "hits"
-                        if hits:
-                            vdata["picks"] = _save_picks(vsong, body.get("picks") or [])
-                            if "cut_from" in vdata:
-                                vdata["cut_from"]["picks_from_song"] = False
-                        key = "" if vsong == project.song else vsong.stem
-                        r = apply_resolve(project, key, vsong, vdata, load_state(project, key))
-                    except RuntimeError as e:
-                        raise ValueError(str(e))
-                    self._json(r)
-                elif path == "/api/picks":
-                    vdata["picks"] = _save_picks(vsong, body.get("picks") or [])
-                    if "cut_from" in vdata:
-                        vdata["cut_from"]["picks_from_song"] = False
-                    self._json(dict(path=str(_picks_path(vsong)), n=len(vdata["picks"])))
+                body = self._body()
+                if path == "/api/edit":
+                    edit = _settings(body)
+                    project.update(lambda s: s.__setitem__("edit", edit))
+                    self._json(dict(ok=True))
+                elif path == "/api/cut":
+                    self._json(app.make_preview(_settings(body)))
                 elif path == "/api/save":
-                    pid = str(body["id"])
-                    pv = previews[pid]
-                    # プロジェクトの cuts/ に中身のハッシュ付きの名前で置き（同じ音なら書かない）、切り替え点・音ハメを
-                    # 選ぶ画面（/v/<ファイル名>/）のために、元の曲のどこを使っているかを project.json に残す
-                    dst, written = save_cut(project, pv["path"], pv["settings"], pv["keep"], pv["head_cut"],
-                                            pv["joins"])
-                    saved[dst.stem] = dst
-                    print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"),
-                          file=sys.stderr)
-                    self._json(dict(path=str(dst), written=written, beats=f"/v/{quote(dst.stem)}/"))
+                    self._json(app.save_preview(str(body["id"])))
+                elif (t := self._tab(path)) and app.has(t[0]):
+                    self._post_tab(*t, body)
                 else:
-                    self._send(404, b"not found", "text/plain")
-            except (ValueError, KeyError) as e:
+                    self._text(404, "not found")
+            except (ValueError, KeyError, TypeError, ProjectError) as e:
                 self._json(dict(error=str(e)), 400)
 
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), H)
-    url = f"http://127.0.0.1:{srv.server_address[1]}/"
-    print(f"→ {url}（Ctrl-C で終了。保存先 {project.cuts_dir}）", file=sys.stderr)
-    if not args.no_open:
+        def _post_tab(self, key, sub, body):
+            if sub == "/api/markers":
+                self._json(app.save_markers(key, _state(body)))
+            elif sub == "/api/resolve":
+                self._json(app.apply(key, _state(body.get("state"))))
+            elif sub == "/api/export":
+                st = _state(body.get("state"))
+                app.save_markers(key, st)
+                edl, csv = export(project, key, app.data(key), st, _fps(body.get("fps", 24000 / 1001)),
+                                  str(body.get("start", "01:00:00:00")), float(body.get("offset", 0.0)))
+                self._json(dict(edl=edl.relative_to(project.root).as_posix(),
+                                csv=csv.relative_to(project.root).as_posix()))
+            elif sub == "/api/view":
+                project.update(lambda s: s.setdefault("view", {}).__setitem__(key, body))
+                self._json(dict(ok=True))
+            else:
+                self._text(404, "not found")
+
+    return ThreadingHTTPServer(("127.0.0.1", port), H)
+
+
+def serve(project: Project, tab: str, port: int = 8765, open_browser: bool = True) -> None:
+    """プロジェクトの画面をローカルのサーバーで開く。tab は開くタブ（Project.for_input が決めたもの）."""
+    import webbrowser
+
+    srv = make_server(project, port)
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    url = base + tab_url(tab)
+    print(f"→ {url}（Ctrl-C で終了。プロジェクト {project.root}）", file=sys.stderr)
+    if open_browser:
         webbrowser.open(url)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
+        srv.server_close()

@@ -73,6 +73,10 @@ class Project:
     def markers_dir(self) -> Path:
         return self.root / "markers"
 
+    @property
+    def previews_dir(self) -> Path:
+        return self.root / "previews"
+
     def save(self) -> None:
         write_json_atomic(self._json, self.state)
 

@@ -435,30 +435,6 @@ def _hits(project: Project, a1):
     return hits
 
 
-def _picks_path(song: Path) -> Path:
-    """画面で選んだ音ハメの点の置き場所（曲のフォルダの analysis/）."""
-    return _default_dir(song) / f"{song.stem}.音ハメ.json"
-
-
-def _load_picks(song: Path):
-    """画面で選んだ音ハメの点（曲の秒、昇順）。まだ選んでいなければ空."""
-    p = _picks_path(song)
-    if not p.exists():
-        return []
-    try:
-        return sorted(float(t) for t in json.loads(p.read_text()).get("picks", []))
-    except (ValueError, TypeError, AttributeError):
-        return []
-
-
-def _save_picks(song: Path, picks):
-    ts = sorted({round(float(t), 4) for t in picks if 0 <= float(t)})
-    p = _picks_path(song)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(dict(version=1, picks=ts), ensure_ascii=False))
-    return ts
-
-
 def _attacks(project: Project, beats):
     """拍ごとに、実際に音が大きくなり始める瞬間（音の立ち上がり）の時刻を返す.
 
@@ -516,13 +492,16 @@ def _spectrogram(song: Path):
                 data=base64.b64encode(q.T.tobytes()).decode())
 
 
-def _view(project: Project) -> dict:
+def view_of(path: Path) -> dict:
     """画面の波形（全体と 5ms ごと）とスペクトログラム."""
     import soundfile as sf
 
-    dur = sf.info(str(project.song)).duration
-    return dict(peaks=_peaks(project.song), peaks_fine=_peaks(project.song, int(dur * 200)),
-                spec=_spectrogram(project.song))
+    dur = sf.info(str(path)).duration
+    return dict(peaks=_peaks(path), peaks_fine=_peaks(path, int(dur * 200)), spec=_spectrogram(path))
+
+
+def _view(project: Project) -> dict:
+    return view_of(project.song)
 
 
 # --------------------------------------------------------------------------------------

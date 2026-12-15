@@ -1,0 +1,235 @@
+import json
+import re
+import threading
+import urllib.error
+import urllib.request
+from urllib.parse import quote
+
+import pytest
+
+import fixture
+from beatcut.markers import load_state
+from beatcut.project import Project
+from beatcut.server import make_server
+
+CUT = dict(remove=["8-12"], mute=[], search=True, trim=True, xfade_ms=20.0)
+
+
+def start(project, resolve=None):
+    s = make_server(project, 0, resolve=resolve)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+
+def stop(s):
+    s.shutdown()
+    s.server_close()
+
+
+def _url(s, path):
+    return f"http://127.0.0.1:{s.server_address[1]}{path}"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def get(s, path, raw=False):
+    with urllib.request.urlopen(_url(s, path)) as r:
+        b = r.read()
+    return b if raw else b.decode()
+
+
+def get_json(s, path):
+    return json.loads(get(s, path))
+
+
+def post(s, path, body, code=200):
+    req = urllib.request.Request(_url(s, path), data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req) as r:
+            assert r.status == code
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        assert e.code == code, e.read()
+        return json.loads(e.read())
+
+
+def location(s, path):
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        opener.open(_url(s, path))
+    except urllib.error.HTTPError as e:
+        assert e.code in (301, 302)
+        return e.headers["Location"]
+    pytest.fail("no redirect")
+
+
+def page_data(html):
+    return json.loads(re.search(r"const D=(.*?);\n", html).group(1))
+
+
+@pytest.fixture(scope="module")
+def base(tmp_path_factory):
+    return fixture.make_project(tmp_path_factory.mktemp("base"), seconds=40.0)
+
+
+@pytest.fixture
+def proj(base, tmp_path):
+    import shutil
+
+    root = tmp_path / base.root.name
+    shutil.copytree(base.root, root)
+    return Project.open(root)
+
+
+@pytest.fixture
+def srv(proj):
+    s = start(proj, resolve=fixture.FakeResolve([proj.song]))
+    yield s
+    stop(s)
+
+
+def _cut_and_save(s):
+    r = post(s, "/api/cut", CUT)
+    return post(s, "/api/save", {"id": r["id"]})
+
+
+def test_root_redirects_to_last_tab(srv):
+    assert location(srv, "/") == "/o/"
+    saved = _cut_and_save(srv)
+    assert saved["tab"].startswith("/v/")
+    get(srv, saved["tab"])
+    assert location(srv, "/") == saved["tab"]
+    get(srv, "/o/")
+    assert location(srv, "/") == "/o/"
+
+
+def test_tab_page_payload(srv, proj):
+    d = page_data(get(srv, "/o/"))
+    assert d["key"] == "" and d["src"] == "audio" and d["peaks"] and "spec" in d
+    assert d["edit"]["remove"] == [] and d["previews"] == []
+    assert d["markers"]["interval"] == "bar"
+    assert [t["key"] for t in d["project"]["tabs"]] == [""]
+    tab = d["project"]["tabs"][0]
+    assert tab["markers"] > 0 and tab["applied"] is False and tab["duration"] == pytest.approx(40.0)
+    assert get(srv, "/o/audio", raw=True)[:4] == b"fLaC"
+
+
+def test_edit_and_previews_survive_restart(tmp_path):
+    p = fixture.make_project(tmp_path, seconds=40.0)
+    s = start(p)
+    post(s, "/api/edit", dict(CUT, search=False))
+    r = post(s, "/api/cut", CUT)
+    assert r["url"] == f"/preview/{r['id']}.flac" and r["duration"] < 40
+    assert post(s, "/api/cut", CUT) == {"same": r["id"]}
+    stop(s)
+    s2 = start(Project.open(p.root))
+    page = get(s2, "/o/")
+    assert '"8-12"' in page
+    d = page_data(page)
+    assert d["edit"]["search"] is False
+    assert [c["id"] for c in d["previews"]] == [r["id"]] and d["previews"][0]["duration"] == r["duration"]
+    assert r["id"] in json.dumps(get_json(s2, "/api/project"))
+    flac = (p.root / "previews" / f"{r['id']}.flac")
+    before = flac.stat().st_mtime_ns
+    assert get(s2, f"/preview/{r['id']}.flac", raw=True)[:4] == b"fLaC"
+    assert flac.stat().st_mtime_ns == before
+    stop(s2)
+
+
+def test_markers_get_reads_disk_latest(srv):
+    post(srv, "/o/api/markers", {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [1.0]})
+    post(srv, "/o/api/markers", {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [2.0]})
+    assert get_json(srv, "/o/api/markers")["picks"] == [2.0]
+
+
+def _tab(s, key):
+    return next(t for t in get_json(s, "/api/project")["tabs"] if t["key"] == key)
+
+
+def test_unapplied_after_change(srv):
+    st = {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [1.3]}
+    r = post(srv, "/o/api/resolve", {"state": st})
+    assert r["failed"] == 0 and r["markers"] > 0
+    assert _tab(srv, "")["applied"] is True
+    post(srv, "/o/api/markers", dict(st, picks=[1.3, 5.3]))
+    assert _tab(srv, "")["applied"] is False
+
+
+def test_resolve_uses_state_in_request(proj):
+    fake = fixture.FakeResolve([proj.song])
+    s = start(proj, resolve=fake)
+    try:
+        st = {"interval": "none", "align": "attack", "lead": 0.0, "excluded": [], "picks": [2.5]}
+        r = post(s, "/o/api/resolve", {"state": st})
+        assert r["markers"] == 1
+        assert list(fake.clip(proj.song).markers) == [60]  # 2.5 秒 × 24fps
+        assert load_state(proj, "").picks == [2.5]
+    finally:
+        stop(s)
+
+
+def test_client_cannot_set_applied(srv, proj):
+    r = post(srv, "/o/api/markers",
+             {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [], "applied": "forged"})
+    assert r["applied"] is None and r["state_hash"]
+    assert load_state(proj, "").applied is None
+    assert _tab(srv, "")["applied"] is False
+
+
+def test_export_uses_state_in_request(srv, proj):
+    st = {"interval": "none", "align": "attack", "lead": 0.0, "excluded": [], "picks": [1.0, 2.0]}
+    r = post(srv, "/o/api/export", {"state": st, "fps": "23.976", "start": "01:00:00:00", "offset": 0.0})
+    edl = proj.root / r["edl"]
+    assert edl.is_file() and "2本" in edl.name and (proj.root / r["csv"]).is_file()
+    assert load_state(proj, "").picks == [1.0, 2.0]
+
+
+def test_view_state_survives_restart(tmp_path):
+    p = fixture.make_project(tmp_path, seconds=20.0)
+    s = start(p)
+    view = {"span": 8, "vt0": 3.5, "t": 4.25, "fps": "29.97", "start": "01:00:00:00", "offset": 0.0, "lat": 0,
+            "gap": 12}
+    post(s, "/o/api/view", view)
+    stop(s)
+    s2 = start(Project.open(p.root))
+    d = page_data(get(s2, "/o/"))
+    assert {k: d["view"][k] for k in ("span", "vt0", "t")} == {"span": 8, "vt0": 3.5, "t": 4.25}
+    stop(s2)
+
+
+def test_save_opens_cut_tab(srv, proj):
+    saved = _cut_and_save(srv)
+    stem = next(iter(proj.state["cuts"]))
+    assert saved["tab"] == f"/v/{quote(stem)}/" and saved["written"] is True
+    d = page_data(get(srv, saved["tab"]))
+    assert d["key"] == stem and d["cut_from"]["orig"]["removed"]
+    assert "edit" not in d
+    assert [t["key"] for t in d["project"]["tabs"]] == ["", stem]
+    assert get(srv, saved["tab"] + "audio", raw=True)[:4] == b"RIFF"
+    assert post(srv, "/api/save", {"id": "1"})["written"] is False
+
+
+def test_open_project_whose_last_tab_is_cut(srv, proj):
+    saved = _cut_and_save(srv)
+    get(srv, saved["tab"])
+    s2 = start(Project.open(proj.root))
+    try:
+        assert location(s2, "/") == saved["tab"]
+        assert page_data(get(s2, saved["tab"]))["cut_from"]
+    finally:
+        stop(s2)
+
+
+def test_rejects_foreign_origin_and_unknown_tab(srv):
+    req = urllib.request.Request(_url(srv, "/api/edit"), data=b"{}", method="POST",
+                                 headers={"Content-Type": "application/json", "Origin": "http://evil.example"})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req)
+    assert e.value.code == 403
+    with pytest.raises(urllib.error.HTTPError) as e:
+        get(srv, "/v/nope/")
+    assert e.value.code == 404

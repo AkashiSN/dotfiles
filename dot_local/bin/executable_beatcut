@@ -50,7 +50,7 @@ from pathlib import Path
 # パッケージは bin の隣の libexec/beatcut にある（リポジトリでも ~/.local でも同じ相対位置）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "beatcut"))
 
-from beatcut.analysis import _default_dir, _picks_path, load, run_into  # noqa: E402
+from beatcut.analysis import _default_dir, load, run_into  # noqa: E402
 from beatcut.cutter import Cutter, _mmss, cut_data, default_name, place_by_hash, save_cut, song_data  # noqa: E402
 from beatcut.markers import _cut_points, _markers_edl, _parse_tc, _tc, apply_resolve, load_state  # noqa: E402
 from beatcut.project import Project, ProjectError  # noqa: E402
@@ -60,13 +60,11 @@ from beatcut.server import serve  # noqa: E402
 def beats_cmd(args):
     song = Path(args.song).resolve()
     data = song_data(song)
-    if args.every == "hits" and data.get("cut_from", {}).get("picks_from_song"):
-        print(f"この版ではまだ音ハメの点を選んでいないので、{data['cut_from']['song']} で選んだ点のうち残した所を使います",
-              file=sys.stderr)
+    p, key = Project.for_input(song)
+    key = key if key in p.state.get("cuts", {}) else ""
+    data["picks"] = load_state(p, key).picks
     if args.resolve:
         try:
-            p, key = Project.for_input(song)
-            key = key if key in p.state.get("cuts", {}) else ""
             r = apply_resolve(p, key, song if key else p.song, data, load_state(p, key))
         except RuntimeError as e:
             sys.exit(str(e))
@@ -76,7 +74,7 @@ def beats_cmd(args):
         return
     fps = args.fps
     if args.every == "hits" and not data.get("picks"):
-        sys.exit(f"音ハメの点がまだ選ばれていません。beatcut {args.song} の画面で選んでください（{_picks_path(song)}）")
+        sys.exit(f"音ハメの点がまだ選ばれていません。beatcut {args.song} の画面で選んでください")
     frames = _cut_points(data, args.every, args.align, args.lead, fps)
     od = Path(args.out).resolve() if args.out else _default_dir(song)
     od.mkdir(parents=True, exist_ok=True)
@@ -164,9 +162,17 @@ def cut(args):
 
 
 def open_(args):
-    """解析して HTML と JSON を書き出し、そのまま画面（サーバー）を開く."""
+    """解析して、そのまま画面（サーバー）を開く."""
     analyze(args)
-    serve(args)
+    serve_cmd(args)
+
+
+def serve_cmd(args):
+    try:
+        p, tab = Project.for_input(Path(args.song).resolve())
+    except ProjectError as e:
+        sys.exit(str(e))
+    serve(p, tab if tab in p.state.get("cuts", {}) else "", args.port, not args.no_open)
 
 
 COMMANDS = ("open", "analyze", "cut", "serve", "beats")
@@ -180,7 +186,6 @@ def main():
     sp = p.add_subparsers(dest="cmd", required=True)
     o = sp.add_parser("open", help="解析して HTML を書き出し、画面（ローカルのサーバー）を開く。「beatcut 曲」と同じ")
     o.add_argument("song")
-    o.add_argument("-o", "--out", help="解析結果と「保存」の書き出し先（既定: 曲のフォルダの analysis/）")
     o.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
     o.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
     o.set_defaults(fn=open_)
@@ -204,10 +209,9 @@ def main():
     c.set_defaults(fn=cut)
     v = sp.add_parser("serve", help="解析の画面で削除範囲を選び、つないだ音をその場で聴く（ローカルのサーバー）")
     v.add_argument("song")
-    v.add_argument("-o", "--out", help="「保存」で書き出す先（既定: 曲のフォルダの analysis/）")
     v.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
     v.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
-    v.set_defaults(fn=serve)
+    v.set_defaults(fn=serve_cmd)
     b = sp.add_parser("beats", help="映像の切り替え点（拍・小節の頭・音ハメの候補）を Resolve のマーカー EDL と CSV に書き出す")
     b.add_argument("song")
     b.add_argument("--every", choices=("beat", "bar", "2bar", "4bar", "hits"), default="bar",

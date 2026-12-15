@@ -30,7 +30,7 @@ def test_cut_version_is_not_analyzed(tmp_path, monkeypatch, cmd):
     cut, _ = save_cut(p, tmp_path / "w.wav", dict(remove=["8-12"], mute=[], search=True, trim=True, xfade_ms=20.0),
                       keep, c.head_cut, joins)
     monkeypatch.setattr(m, "run_into", lambda *a, **k: pytest.fail("analyzed the cut version"))
-    monkeypatch.setattr(m, "serve", lambda args: None)
-    args = argparse.Namespace(song=str(cut), cmd=cmd, out=None)
+    monkeypatch.setattr(m, "serve", lambda *a, **k: None)
+    args = argparse.Namespace(song=str(cut), cmd=cmd, out=None, port=0, no_open=True)
     m.analyze(args) if cmd == "analyze" else m.open_(args)
     assert not (p.cuts_dir / f"{cut.stem}.beatcut").exists()
