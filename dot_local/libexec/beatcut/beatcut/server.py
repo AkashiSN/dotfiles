@@ -9,10 +9,10 @@ import re
 import sys
 from pathlib import Path
 
-from .analysis import _default_dir, _peaks, _peaks_of, _save_picks, _picks_path, _spectrogram
-from .cutter import Cutter, _save_cut_map, default_name, place_by_hash, song_data
+from .analysis import _peaks, _peaks_of, _save_picks, _picks_path, _spectrogram
+from .cutter import Cutter, default_name, save_cut, song_data
 from .markers import _resolve_markers
-from .project import file_sha1
+from .project import Project, file_sha1
 
 
 # 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/beatcut/page.html に置く。
@@ -61,10 +61,10 @@ def serve(args):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     song = Path(args.song).resolve()
-    outdir = Path(args.out).resolve() if args.out else _default_dir(song)
     print("解析結果を読み込んでいます…", file=sys.stderr)
     data = song_data(song)
-    cutter = None if "cut_from" in data else Cutter(song)
+    project, _ = Project.for_input(song)
+    cutter = None if "cut_from" in data else Cutter(project)
     # 画面ごとの曲・解析・HTML。"" が渡した曲、ほかは保存したファイル（キーはファイル名の拡張子なし）
     # 画面の HTML は開くたびに、そのときの音ハメの点を入れて作る（保存した点が読み込み直しで戻らないように）
     views = {"": dict(song=song, data=data, payload=_payload(data, song, "audio/original", server=True))}
@@ -177,7 +177,7 @@ def serve(args):
             if v is None:
                 self._send(404, b"not found", "text/plain")
             elif path in ("/", "/index.html"):
-                self._send(200, _render(dict(v["payload"], picks=v["data"]["picks"])).encode(), "text/html; charset=utf-8")
+                self._send(200, _render(dict(v["payload"], picks=v["data"].get("picks", []))).encode(), "text/html; charset=utf-8")
             elif path == "/audio/original":
                 ext = v["song"].suffix.lower().lstrip(".")
                 self._file(v["song"], {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}.get(ext, "audio/" + ext))
@@ -226,7 +226,7 @@ def serve(args):
                             return
                         name = default_name(song.stem, **settings)
                         previews[pid] = dict(path=wav, name=name, keep=keep, head_cut=head_cut, settings=settings,
-                                             hash=h)
+                                             joins=joins, hash=h)
                     self._json(dict(id=pid, url=f"/preview/{pid}.wav", duration=out.shape[1] / cutter.sr,
                                     joins=joins, kept=keep, peaks=_peaks_of(out.mean(0)[::5]), trimmed=trimmed,
                                     name=name))
@@ -250,10 +250,10 @@ def serve(args):
                 elif path == "/api/save":
                     pid = str(body["id"])
                     pv = previews[pid]
-                    # 名前に中身のハッシュを付けるので、同じ音のファイルが既にあれば書かず、上書きもしない
-                    dst, written = place_by_hash(pv["path"], outdir, pv["name"])
-                    # 切り替え点・音ハメを選ぶ画面（/v/<ファイル名>/）のために、元の曲のどこを使っているかを残す
-                    _save_cut_map(dst, song, pv["keep"], pv["head_cut"], pv["settings"])
+                    # プロジェクトの cuts/ に中身のハッシュ付きの名前で置き（同じ音なら書かない）、切り替え点・音ハメを
+                    # 選ぶ画面（/v/<ファイル名>/）のために、元の曲のどこを使っているかを project.json に残す
+                    dst, written = save_cut(project, pv["path"], pv["settings"], pv["keep"], pv["head_cut"],
+                                            pv["joins"])
                     saved[dst.stem] = dst
                     print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"),
                           file=sys.stderr)
@@ -265,7 +265,7 @@ def serve(args):
 
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), H)
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
-    print(f"→ {url}（Ctrl-C で終了。保存先 {outdir}）", file=sys.stderr)
+    print(f"→ {url}（Ctrl-C で終了。保存先 {project.cuts_dir}）", file=sys.stderr)
     if not args.no_open:
         webbrowser.open(url)
     try:

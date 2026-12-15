@@ -36,8 +36,8 @@ cut や画面の「保存」で書き出したファイル（切った版）を�
 
 例:
   beatcut song.flac                                     # 解析 → 画面を開く
-  beatcut cut song.flac --remove 8-16 --remove 48-56   # → analysis/song_削除8-16_48-56.wav
-  beatcut analysis/song_削除8-16_48-56.wav              # 切った版の切り替え点・音ハメを選ぶ
+  beatcut cut song.flac --remove 8-16 --remove 48-56   # → song.beatcut/cuts/song_削除8-16_48-56_<ハッシュ>.wav
+  beatcut song.beatcut/cuts/song_削除8-16_48-56_<ハッシュ>.wav  # 切った版の切り替え点・音ハメを選ぶ
     （小節番号は analyze の HTML / JSON の bar。範囲は「始まり-終わり」で終わりは含まない）
 """
 
@@ -50,7 +50,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "beatcut"))
 
 from beatcut.analysis import _default_dir, _picks_path, load, run_into  # noqa: E402
-from beatcut.cutter import Cutter, _cut_map, _mmss, _save_cut_map, default_name, place_by_hash, song_data  # noqa: E402
+from beatcut.cutter import Cutter, _mmss, cut_data, default_name, place_by_hash, save_cut, song_data  # noqa: E402
 from beatcut.markers import _cut_points, _markers_edl, _parse_tc, _resolve_markers, _tc  # noqa: E402
 from beatcut.project import Project, ProjectError  # noqa: E402
 from beatcut.server import serve  # noqa: E402
@@ -72,7 +72,7 @@ def beats_cmd(args):
               f"ほかの曲のマーカーは残っています）")
         return
     fps = args.fps
-    if args.every == "hits" and not data["picks"]:
+    if args.every == "hits" and not data.get("picks"):
         sys.exit(f"音ハメの点がまだ選ばれていません。beatcut {args.song} の画面で選んでください（{_picks_path(song)}）")
     frames = _cut_points(data, args.every, args.align, args.lead, fps)
     od = Path(args.out).resolve() if args.out else _default_dir(song)
@@ -100,17 +100,17 @@ def analyze(args):
     切った版は解析せず、プロジェクトも作らない（元の曲の解析を切った版の時刻へ移したものを使う）。
     """
     song = Path(args.song).resolve()
-    if _cut_map(song):
-        out = song_data(song)
-        where = f"{out['cut_from']['song']} の解析を移したもの"
-    else:
-        try:
-            p, _ = Project.for_input(song)
+    try:
+        p, key = Project.for_input(song)
+        if key and key in p.state["cuts"]:
+            out = cut_data(p, key)
+            where = f"{out['cut_from']['song']} の解析を移したもの"
+        else:
             run_into(p)
             out = load(p)
-        except ProjectError as e:
-            sys.exit(str(e))
-        where = str(p.analysis_dir)
+            where = str(p.analysis_dir)
+    except ProjectError as e:
+        sys.exit(str(e))
     for s in out["sections"]:
         print(f"[{s['index']:2d}] bar {s['bar0']:3d}-{s['bar1']:3d}  {s['start']:7.2f}-{s['end']:7.2f}s  {s['label']}")
     print("phrases: " + " ".join(f"{ph['bar0']}:{ph['group']}" for ph in out["phrases"]))
@@ -127,27 +127,31 @@ def _join_line(j):
 def cut(args):
     if not args.remove and not args.trim:
         sys.exit("--remove を指定してください")
-    c = Cutter(Path(args.song).resolve())
-    try:
-        out, joins, keep = c.render(args.remove, args.mute or [], args.search, args.xfade_ms, args.trim)
-    except ValueError as e:
-        sys.exit(str(e))
-    dst = Path(args.output) if args.output else _default_dir(c.song)
-    note = ""
-    if dst.is_dir() or not dst.suffix:  # 既定の名前: 設定 + 中身のハッシュ。同じ中身が既にあれば書かない
-        import tempfile
+    import tempfile
 
-        stem = default_name(c.song.stem, args.remove, args.mute or [], args.search, args.trim, args.xfade_ms)
+    try:
+        p, _ = Project.for_input(Path(args.song).resolve())
+        run_into(p)
+        c = Cutter(p)
+        out, joins, keep = c.render(args.remove, args.mute or [], args.search, args.xfade_ms, args.trim)
+    except (ValueError, ProjectError) as e:
+        sys.exit(str(e))
+    settings = dict(remove=args.remove, mute=args.mute or [], search=args.search, trim=args.trim,
+                    xfade_ms=args.xfade_ms)
+    dst = Path(args.output) if args.output else None
+    note = ""
+    if dst is None or dst.is_dir() or not dst.suffix:  # 既定の名前: 設定 + 中身のハッシュ。同じ中身が既にあれば書かない
         with tempfile.TemporaryDirectory() as td:
             w = Path(td) / "cut.wav"
             c.write(out, w)
-            dst, written = place_by_hash(w, dst, stem)
+            if dst is None:  # プロジェクトの cuts/ に置き、元の曲との対応を残す
+                dst, written = save_cut(p, w, settings, keep, c.head_cut, joins)
+            else:
+                dst, written = place_by_hash(w, dst, default_name(c.song.stem, **settings))
         note = "" if written else "  （同じ中身のファイルがあるので書き出さなかった）"
     else:
         dst.parent.mkdir(parents=True, exist_ok=True)
         c.write(out, dst)
-    _save_cut_map(dst, c.song, keep, c.head_cut, dict(remove=args.remove, mute=args.mute or [], search=args.search,
-                                                    trim=args.trim, xfade_ms=args.xfade_ms))
     h, t = c.trimmed
     print(f"{dst}  {_mmss(out.shape[1] / c.sr)}（元 {_mmss(c.dur)}）" + (f"  前の無音 {h:.2f} 秒・後ろの無音 {t:.2f} 秒を削除" if h or t else "") + note)
     for j in joins:
@@ -185,7 +189,7 @@ def main():
     c.add_argument("song")
     c.add_argument("--remove", action="append", default=[], metavar="BAR0-BAR1",
                    help="削除する小節（終わりは含まない）。40.5 のように半端も可（3 拍目の頭）。複数指定可")
-    c.add_argument("-o", "--output", help="書き出す先。ディレクトリならその中に既定の名前で（既定: 曲のフォルダの analysis/。"
+    c.add_argument("-o", "--output", help="書き出す先。ディレクトリならその中に既定の名前で（既定: プロジェクトの cuts/。"
                                           "名前は 曲名_削除8-24_40-56_<中身のハッシュ 8 桁> のように設定と中身が分かるもの。同じ中身が既にあれば書かない）")
     c.add_argument("--no-search", dest="search", action="store_false",
                    help="つなぎ位置を前後 1 小節から探さず、指定した小節の頭で切る")

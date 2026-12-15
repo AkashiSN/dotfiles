@@ -1,30 +1,23 @@
-"""削除範囲を指定して曲をつなぐ（Cutter）と、書き出す名前・切った版の移し替え."""
+"""削除範囲を指定して曲をつなぐ（Cutter）と、切った版の保存・元の曲の解析の移し替え.
+
+Cutter はプロジェクトの中のファイル（曲・凍結した解析・分離音・特徴量・つなぎ目の決定）だけを読むので、
+プロジェクトを別の場所・別の Mac へ運んでも、同じ設定なら同じ音を作る。
+"""
 
 from __future__ import annotations
 
 import json
-import re
-import sys
 from pathlib import Path
 
-from .analysis import (FEATURE_HOP, MODELS, STEMS, STEMS6, _load_picks, _picks_path, align_stem, ensure_stems,
-                       features_of, load, run_into, stem_path)
-from .project import Project, file_sha1
+from .analysis import FEATURE_HOP, STEMS, STEMS6, _load_picks, ensure_stems, load, load_view, run_into, stem_path
+from .project import Project, ProjectError, file_sha1, write_json_atomic
 
 
-def _song_analysis(song: Path) -> dict:
+def _song_analysis(project: Project, song: Path) -> dict:
     """曲のプロジェクトの解析（無ければ作る）に、画面で選んだ音ハメの点を足したもの."""
-    p, _ = Project.for_input(song)
-    run_into(p)
-    d = load(p)
+    run_into(project)
+    d = load(project)
     d.update(song=str(song), picks=_load_picks(song))
-    return d
-
-
-def _cut_cache_dir(cut: Path) -> Path:
-    """切った版が元の曲のどこを使っているか（cut.json）の置き場所."""
-    d = MODELS.parent / "cuts" / file_sha1(cut)[:16]
-    d.mkdir(parents=True, exist_ok=True)
     return d
 
 
@@ -57,39 +50,64 @@ def _mmss(t):
     return f"{int(t // 60)}:{t % 60:04.1f}"
 
 
-class Cutter:
-    """曲・歌の分離結果・特徴量を読み込んでおき、削除範囲を変えながら何度でもつなぎ直す."""
+def joins_key(remove, search) -> str:
+    """つなぎ目の決定（analysis/joins.json）のキー: 正規化した削除範囲と、前後 1 小節を探すか."""
+    return json.dumps(dict(remove=[[a, b] for a, b in _parse_ranges(remove)], search=bool(search)),
+                      sort_keys=True, separators=(",", ":"))
 
-    def __init__(self, song: Path):
+
+def _joins_path(project: Project) -> Path:
+    return project.analysis_dir / "joins.json"
+
+
+class Cutter:
+    """プロジェクトの曲・分離音・特徴量を読み込んでおき、削除範囲を変えながら何度でもつなぎ直す."""
+
+    def __init__(self, project: Project):
         import numpy as np
         import soundfile as sf
 
-        self.song = song
-        self.project, _ = Project.for_input(song)
-        run_into(self.project)
-        a1 = load(self.project)
-        y, sr = sf.read(str(song), always_2d=True)
+        self.project = project
+        self.song = project.song
+        a1 = load(project)
+        y, sr = sf.read(str(self.song), always_2d=True)
         self.y = y.T.astype(np.float64)  # (ch, n)
         self.sr = sr
-        self.voc = self.read_stem(stem_path(self.project, "roformer", "vocals"))
+        self.voc = self.read_stem(stem_path(project, "roformer", "vocals"))
         db = list(a1["downbeats"])
         self.dur = self.y.shape[1] / sr
         if db[-1] < self.dur - 0.5:
             db.append(self.dur)
         self.db = db
         self.beat = 60.0 / a1["bpm"]
+        # つなぎ目の前後 W 秒は分離音源から合成する（歌の切り替えは最大 2.5 拍前後、そこにフェードが収まる長さ）
+        self.W = max(3.5 * self.beat, 1.5)
         self._parts = {}
 
-        # つなぎ目を探す特徴量（和音・音色・歌の音量の包絡・サンプルの差の大きさ）
-        self.hop = FEATURE_HOP
-        f = features_of(self.y, sr, self.voc)
-        self.C, self.Mz, self.vr, self.vref, self.jump_p9999 = f["C"], f["Mz"], f["vr"], f["vref"], f["jump_p9999"]
+        # つなぎ目を探す特徴量（和音・音色・歌の音量の包絡・サンプルの差の大きさ）は凍結した features.npz から読む
+        f = project.analysis_dir / "features.npz"
+        if not f.is_file():
+            raise ProjectError("解析の一部が欠けています: analysis/features.npz")
+        with np.load(f) as z:
+            self.C, self.Mz, self.vr = z["C"], z["Mz"], z["vr"]
+            self.vref, self.jump_p9999 = float(z["vref"]), float(z["jump_p9999"])
 
     def read_stem(self, path):
+        """分離音を（ch, サンプル）で読む。曲と同じサンプルレートで凍結してあるので再サンプルしない."""
+        import numpy as np
         import soundfile as sf
 
+        if not Path(path).is_file():
+            raise ProjectError(f"分離音がありません: {Path(path).relative_to(self.project.root).as_posix()}")
         x, ssr = sf.read(str(path), always_2d=True)
-        return align_stem(x.T, ssr, self.sr, self.y.shape[0], self.y.shape[1])
+        if ssr != self.sr:
+            raise ProjectError(f"分離音のサンプルレートが曲と違います（{ssr} Hz / 曲 {self.sr} Hz）: "
+                               f"{Path(path).relative_to(self.project.root).as_posix()}")
+        x = x.T.astype(np.float64)
+        ch, n = self.y.shape
+        if x.shape[0] != ch:
+            x = np.repeat(x.mean(0, keepdims=True), ch, 0)
+        return np.pad(x, ((0, 0), (0, max(0, n - x.shape[1]))))[:, :n]
 
     def pos(self, b):
         """小節番号（40.5 = 40 小節の真ん中 = 3 拍目の頭）を秒にする."""
@@ -119,8 +137,7 @@ class Cutter:
         import librosa
         import numpy as np
 
-        y, voc, sr, db, beat, pos, vox_at = self.y, self.voc, self.sr, self.db, self.beat, self.pos, self.vox_at
-        dur = self.dur
+        y, voc, sr, db, pos, dur = self.y, self.voc, self.sr, self.db, self.pos, self.dur
 
         # 指定した小節で楽器を 1 つ消す（例: ギターソロの頭だけ残して歌の語尾を伸ばすときにギターを抜く）。
         # 元の音からその楽器を引くと分離の誤差が残るので、その区間はほかの楽器の分離結果を足し合わせて作る
@@ -167,7 +184,48 @@ class Cutter:
         # 伴奏 = 元の音 − 歌。分離の誤差も伴奏側に入るので、歌 + 伴奏 は元の音と完全に一致する
         inst = y - voc
 
-        C, Mz, hop = self.C, self.Mz, self.hop
+        last = len(db) - 1  # 最後の小節の終わり（曲の終わり）
+        ranges = _parse_ranges(remove)
+        # 曲の頭から・曲の終わりまでの削除は、つながずにそこから始める / そこで終える
+        if ranges and ranges[0][0] <= 0 and ranges[0][1] >= last:
+            raise ValueError("残る部分がありません")
+        start, end = 0.0, dur
+        if ranges and ranges[0][0] <= 0:
+            start = pos(ranges.pop(0)[1])
+        if ranges and ranges[-1][1] >= last:
+            end = pos(ranges.pop()[0])
+        if not start < end:
+            raise ValueError("残る部分がありません")
+
+        # つなぎ目の決定は、同じ削除範囲・探索の指定なら記録したものを使う（探索の計算は環境で僅かにずれうる）
+        key = joins_key(remove, search)
+        jp = _joins_path(self.project)
+        rec = json.loads(jp.read_text(encoding="utf-8")) if jp.is_file() else {}
+        chosen = rec.get(key, {}).get("chosen")
+        if chosen is None or len(chosen) != len(ranges):
+            chosen = self._search(ranges, search, start, end)
+            rec[key] = dict(chosen=chosen)
+            write_json_atomic(jp, rec)
+
+        joins = []
+        for c in chosen:
+            joins.append(dict(bar_from=c["ia"], bar_to=c["ib"], t_from=c["ta"], t_to=c["tb"], score=round(c["score"], 3),
+                              vocal_out=round(c["ra"], 3), vocal_in=round(c["rb"], 3),
+                              vocal_level=round(c["vcost"], 3)))
+        return self._assemble(y, voc, inst, joins, start, end, xfade_ms, trim_silence)
+
+    def _search(self, ranges, search, start, end):
+        """削除範囲ごとのつなぎ目（前後 1 小節ずらした組から、和音・音色と歌の途切れ目でいちばん良いもの）を選ぶ.
+
+        ranges は曲の頭・終わりの削除を除いた範囲、start / end は残す部分の始まりと終わり（秒）。
+        範囲ごとに ia, ib（小節）・ta, tb（秒）・ra, rb（歌を止める / 入れる位置の ta からの秒）・score・vcost を返す。
+        """
+        import librosa
+        import numpy as np
+
+        db, beat, pos, vox_at, W = self.db, self.beat, self.pos, self.vox_at, self.W
+        C, Mz, hop = self.C, self.Mz, FEATURE_HOP
+        last = len(db) - 1
 
         def ctx(t, sign):
             """t の直前（sign=-1）または直後（+1）の 2 拍の特徴."""
@@ -205,21 +263,6 @@ class Cutter:
                     if best is None or c < best[0]:
                         best = (c, float(ra), float(rb))
             return best
-
-        # つなぎ目の前後 W 秒は分離音源から合成する（歌の切り替えは最大 2.5 拍前後、そこにフェードが収まる長さ）
-        W = max(3.5 * beat, 1.5)
-        last = len(db) - 1  # 最後の小節の終わり（曲の終わり）
-        ranges = _parse_ranges(remove)
-        # 曲の頭から・曲の終わりまでの削除は、つながずにそこから始める / そこで終える
-        if ranges and ranges[0][0] <= 0 and ranges[0][1] >= last:
-            raise ValueError("残る部分がありません")
-        start, end = 0.0, dur
-        if ranges and ranges[0][0] <= 0:
-            start = pos(ranges.pop(0)[1])
-        if ranges and ranges[-1][1] >= last:
-            end = pos(ranges.pop()[0])
-        if not start < end:
-            raise ValueError("残る部分がありません")
 
         def fail(a, b):
             return ValueError(f"範囲 {a:g}-{b:g} はつなげません: 小節は 0〜{last} で、つなぎ目の前後には残す部分が "
@@ -267,10 +310,14 @@ class Cutter:
                 chosen.append(cands[i][k])
                 k = dp[i][k][1]
             chosen.reverse()
-        joins = []
-        for _, sc, ia, ib, (vcost, ra, rb), ta, tb in chosen:
-            joins.append(dict(bar_from=ia, bar_to=ib, t_from=ta, t_to=tb, score=round(sc, 3), vocal_out=round(ra, 3),
-                              vocal_in=round(rb, 3), vocal_level=round(vcost, 3)))
+        return [dict(ia=float(ia), ib=float(ib), ra=float(ra), rb=float(rb), ta=float(ta), tb=float(tb), score=float(sc),
+                     vcost=float(vcost)) for _, sc, ia, ib, (vcost, ra, rb), ta, tb in chosen]
+
+    def _assemble(self, y, voc, inst, joins, start, end, xfade_ms, trim_silence):
+        """つなぎ目の決定から、つないだ音とつなぎ目の情報（警告を含む）・残した区間を作る."""
+        import numpy as np
+
+        sr, dur, vox_at, W = self.sr, self.dur, self.vox_at, self.W
 
         # 出力を組み立てる: 元の音を区間ごとにつなぎ、つなぎ目の前後 W 秒だけ分離音源から合成する
         keep = []
@@ -456,111 +503,57 @@ def place_by_hash(src: Path, d: Path, stem: str):
     raise ValueError(f"{dst} が別の中身で既にあります")
 
 # --------------------------------------------------------------------------------------
-# 切った版（cut や画面の「保存」で書き出したファイル）の拍・音ハメ
+# 切った版（cuts/ に保存したファイル）と、その拍・音ハメ
 # --------------------------------------------------------------------------------------
 # 切った版は解析し直さず、元の曲の解析（拍・小節の頭・音ハメの候補・セクション）を切った版の時刻へ移す。
-# 元の曲で検出した拍がそのまま使え、つなぎ目の前後で検出がずれることもない。
-CUTMAP_VERSION = 1
-AUDIO_EXTS = (".flac", ".wav", ".mp3", ".m4a", ".aac", ".aiff", ".aif", ".ogg")
-_NUM = r"\d+(?:\.\d+)?"
-_RANGE = rf"{_NUM}-{_NUM}"
-# default_name が付ける名前: 曲名_削除8-24_40-56[_guitar40-40.5抜き][_探索なし][_無音残し][_xfade40ms][_<ハッシュ>]
-_CUT_NAME = re.compile(rf"^(?P<base>.+)_(?:削除(?P<rm>{_RANGE}(?:_{_RANGE})*)|無音削除)"
-                       rf"(?P<opts>(?:_(?:[a-z]+{_RANGE}抜き|探索なし|無音残し|xfade{_NUM}ms))*)"
-                       r"(?:_(?P<hash>[0-9a-f]{8,40}))?$")  # 書き出すときに付ける中身のハッシュ（無い名前も読む）
-
-
-def _save_cut_map(dst: Path, song: Path, keep, head_cut, settings):
-    """切った版が元の曲のどこを使っているかを、切った版のキャッシュに残す.
+# 元の曲のどこを使っているかは、保存したときに project.json の cuts に残す。
+def save_cut(project: Project, wav: Path, settings: dict, keep, head_cut: float, joins: list) -> tuple[Path, bool]:
+    """つないだ音 wav を cuts/<設定の名前>_<中身のハッシュ>.wav に置き、元の曲との対応を project.json に残す.
 
     keep は元の曲で残した区間（秒）の並びで、切った版ではこの順に続き、頭の無音 head_cut 秒が削られている。
+    同じ中身のファイルが既にあれば書かない。（置いたパス, 書いたか）を返す。
     """
-    info = dict(version=CUTMAP_VERSION, song=str(song), keep=[[float(a), float(b)] for a, b in keep],
-                head_cut=float(head_cut), **settings)
-    (_cut_cache_dir(dst) / "cut.json").write_text(json.dumps(info, ensure_ascii=False))
-    return info
+    stem = default_name(project.song.stem, settings["remove"], settings.get("mute") or [], settings.get("search", True),
+                        settings.get("trim", True), settings.get("xfade_ms", 20.0))
+    dst, written = place_by_hash(Path(wav), project.cuts_dir, stem)
+    info = dict(file=dst.relative_to(project.root).as_posix(), sha1=file_sha1(dst),
+                remove=list(settings["remove"]), mute=list(settings.get("mute") or []),
+                search=bool(settings.get("search", True)), trim=bool(settings.get("trim", True)),
+                xfade_ms=float(settings.get("xfade_ms", 20.0)),
+                keep=[[float(a), float(b)] for a, b in keep], head_cut=float(head_cut),
+                joins=[{k: float(j[k]) for k in ("t_out", "bar_from", "bar_to", "t_from", "t_to")} for j in joins])
+    project.update(lambda s: s.setdefault("cuts", {}).__setitem__(dst.stem, info))
+    return dst, written
 
 
-def _parse_cut_name(stem):
-    """default_name が付けた名前から（元の曲名, 設定）を読む。その形の名前でなければ None."""
-    m = _CUT_NAME.match(stem)
-    if not m:
-        return None
-    s = dict(remove=m["rm"].split("_") if m["rm"] else [], mute=[], search=True, trim=True, xfade_ms=20.0)
-    for tok in filter(None, m["opts"].split("_")):
-        if tok == "探索なし":
-            s["search"] = False
-        elif tok == "無音残し":
-            s["trim"] = False
-        elif tok.startswith("xfade"):
-            s["xfade_ms"] = float(tok[5:-2])
-        else:
-            mm = re.fullmatch(rf"([a-z]+)({_RANGE})抜き", tok)
-            s["mute"].append(f"{mm[1]}:{mm[2]}")
-    named = stem[: m.start("hash") - 1] if m["hash"] else stem
-    return (m["base"], s) if default_name(m["base"], **s) == named else None
+def _bar_at(downbeats, t):
+    """元の曲の t 秒を小節番号にする（pos の逆。40.5 = 40 小節の真ん中）."""
+    import numpy as np
+
+    db = downbeats
+    if t >= db[-1]:
+        b = len(db) - 1
+    else:
+        i = min(max(int(np.searchsorted(db, t, side="right")) - 1, 0), len(db) - 2)
+        b = round(i + (t - db[i]) / (db[i + 1] - db[i]), 3)
+    return int(b) if float(b).is_integer() else b
 
 
-def _find_original(cut: Path, base: str):
-    """切った版の元の曲: 同じフォルダか、切った版が analysis/ の中ならその上のフォルダにある、名前が base の音声."""
-    dirs = [cut.parent] + ([cut.parent.parent] if cut.parent.name == "analysis" else [])
-    for d in dirs:
-        for ext in AUDIO_EXTS:
-            p = d / f"{base}{ext}"
-            if p.exists() and p.resolve() != cut:
-                return p.resolve()
-    return None
+def cut_data(project: Project, key: str) -> dict:
+    """元の曲の解析を、切った版 cuts/<key> の時刻へ移す（曲の解析と同じ形に cut_from を足したもの）.
 
-
-def _cut_map(cut: Path):
-    """cut が切った版なら、元の曲のどこを使っているか（_save_cut_map の形）。切った版でなければ None.
-
-    書き出したときにキャッシュへ残した対応を使う。無ければ（別の Mac へ持ってきた、キャッシュを消した等）
-    名前の設定で元の曲から作り直し、中身が同じことを確かめてから対応を残す。
+    小節番号は切った版の頭から数え直す。cut_from には、つなぎ目（切った版の秒）と、元の曲の全体マップ用の
+    orig（長さ・セクション・波形・削った所）と、つなぎ目ごとのラベル用の cut_joins を入れる。
     """
-    p = _cut_cache_dir(cut) / "cut.json"
-    if p.exists():
-        info = json.loads(p.read_text())
-        if info.get("version") == CUTMAP_VERSION and Path(info["song"]).exists():
-            return info
-    parsed = _parse_cut_name(cut.stem)
-    if not parsed:
-        return None
-    base, s = parsed
-    song = _find_original(cut, base)
-    if song is None:
-        print(f"{cut.name} は {base} を切った版の名前ですが、元の曲が見つからないので、このファイルだけで解析します",
-              file=sys.stderr)
-        return None
     import numpy as np
     import soundfile as sf
 
-    print(f"{cut.name} を {song.name} から作り直し、元の曲のどこを使っているか調べています…", file=sys.stderr)
-    c = Cutter(song)
     try:
-        out, _, keep = c.render(s["remove"], s["mute"], s["search"], s["xfade_ms"], s["trim"])
-    except ValueError as e:
-        print(f"{cut.name} を名前の設定で作り直せないので、このファイルだけで解析します（{e}）", file=sys.stderr)
-        return None
-    x, sr = sf.read(str(cut), always_2d=True)
-    if sr != c.sr or x.shape != out.T.shape or np.abs(x - out.T).max() > 1e-3:
-        print(f"{cut.name} は、名前の設定で {song.name} から作り直した音と中身が違うので、このファイルだけで解析します",
-              file=sys.stderr)
-        return None
-    return _save_cut_map(cut, song, keep, c.head_cut, s)
-
-
-def _cut_data(cut: Path, info):
-    """元の曲の解析を、切った版の時刻へ移す（_song_analysis と同じ形）.
-
-    小節番号は切った版の頭から数え直す。つなぎ目は cut_from.joins（切った版の秒）。音ハメの点は、切った版で
-    まだ選んでいなければ、元の曲で選んだ点のうち残した所を移して最初の案にする（保存はしない）。
-    """
-    import numpy as np
-    import soundfile as sf
-
-    song = Path(info["song"])
-    src = _song_analysis(song)
+        info = project.state["cuts"][key]
+    except KeyError:
+        raise ProjectError(f"{key} はこのプロジェクトに保存した版ではありません") from None
+    cut = project.root / info["file"]
+    src = load(project)
     dur = sf.info(str(cut)).duration
     segs, o = [], -info["head_cut"]
     for a, b in info["keep"]:
@@ -629,16 +622,27 @@ def _cut_data(cut: Path, info):
         if run:
             phrases.append(dict(bar0=run[0], bar1=run[-1] + 1, group=p["group"]))
 
-    own = _picks_path(cut).exists()
-    picks = _load_picks(cut) if own else sorted({u for u in map(m, src["picks"]) if u is not None})
-    cut_from = dict(song=song.name, remove=info.get("remove", []), mute=info.get("mute", []),
-                    joins=[round(o, 3) for _, _, o in segs[1:] if 0 < o < dur], picks_from_song=bool(not own and picks))
+    # 元の曲で削った所（残した区間の外）: [元の秒の始まり, 終わり, 小節の始まり, 終わり]
+    odur = src["duration"]
+    removed, prev = [], 0.0
+    for a, b in info["keep"] + [[odur, odur]]:
+        if a - prev > 1e-6:
+            removed.append([round(prev, 3), round(a, 3), _bar_at(sdb, prev), _bar_at(sdb, a)])
+        prev = b
+    orig = dict(duration=odur, sections=src["sections"], peaks=load_view(project)["peaks"], removed=removed)
+    cut_joins = [{k: j[k] for k in ("t_out", "bar_from", "bar_to", "t_from", "t_to")} for j in info["joins"]]
+    cut_from = dict(song=project.song.name, remove=info.get("remove", []), mute=info.get("mute", []),
+                    joins=[round(o, 3) for _, _, o in segs[1:] if 0 < o < dur], orig=orig, cut_joins=cut_joins)
     return dict(song=str(cut), duration=dur, bpm=src["bpm"], beats=beats, beat_positions=bpos, attacks=att, hits=hits,
-                picks=picks, downbeats=db, bars=bars, sections=sections, phrases=phrases, cut_from=cut_from)
+                downbeats=db, bars=bars, sections=sections, phrases=phrases, cut_from=cut_from)
 
 
-def song_data(song: Path):
-    """曲の解析。切った版なら元の曲の解析を移したもの（cut_from が付く）、そうでなければ _song_analysis."""
-    info = _cut_map(song)
-    return _cut_data(song, info) if info else _song_analysis(song)
-
+def song_data(path: Path):
+    """引数のファイルの解析。プロジェクトに保存した切った版なら cut_data、そうでなければ元の曲の解析."""
+    p, key = Project.for_input(path)
+    if key and key in p.state.get("cuts", {}):
+        return cut_data(p, key)
+    path = Path(path).resolve()
+    if path.parent == p.cuts_dir.resolve():
+        raise ProjectError(f"{path.name} はこのプロジェクトに保存した版として記録されていません")
+    return _song_analysis(p, p.song if path.is_dir() else path)
