@@ -157,3 +157,41 @@ def test_resolve_partial_failure_keeps_unapplied(tmp_path):
     st = MarkerState(interval="none", picks=[4 / 24, 1.2])
     r = apply_resolve(p, "", p.song, D, st, resolve=fake)
     assert r["failed"] == 1 and load_state(p, "").applied is None
+
+
+def test_resolve_same_frame_markers_become_one(tmp_path):
+    p = fixture.make_project(tmp_path)
+    fake = fixture.FakeResolve(clips=[p.song])
+    st = MarkerState(interval="none", picks=[0.043 + 1 / 24, 0.080 + 1 / 24])
+    assert len(to_frames([m["t"] for m in merged(D, st)], 1.0, 24.0)) == 1
+    r = apply_resolve(p, "", p.song, D, st, resolve=fake)
+    assert r["failed"] == 0 and r["markers"] == 1 and len(fake.clip(p.song).markers) == 1
+    assert load_state(p, "").applied == state_hash(D, st)
+
+
+def test_resolve_keeps_saved_state_and_sets_only_applied(tmp_path):
+    p = fixture.make_project(tmp_path)
+    save_state(p, "", MarkerState(interval="2bar", picks=[1.2], excluded=[2.0]))
+    other = MarkerState(interval="none", picks=[3.0])
+    apply_resolve(p, "", p.song, D, other, resolve=fixture.FakeResolve(clips=[p.song]))
+    got = load_state(p, "")
+    assert (got.interval, got.picks, got.excluded) == ("2bar", [1.2], [2.0])
+    assert got.applied == state_hash(D, other)
+
+
+def test_resolve_failure_or_exception_clears_applied(tmp_path):
+    p = fixture.make_project(tmp_path)
+    save_state(p, "", MarkerState(interval="none", picks=[4 / 24], applied="H1"))
+    st = MarkerState(interval="none", picks=[4 / 24])
+    apply_resolve(p, "", p.song, D, st, resolve=fixture.FakeResolve(clips=[p.song], fail_add_at={3}))
+    assert load_state(p, "").applied is None
+    save_state(p, "", MarkerState(interval="none", picks=[4 / 24], applied="H1"))
+    fake = fixture.FakeResolve(clips=[p.song])
+
+    def boom(*a, **k):
+        raise RuntimeError("resolve died")
+
+    fake.clip(p.song).AddMarker = boom
+    with pytest.raises(RuntimeError):
+        apply_resolve(p, "", p.song, D, st, resolve=fake)
+    assert load_state(p, "").applied is None

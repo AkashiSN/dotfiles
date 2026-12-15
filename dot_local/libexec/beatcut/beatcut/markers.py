@@ -234,7 +234,7 @@ def apply_resolve(project: Project, key: str, file: Path, data: dict, st: Marker
     付いてくる。クリップは File Path のファイルの SHA-1 で照合する（パスは問わない）。印（customData）は
     resolve_tag(file の SHA-1) で、打ち直すときは同じ印のクリップマーカーとタイムラインマーカーを全部消す。
     Mint は拍のマーカー、Sand は手で選んだマーカー。消す・打つに失敗した数を failed で返し、0 のときだけ
-    applied を保存する。
+    保存済みの状態の applied だけを更新する（打つ前に外し、失敗・例外のときは外れたまま）。
     """
     file = Path(file)
     if resolve is None:
@@ -262,6 +262,11 @@ def apply_resolve(project: Project, key: str, file: Path, data: dict, st: Marker
     if not items:
         raise RuntimeError(f"今のタイムライン「{tl.GetName()}」の音声トラックに {file.name} と同じ中身のクリップがありません")
 
+    # Resolve を書き換える前に applied を外す（途中で失敗・例外になっても「打ち済み」と見せない）
+    cur = load_state(project, key)
+    cur.applied = None
+    save_state(project, key, cur)
+
     removed = failed = 0
     for fid, m in list((tl.GetMarkers() or {}).items()):
         if m.get("customData") == tag:
@@ -270,7 +275,12 @@ def apply_resolve(project: Project, key: str, file: Path, data: dict, st: Marker
             else:
                 failed += 1
     marks = merged(data, st)
-    frames = [(f, m["kind"]) for m in marks for f in to_frames([m["t"]], st.lead, fps)]
+    kinds: dict[int, str] = {}  # 同じフレームに落ちる点は 1 本にし、手で選んだ点（pick / both）を優先する
+    for m in marks:
+        for f in to_frames([m["t"]], st.lead, fps):
+            if kinds.get(f, "beat") == "beat":
+                kinds[f] = m["kind"]
+    frames = sorted(kinds.items())
     n = 0
     label = key or file.stem
     for it in items:
@@ -288,6 +298,7 @@ def apply_resolve(project: Project, key: str, file: Path, data: dict, st: Marker
             else:
                 failed += 1
     if failed == 0:
-        st.applied = state_hash(data, st)
-        save_state(project, key, st)
+        cur = load_state(project, key)  # 保存済みの状態のうち applied だけを更新する
+        cur.applied = state_hash(data, st)
+        save_state(project, key, cur)
     return dict(timeline=tl.GetName(), clips=len(items), markers=n, removed=removed, fps=round(fps, 3), failed=failed)

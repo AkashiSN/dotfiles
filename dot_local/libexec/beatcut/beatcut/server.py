@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .analysis import _peaks, _peaks_of, _save_picks, _picks_path, _spectrogram
 from .cutter import Cutter, default_name, save_cut, song_data
-from .markers import MarkerState, apply_resolve
+from .markers import apply_resolve, load_state
 from .project import Project, file_sha1
 
 
@@ -237,11 +237,8 @@ def serve(args):
                             vdata["picks"] = _save_picks(vsong, body.get("picks") or [])
                             if "cut_from" in vdata:
                                 vdata["cut_from"]["picks_from_song"] = False
-                        st = MarkerState(interval="none" if hits else body.get("every", "bar"),
-                                         align=body.get("align", "attack"), lead=float(body.get("lead", 1)),
-                                         picks=vdata["picks"] if hits else [])
                         key = "" if vsong == project.song else vsong.stem
-                        r = apply_resolve(project, key, vsong, vdata, st)
+                        r = apply_resolve(project, key, vsong, vdata, load_state(project, key))
                     except RuntimeError as e:
                         raise ValueError(str(e))
                     self._json(r)
