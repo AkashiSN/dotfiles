@@ -1,7 +1,8 @@
 """プロジェクトの画面とローカルの HTTP サーバー.
 
-タブは元の曲（キー ""、/o/）と保存した版（キーは版の stem、/v/<stem>/）。画面で変えたもの（削除の編集・
-作った版・マーカーの状態・表示の状態・最後に開いたタブ）は、そのたびにプロジェクトへ保存する。
+1 つのサーバーで複数のプロジェクトを扱う。プロジェクトの画面・API・音声はすべて /p/<id>/ の下に置く（id は登録簿の
+短い id）。タブは元の曲（キー ""、/p/<id>/o/）と保存した版（キーは版の stem、/p/<id>/v/<stem>/）。
+画面で変えたもの（削除の編集・作った版・マーカーの状態・表示の状態・最後に開いたタブ）は、そのたびにプロジェクトへ保存する。
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from .cutter import Cutter, cut_data, default_name, flac_to_wav, save_cut
 from .markers import (INTERVALS, MarkerState, apply_resolve, export, fps_of, load_state, merged, save_state,
                       state_hash, to_frames)
 from .project import Project, ProjectError, file_sha1
+from .registry import Registry
 
 # 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/beatcut/page.html に置く。
 # __TITLE__ と __DATA__ をタブの名前と埋め込むデータに置き換えて使う
@@ -29,8 +31,9 @@ PAGE = Path(__file__).resolve().parent.parent / "page.html"
 AUDIO_TYPES = {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}
 
 
-def tab_url(key: str) -> str:
-    return "/o/" if not key else f"/v/{quote(key)}/"
+def tab_url(base: str, key: str) -> str:
+    """プロジェクトの下（base は /p/<id>/）のタブの URL."""
+    return base + ("o/" if not key else f"v/{quote(key)}/")
 
 
 def _render(payload: dict) -> str:
@@ -62,9 +65,10 @@ def _state(body) -> MarkerState:
 class App:
     """サーバーが持つもの: プロジェクト、タブごとの解析と画面の波形、つなぎ直し用の Cutter."""
 
-    def __init__(self, project: Project, resolve=None):
+    def __init__(self, project: Project, resolve=None, base: str = "/"):
         self.project = project
         self.resolve = resolve  # None なら打つときに起動中の Resolve へ繋ぐ
+        self.base = base  # このプロジェクトの URL の頭（/p/<id>/）
         self._data: dict[str, dict] = {}
         self._views: dict[str, dict] = {}
         self._cutter: Cutter | None = None
@@ -121,7 +125,7 @@ class App:
             st = load_state(self.project, key, save=False)
         fps = fps_of(self.project.snapshot().get("view", {}).get(key, {}).get("fps", 23.976))
         n = len(to_frames([m["t"] for m in merged(d, st)], st.lead, fps))
-        return dict(key=key, label=key or self.project.song.stem, url=tab_url(key), duration=d["duration"],
+        return dict(key=key, label=key or self.project.song.stem, url=self.tab_url(key), duration=d["duration"],
                     markers=n, applied=st.applied is not None and st.applied == state_hash(d, st))
 
     def summary(self) -> dict:
@@ -134,13 +138,20 @@ class App:
             except (ProjectError, OSError, RuntimeError, ValueError, KeyError) as e:
                 if not k:
                     raise  # 元の曲が開けなければプロジェクトごと開けない
-                tabs.append(dict(key=k, label=k, url=tab_url(k), missing=True, error=str(e)))
+                tabs.append(dict(key=k, label=k, url=self.tab_url(k), missing=True, error=str(e)))
         return dict(name=self.project.root.name, song=s["song"], last_tab=s.get("last_tab", ""), edit=s["edit"],
                     previews=[self.card(p) for p in s.get("previews", [])], tabs=tabs, view=s.get("view", {}))
 
-    @staticmethod
-    def card(p: dict) -> dict:
-        return dict(p["card"], id=p["id"], url=f"/preview/{p['id']}.flac", settings=p["settings"])
+    def tab_url(self, key: str) -> str:
+        return tab_url(self.base, key)
+
+    def last_tab_url(self) -> str:
+        """最後に開いたタブの URL。そのタブが開けなければ元の曲."""
+        key = self.project.snapshot().get("last_tab", "")
+        return self.tab_url(key if self.opens(key) else "")
+
+    def card(self, p: dict) -> dict:
+        return dict(p["card"], id=p["id"], url=f"{self.base}preview/{p['id']}.flac", settings=p["settings"])
 
     def payload(self, key: str) -> dict:
         if key and not self.file(key).is_file():  # 読み込み済みの解析が残っていても、ファイルを消した版は開かない
@@ -150,7 +161,7 @@ class App:
         st = self.marker_state(key)
         summary = self.summary()
         view = summary.pop("view").get(key, {})
-        p.update(key=key, name=key or self.project.song.stem, src="audio", project=summary,
+        p.update(key=key, name=key or self.project.song.stem, src="audio", base=self.base, project=summary,
                  markers=dict(st.to_dict(), state_hash=state_hash(self.data(key), st)), view=view)
         if not key:
             p.update(edit=summary["edit"], previews=summary["previews"])
@@ -251,7 +262,46 @@ class App:
             flac_to_wav(src, wav)  # 整数のまま移す（浮動小数を通すと丸めで CLI の cut とバイト列が変わる）
             dst, written = save_cut(self.project, wav, p["settings"], p["keep"], p["head_cut"], p["joins"])
         print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"), file=sys.stderr)
-        return dict(path=str(dst), written=written, tab=tab_url(dst.stem))
+        return dict(path=str(dst), written=written, tab=self.tab_url(dst.stem))
+
+
+class Hub:
+    """サーバーが開いているプロジェクト。登録簿の id からプロジェクトを解き、ルートごとに App を 1 つだけ持つ.
+
+    App は作り直さない（自動保存の順番の番号や、つなぎ直しの鍵を、そのプロジェクトの間でいつも同じものにする）。
+    """
+
+    def __init__(self, registry: Registry, resolve=None):
+        self.registry = registry
+        self.resolve = resolve  # App へ渡す Resolve の代わりのオブジェクト
+        self._lock = threading.Lock()
+        self._apps: dict[Path, App] = {}  # プロジェクトのルート → App
+        self._roots: dict[str, Path] = {}  # id → プロジェクトのルート
+        self.last: str | None = None  # 最後に開いたプロジェクトの id
+
+    def _app(self, pid: str, root: Path, project: Project | None = None) -> App:
+        """ルートの App。無ければ作る（呼ぶ側がロックを持つ）."""
+        root = root.resolve()
+        self._roots[pid] = root
+        if root not in self._apps:
+            self._apps[root] = App(project or Project.open(root), self.resolve, base=f"/p/{quote(pid)}/")
+        return self._apps[root]
+
+    def app(self, pid: str) -> App:
+        """id のプロジェクトの App。メモリに無い id は登録簿を読み直して解く。知らない id なら KeyError."""
+        with self._lock:
+            root = self._roots.get(pid) or self.registry.resolve(pid)
+            if root is None:
+                raise KeyError(f"プロジェクト {pid} はありません")
+            return self._app(pid, root)
+
+    def open(self, project: Project, tab: str) -> str:
+        """プロジェクトを登録簿へ記録し、開くタブの URL（パス）を返す."""
+        pid = self.registry.record(project.root)
+        with self._lock:
+            app = self._app(pid, project.root, project)
+            self.last = pid
+        return app.tab_url(tab)
 
 
 def _byte_range(header: str, size: int) -> tuple[int, int] | None:
@@ -273,9 +323,8 @@ def _byte_range(header: str, size: int) -> tuple[int, int] | None:
     return (start, end) if start <= end and start < size else None
 
 
-def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServer:
-    """127.0.0.1:port で待ち受けるサーバー（port=0 なら空いている所）。resolve は Resolve の代わりに使うオブジェクト."""
-    app = App(project, resolve)
+def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTPServer:
+    """127.0.0.1:port で待ち受けるサーバー（port=0 なら空いている所）。プロジェクトは hub が持つ."""
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -391,19 +440,13 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
             path = self.path.split("?")[0]
             try:
                 if path == "/":
-                    key = project.snapshot().get("last_tab", "")
-                    self._redirect(302, tab_url(key if app.opens(key) else ""))
-                elif path == "/api/project":
-                    self._json(app.summary())
-                elif m := re.fullmatch(r"/preview/(\d+)\.flac", path):
-                    try:
-                        f = app.preview_file(m.group(1))
-                    except ProjectError as e:
-                        self._text(404, f"開けません: {e}")
-                        return
-                    self._file(f, "audio/flac")
-                elif t := self._tab(path):
-                    self._get_tab(path, *t)
+                    if hub.last:
+                        self._redirect(302, f"/p/{quote(hub.last)}/")
+                    else:
+                        self._text(200, "開いているプロジェクトはありません（beatcut <曲> で開く）")
+                elif (r := self._project(path)) is not None:
+                    if r:
+                        self._get_project(*r)
                 else:
                     self._text(404, "not found")
             except (ProjectError, KeyError) as e:
@@ -412,14 +455,48 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
                 msg = f"開けません: {e}"
                 self._fail(lambda: self._text(500, msg))
 
-        def _get_tab(self, path, key, sub):
+        def _project(self, path):
+            """/p/<id>… を（App, プロジェクトの中のパス）に分ける.
+
+            プロジェクトの外なら None。知らない id なら 404 を返して () を返す。
+            """
+            m = re.fullmatch(r"/p/([^/]+)(/.*)?", path)
+            if not m:
+                return None
+            try:
+                app = hub.app(unquote(m.group(1)))
+            except KeyError:
+                self._text(404, "not found")
+                return ()
+            return app, m.group(2)
+
+        def _get_project(self, app: App, path):
+            if path is None:
+                self._redirect(301, app.base)
+            elif path == "/":
+                self._redirect(302, app.last_tab_url())
+            elif path == "/api/project":
+                self._json(app.summary())
+            elif m := re.fullmatch(r"/preview/(\d+)\.flac", path):
+                try:
+                    f = app.preview_file(m.group(1))
+                except ProjectError as e:
+                    self._text(404, f"開けません: {e}")
+                    return
+                self._file(f, "audio/flac")
+            elif t := self._tab(path):
+                self._get_tab(app, *t)
+            else:
+                self._text(404, "not found")
+
+        def _get_tab(self, app: App, key, sub):
             if not app.has(key):
                 self._text(404, "not found")
             elif sub is None:  # 画面の中の相対パスが解決できるよう、/ で終わる形へ
-                self._redirect(301, path + "/")
+                self._redirect(301, self.path.split("?")[0] + "/")
             elif sub in ("/", "/index.html"):
                 page = _render(app.payload(key))
-                project.update(lambda s: s.__setitem__("last_tab", key))
+                app.project.update(lambda s: s.__setitem__("last_tab", key))
                 self._send(200, page.encode(), "text/html; charset=utf-8")
             elif sub == "/audio":
                 f = app.file(key)
@@ -436,27 +513,35 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
                 return
             path = self.path.split("?")[0]
             try:
-                body = self._body()
-                if path == "/api/edit":
-                    order = self._order(body)
-                    edit = _settings(body)
-                    done = app.in_order("edit", *order, lambda: project.update(lambda s: s.__setitem__("edit", edit)))
-                    self._json(dict(ok=True, stale=done is None))
-                elif path == "/api/cut":
-                    self._json(app.make_preview(_settings(body)))
-                elif path == "/api/save":
-                    self._json(app.save_preview(str(body["id"])))
-                elif (t := self._tab(path)) and app.has(t[0]):
-                    self._post_tab(*t, body)
-                else:
+                r = self._project(path)
+                if r is None:
                     self._text(404, "not found")
+                elif r:
+                    self._post_project(*r, self._body())
             except (ValueError, KeyError, TypeError, ProjectError) as e:
                 self._json(dict(error=str(e)), 400)
             except (OSError, RuntimeError) as e:
                 err = dict(error=f"サーバーで失敗しました: {e}")
                 self._fail(lambda: self._json(err, 500))
 
-        def _post_tab(self, key, sub, body):
+        def _post_project(self, app: App, path, body):
+            if path == "/api/edit":
+                order = self._order(body)
+                edit = _settings(body)
+                done = app.in_order("edit", *order,
+                                    lambda: app.project.update(lambda s: s.__setitem__("edit", edit)))
+                self._json(dict(ok=True, stale=done is None))
+            elif path == "/api/cut":
+                self._json(app.make_preview(_settings(body)))
+            elif path == "/api/save":
+                self._json(app.save_preview(str(body["id"])))
+            elif path and (t := self._tab(path)) and app.has(t[0]):
+                self._post_tab(app, *t, body)
+            else:
+                self._text(404, "not found")
+
+        def _post_tab(self, app: App, key, sub, body):
+            project = app.project
             if sub == "/api/markers":
                 order = self._order(body)
                 st = _state(body)
@@ -479,16 +564,19 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
             else:
                 self._text(404, "not found")
 
-    return ThreadingHTTPServer(("127.0.0.1", port), H)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    srv.hub, srv.jobs, srv.picker = hub, jobs, picker
+    return srv
 
 
 def serve(project: Project, tab: str, port: int = 8765, open_browser: bool = True) -> None:
     """プロジェクトの画面をローカルのサーバーで開く。tab は開くタブ（Project.for_input が決めたもの）."""
     import webbrowser
 
-    srv = make_server(project, port)
-    base = f"http://127.0.0.1:{srv.server_address[1]}"
-    url = base + tab_url(tab)
+    hub = Hub(Registry())
+    path = hub.open(project, tab)
+    srv = make_server(port, hub)
+    url = f"http://127.0.0.1:{srv.server_address[1]}{path}"
     print(f"→ {url}（Ctrl-C で終了。プロジェクト {project.root}）", file=sys.stderr)
     if open_browser:
         webbrowser.open(url)
