@@ -26,7 +26,7 @@ def _payload(data, song: Path, src: str, server=False):
     payload["peaks"] = _peaks(song)
     if data.get("hits"):  # 音ハメを選ぶ拡大波形用（5ms ごと）
         payload["peaks_fine"] = _peaks(song, int(data["duration"] * 200))
-        payload["spec"] = _spectrogram(song, Path(data["cache"]))
+        payload["spec"] = _spectrogram(song)
     payload["src"] = src
     payload["server"] = server
     payload["name"] = song.stem

@@ -7,9 +7,25 @@ import re
 import sys
 from pathlib import Path
 
-from .analysis import (STEMS, STEMS6, _cache_dir, _device, _load_picks, _picks_path, _wav, analysis_data,
-                       roformer_vocals, run_allin1)
-from .project import file_sha1
+from .analysis import (FEATURE_HOP, MODELS, STEMS, STEMS6, _load_picks, _picks_path, align_stem, ensure_stems,
+                       features_of, load, run_into, stem_path)
+from .project import Project, file_sha1
+
+
+def _song_analysis(song: Path) -> dict:
+    """曲のプロジェクトの解析（無ければ作る）に、画面で選んだ音ハメの点を足したもの."""
+    p, _ = Project.for_input(song)
+    run_into(p)
+    d = load(p)
+    d.update(song=str(song), picks=_load_picks(song))
+    return d
+
+
+def _cut_cache_dir(cut: Path) -> Path:
+    """切った版が元の曲のどこを使っているか（cut.json）の置き場所."""
+    d = MODELS.parent / "cuts" / file_sha1(cut)[:16]
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 # --------------------------------------------------------------------------------------
@@ -45,16 +61,17 @@ class Cutter:
     """曲・歌の分離結果・特徴量を読み込んでおき、削除範囲を変えながら何度でもつなぎ直す."""
 
     def __init__(self, song: Path):
-        import librosa
         import numpy as np
         import soundfile as sf
 
         self.song = song
-        self.cache, a1 = run_allin1(song)
+        self.project, _ = Project.for_input(song)
+        run_into(self.project)
+        a1 = load(self.project)
         y, sr = sf.read(str(song), always_2d=True)
         self.y = y.T.astype(np.float64)  # (ch, n)
         self.sr = sr
-        self.voc = self.read_stem(roformer_vocals(song, self.cache))
+        self.voc = self.read_stem(stem_path(self.project, "roformer", "vocals"))
         db = list(a1["downbeats"])
         self.dur = self.y.shape[1] / sr
         if db[-1] < self.dur - 0.5:
@@ -63,31 +80,16 @@ class Cutter:
         self.beat = 60.0 / a1["bpm"]
         self._parts = {}
 
-        # 和音と音色の特徴（つなぐ 2 点の前後が似ているかを測る）
-        self.hop = 512
-        mono = librosa.resample(self.y.mean(0), orig_sr=sr, target_sr=22050)
-        self.C = librosa.feature.chroma_cqt(y=mono, sr=22050, hop_length=self.hop)
-        M = librosa.feature.mfcc(y=mono, sr=22050, hop_length=self.hop, n_mfcc=20)
-        self.Mz = (M - M.mean(1, keepdims=True)) / (M.std(1, keepdims=True) + 1e-9)
-        # 歌の音量の包絡（声の途切れ目・言葉の切れ目を探す）
-        self.vr = librosa.feature.rms(y=librosa.resample(self.voc.mean(0), orig_sr=sr, target_sr=22050),
-                                      frame_length=1024, hop_length=128)[0]
-        self.vref = np.percentile(self.vr, 95) + 1e-9
-        # 曲の中で普通に出てくる、隣り合うサンプルの差の大きさ（打撃音の立ち上がりなど）
-        self.jump_p9999 = float(np.percentile(np.abs(np.diff(self.y.mean(0))), 99.99))
+        # つなぎ目を探す特徴量（和音・音色・歌の音量の包絡・サンプルの差の大きさ）
+        self.hop = FEATURE_HOP
+        f = features_of(self.y, sr, self.voc)
+        self.C, self.Mz, self.vr, self.vref, self.jump_p9999 = f["C"], f["Mz"], f["vr"], f["vref"], f["jump_p9999"]
 
     def read_stem(self, path):
-        import librosa
-        import numpy as np
         import soundfile as sf
 
         x, ssr = sf.read(str(path), always_2d=True)
-        x = x.T
-        if ssr != self.sr:
-            x = librosa.resample(x, orig_sr=ssr, target_sr=self.sr)
-        if x.shape[0] != self.y.shape[0]:
-            x = np.repeat(x.mean(0, keepdims=True), self.y.shape[0], 0)
-        return np.pad(x, ((0, 0), (0, max(0, self.y.shape[1] - x.shape[1]))))[:, : self.y.shape[1]]
+        return align_stem(x.T, ssr, self.sr, self.y.shape[0], self.y.shape[1])
 
     def pos(self, b):
         """小節番号（40.5 = 40 小節の真ん中 = 3 拍目の頭）を秒にする."""
@@ -108,14 +110,8 @@ class Cutter:
 
     def parts(self, model, names):
         if model not in self._parts:
-            dm = self.cache / "demix" / model / "track"
-            if not all((dm / f"{n}.wav").exists() for n in names):
-                import subprocess
-
-                print(f"Demucs（{model}）で音源を分離しています…", file=sys.stderr)
-                subprocess.run([sys.executable, "-m", "demucs", "-n", model, "-d", _device(), "-o",
-                                str(self.cache / "demix"), str(_wav(self.song, self.cache))], check=True)
-            self._parts[model] = {n: self.read_stem(dm / f"{n}.wav") for n in names}
+            ensure_stems(self.project, model)
+            self._parts[model] = {n: self.read_stem(stem_path(self.project, model, n)) for n in names}
         return self._parts[model]
 
     def render(self, remove, mute=(), search=True, xfade_ms=20.0, trim_silence=True):
@@ -481,7 +477,7 @@ def _save_cut_map(dst: Path, song: Path, keep, head_cut, settings):
     """
     info = dict(version=CUTMAP_VERSION, song=str(song), keep=[[float(a), float(b)] for a, b in keep],
                 head_cut=float(head_cut), **settings)
-    (_cache_dir(dst) / "cut.json").write_text(json.dumps(info, ensure_ascii=False))
+    (_cut_cache_dir(dst) / "cut.json").write_text(json.dumps(info, ensure_ascii=False))
     return info
 
 
@@ -522,7 +518,7 @@ def _cut_map(cut: Path):
     書き出したときにキャッシュへ残した対応を使う。無ければ（別の Mac へ持ってきた、キャッシュを消した等）
     名前の設定で元の曲から作り直し、中身が同じことを確かめてから対応を残す。
     """
-    p = _cache_dir(cut) / "cut.json"
+    p = _cut_cache_dir(cut) / "cut.json"
     if p.exists():
         info = json.loads(p.read_text())
         if info.get("version") == CUTMAP_VERSION and Path(info["song"]).exists():
@@ -555,7 +551,7 @@ def _cut_map(cut: Path):
 
 
 def _cut_data(cut: Path, info):
-    """元の曲の解析を、切った版の時刻へ移す（analysis_data と同じ形）.
+    """元の曲の解析を、切った版の時刻へ移す（_song_analysis と同じ形）.
 
     小節番号は切った版の頭から数え直す。つなぎ目は cut_from.joins（切った版の秒）。音ハメの点は、切った版で
     まだ選んでいなければ、元の曲で選んだ点のうち残した所を移して最初の案にする（保存はしない）。
@@ -564,7 +560,7 @@ def _cut_data(cut: Path, info):
     import soundfile as sf
 
     song = Path(info["song"])
-    src = analysis_data(song)
+    src = _song_analysis(song)
     dur = sf.info(str(cut)).duration
     segs, o = [], -info["head_cut"]
     for a, b in info["keep"]:
@@ -638,12 +634,11 @@ def _cut_data(cut: Path, info):
     cut_from = dict(song=song.name, remove=info.get("remove", []), mute=info.get("mute", []),
                     joins=[round(o, 3) for _, _, o in segs[1:] if 0 < o < dur], picks_from_song=bool(not own and picks))
     return dict(song=str(cut), duration=dur, bpm=src["bpm"], beats=beats, beat_positions=bpos, attacks=att, hits=hits,
-                picks=picks, downbeats=db, bars=bars, sections=sections, phrases=phrases, cache=str(_cache_dir(cut)),
-                cut_from=cut_from)
+                picks=picks, downbeats=db, bars=bars, sections=sections, phrases=phrases, cut_from=cut_from)
 
 
 def song_data(song: Path):
-    """曲の解析。切った版なら元の曲の解析を移したもの（cut_from が付く）、そうでなければ analysis_data."""
+    """曲の解析。切った版なら元の曲の解析を移したもの（cut_from が付く）、そうでなければ _song_analysis."""
     info = _cut_map(song)
-    return _cut_data(song, info) if info else analysis_data(song)
+    return _cut_data(song, info) if info else _song_analysis(song)
 

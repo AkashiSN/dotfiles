@@ -1,0 +1,140 @@
+import json
+import shutil
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+import fixture
+from beatcut import analysis
+from beatcut.project import Project, ProjectError
+
+
+def _no_recompute(monkeypatch):
+    monkeypatch.setattr(analysis, "_separate", lambda *a, **k: pytest.fail("recomputed"))
+    monkeypatch.setattr(analysis, "_allin1", lambda *a, **k: pytest.fail("recomputed"))
+
+
+def test_load_reads_frozen_analysis_without_recompute(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    _no_recompute(monkeypatch)
+    d = analysis.load(p)
+    assert d["bpm"] == 120.0 and len(d["beats"]) == 40
+    assert d["format"] == analysis.ANALYSIS_FORMAT and "picks" not in d
+    assert len(d["hits"]) == 3 and len(d["sections"]) == 2
+
+
+def test_run_into_with_everything_present_does_nothing(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    _no_recompute(monkeypatch)
+    monkeypatch.setattr(analysis, "_compute_analysis_json", lambda *a, **k: pytest.fail("recomputed"))
+    monkeypatch.setattr(analysis, "compute_features", lambda *a, **k: pytest.fail("recomputed"))
+    before = (p.analysis_dir / "analysis.json").read_bytes()
+    analysis.run_into(p)
+    assert (p.analysis_dir / "analysis.json").read_bytes() == before
+
+
+def test_moved_project_loads_same_analysis(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path / "a")
+    before = analysis.load(p), analysis.load_view(p)
+    dest = tmp_path / "b" / "曲.beatcut"
+    dest.parent.mkdir()
+    shutil.move(p.root, dest)
+    _no_recompute(monkeypatch)
+    q = Project.open(dest)
+    assert (analysis.load(q), analysis.load_view(q)) == before
+    files = json.loads((q.analysis_dir / "analysis.json").read_text())["files"]
+    assert files and all(not f["path"].startswith("/") for f in files)
+    assert str(tmp_path) not in (q.analysis_dir / "analysis.json").read_text()
+
+
+def test_incomplete_analysis_is_not_used(tmp_path):
+    p = fixture.make_project(tmp_path)
+    (p.analysis_dir / "analysis.json").unlink()
+    with pytest.raises(ProjectError, match="解析がまだありません"):
+        analysis.load(p)
+
+
+def test_missing_artifact_is_reported_not_rebuilt(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    (p.analysis_dir / "features.npz").unlink()
+    monkeypatch.setattr(analysis, "compute_features", lambda *a, **k: pytest.fail("rebuilt"))
+    with pytest.raises(ProjectError, match="欠けています"):
+        analysis.load(p)
+    assert not (p.analysis_dir / "features.npz").exists()
+
+
+def test_artifact_with_wrong_size_is_reported(tmp_path):
+    p = fixture.make_project(tmp_path)
+    with open(analysis.stem_path(p, "htdemucs", "drums"), "ab") as f:
+        f.write(b"x")
+    with pytest.raises(ProjectError, match="欠けています: analysis/stems/htdemucs/drums.flac"):
+        analysis.load(p)
+
+
+def _minimal(p):
+    return dict(bpm=120.0, beats=[0.0, 0.5], beat_positions=[1, 2], attacks=[0.0, 0.5], downbeats=[0.0, 2.0],
+                bars=[dict(bar=0, start=0.0, end=2.0, vox=0.0)], sections=[], phrases=[], hits=[], duration=20.0)
+
+
+def test_run_into_only_builds_missing(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    (p.analysis_dir / "analysis.json").unlink()
+    calls = []
+    monkeypatch.setattr(analysis, "_separate", lambda *a, **k: calls.append("sep"))
+    monkeypatch.setattr(analysis, "_compute_analysis_json", _minimal)
+    analysis.run_into(p)
+    assert calls == [] and (p.analysis_dir / "analysis.json").exists()  # 分離音があるので分離しない
+    d = analysis.load(p)
+    assert d["format"] == analysis.ANALYSIS_FORMAT and d["beats"] == [0.0, 0.5]
+    assert not (p.analysis_dir / "work").exists()
+    assert not list(p.analysis_dir.rglob("*.tmp"))
+
+
+def test_run_into_discards_partial_stems_without_analysis_json(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    (p.analysis_dir / "analysis.json").unlink()
+    analysis.stem_path(p, "htdemucs", "bass").unlink()  # 途中で止まった分離
+    (p.analysis_dir / "work").mkdir()
+    (p.analysis_dir / "work" / "track.wav").write_bytes(b"half")
+    seen = []
+
+    def sep(project, model):
+        seen.append((model, sorted(x.name for x in (project.stems_dir / model).glob("*.flac"))
+                     if (project.stems_dir / model).exists() else []))
+        for n in analysis.MODEL_STEMS[model]:
+            out = analysis.stem_path(project, model, n)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(out), np.zeros((100, 2)), 44100, subtype="PCM_16")
+
+    monkeypatch.setattr(analysis, "_separate", sep)
+    monkeypatch.setattr(analysis, "_compute_analysis_json", _minimal)
+    analysis.run_into(p)
+    assert seen == [("htdemucs", [])]  # 残っていた 3 つと混ぜずに作り直す。roformer はそろっているので使う
+    analysis.load(p)
+
+
+def test_stem_path_layout(tmp_path):
+    p = fixture.make_project(tmp_path)
+    assert analysis.stem_path(p, "roformer", "vocals") == p.root / "analysis" / "stems" / "roformer" / "vocals.flac"
+    d = json.loads((p.analysis_dir / "analysis.json").read_text())
+    paths = {f["path"] for f in d["files"]}
+    assert {"analysis/features.npz", "analysis/view.json", "analysis/stems/roformer/vocals.flac",
+            "analysis/stems/htdemucs/drums.flac"} <= paths
+
+
+def test_compute_features_shapes_and_dtype(tmp_path):
+    p = fixture.make_project(tmp_path)
+    f = np.load(p.analysis_dir / "features.npz")
+    assert set(f.files) == {"C", "Mz", "vr", "vref", "jump_p9999"}
+    assert f["C"].dtype == np.float64 and f["C"].shape[0] == 12 and f["Mz"].shape[0] == 20
+    assert float(f["vref"]) > 0 and float(f["jump_p9999"]) > 0
+
+
+def test_ensure_stems_only_separates_missing_model(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    calls = []
+    monkeypatch.setattr(analysis, "_separate", lambda project, model: calls.append(model))
+    analysis.ensure_stems(p, "htdemucs")
+    analysis.ensure_stems(p, "htdemucs_6s")
+    assert calls == ["htdemucs_6s"]

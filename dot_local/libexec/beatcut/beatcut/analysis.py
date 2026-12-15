@@ -1,15 +1,21 @@
-"""曲の分析: 分離・拍と小節・音ハメの候補・立ち上がり・フレーズ・波形・スペクトル."""
+"""曲の分析: 分離・拍と小節・音ハメの候補・立ち上がり・フレーズ・波形・スペクトル・つなぎ目の特徴量.
+
+一度計算した結果はプロジェクトの analysis/ に置き（凍結）、そろっていれば計算し直さない。
+"""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sys
 import types
 from pathlib import Path
 
-CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "beatcut"
+from .project import Project, ProjectError, write_json_atomic
+
+ANALYSIS_FORMAT = 1
+# 解析モデルの重みの置き場所（プロジェクトには入れない）
+MODELS = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "beatcut" / "models"
 
 
 # --------------------------------------------------------------------------------------
@@ -87,25 +93,39 @@ def _install_natten_shim():
 
 STEMS = ("vocals", "drums", "bass", "other")
 STEMS6 = ("guitar", "piano")  # htdemucs_6s でだけ分けられる楽器（--mute で使うときに分離する）
+MODEL_STEMS = {"htdemucs": STEMS, "htdemucs_6s": STEMS + STEMS6, "roformer": ("vocals",)}
+ROFORMER = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+FEATURE_HOP = 512  # features.npz の C / Mz の 1 列の長さ（22050Hz のサンプル数）
 
 
-def _cache_dir(song: Path) -> Path:
-    h = hashlib.sha1()
-    with open(song, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    d = CACHE / h.hexdigest()[:16]
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+# --------------------------------------------------------------------------------------
+# プロジェクトの analysis/ の置き場所
+#   analysis.json  拍・小節・セクション・音ハメの候補など。files に下の成果物の相対パスと大きさを持ち、最後に書く
+#   view.json      画面の波形とスペクトログラム
+#   features.npz   つなぎ目を探す特徴量（Cutter が使う）
+#   stems/<モデル>/<名前>.flac  分離音（元の曲のサンプルレート）
+#   work/          計算中だけ使う作業場所（終わったら消す）
+# --------------------------------------------------------------------------------------
+def stem_path(project: Project, model: str, name: str) -> Path:
+    return project.stems_dir / model / f"{name}.flac"
 
 
-def _wav(song: Path, cache: Path) -> Path:
+def _work(project: Project) -> Path:
+    return project.analysis_dir / "work"
+
+
+def _stems_complete(project: Project, model: str) -> bool:
+    return all(stem_path(project, model, n).exists() for n in MODEL_STEMS[model])
+
+
+def _work_wav(project: Project) -> Path:
     """allin1 / demucs は名前で成果物を探すので、ASCII 名の wav にして渡す."""
-    w = cache / "track.wav"
+    w = _work(project) / "track.wav"
     if not w.exists():
         import subprocess
 
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(song), "-ar", "44100", str(w)], check=True)
+        w.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(project.song), "-ar", "44100", str(w)], check=True)
     return w
 
 
@@ -115,54 +135,108 @@ def _device():
     return "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
 
 
-ROFORMER = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+def _tmp_beside(path: Path, suffix: str) -> Path:
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=suffix)
+    os.close(fd)
+    return Path(tmp)
 
 
-def roformer_vocals(song: Path, cache: Path) -> Path:
-    """BS-RoFormer で歌だけを分離する（Demucs より歌が太く、楽器の混ざりが少ない）.
+def _to_flac(src: Path, dst: Path, sr: int) -> None:
+    """分離した wav を、元の曲のサンプルレートの FLAC にして置く.
 
-    audio-separator は allin1 / Demucs と依存がぶつかりうるので、uv で別の環境を作って動かす。
+    サンプルレートが同じで 16bit ならサンプルをそのまま入れ、再サンプルするときは 24bit で書く。
     """
-    out = cache / "roformer" / "vocals.wav"
-    if out.exists():
-        return out
-    import glob
+    import soundfile as sf
+
+    info = sf.info(str(src))
+    tmp = _tmp_beside(dst, ".tmp")
+    try:
+        if info.samplerate == sr and info.subtype == "PCM_16":
+            x, _ = sf.read(str(src), dtype="int16", always_2d=True)
+            sf.write(str(tmp), x, sr, format="FLAC", subtype="PCM_16")
+        else:
+            import librosa
+
+            x, ssr = sf.read(str(src), always_2d=True)
+            if ssr != sr:
+                x = librosa.resample(x.T, orig_sr=ssr, target_sr=sr).T
+            sf.write(str(tmp), x, sr, format="FLAC", subtype="PCM_24")
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _separate(project: Project, model: str) -> None:
+    """分離して stems/<model>/ に置く。残っていた途中の物は消してから作る."""
+    import shutil
     import subprocess
 
-    print("BS-RoFormer で歌を分離しています…", file=sys.stderr)
-    d = cache / "roformer"
-    d.mkdir(exist_ok=True)
-    subprocess.run(["uv", "run", "-q", "--python", "3.11", "--with", "audio-separator[cpu]>=0.30", "audio-separator",
-                    str(_wav(song, cache)), "--model_filename", ROFORMER, "--model_file_dir", str(CACHE / "models"),
-                    "--output_dir", str(d), "--output_format", "WAV", "--single_stem", "Vocals"], check=True)
-    Path(glob.glob(str(d / "*Vocals*.wav"))[0]).rename(out)
-    return out
+    import soundfile as sf
+
+    shutil.rmtree(project.stems_dir / model, ignore_errors=True)
+    wav = _work_wav(project)
+    sr = sf.info(str(project.song)).samplerate
+    if model == "roformer":
+        # BS-RoFormer は Demucs より歌が太く、楽器の混ざりが少ない。audio-separator は allin1 / Demucs と依存が
+        # ぶつかりうるので、uv で別の環境を作って動かす
+        print("BS-RoFormer で歌を分離しています…", file=sys.stderr)
+        d = _work(project) / "roformer"
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        subprocess.run(["uv", "run", "-q", "--python", "3.11", "--with", "audio-separator[cpu]>=0.30", "audio-separator",
+                        str(wav), "--model_filename", ROFORMER, "--model_file_dir", str(MODELS),
+                        "--output_dir", str(d), "--output_format", "WAV", "--single_stem", "Vocals"], check=True)
+        _to_flac(next(d.glob("*Vocals*.wav")), stem_path(project, model, "vocals"), sr)
+        return
+    print(f"Demucs（{model}）で音源を分離しています…", file=sys.stderr)
+    subprocess.run([sys.executable, "-m", "demucs", "-n", model, "-d", _device(), "-o", str(_work(project) / "demix"),
+                    str(wav)], check=True)
+    for n in MODEL_STEMS[model]:
+        _to_flac(_work(project) / "demix" / model / "track" / f"{n}.wav", stem_path(project, model, n), sr)
 
 
-def run_allin1(song: Path):
-    cache = _cache_dir(song)
-    out = cache / "allin1.json"
-    if out.exists():
-        return cache, json.loads(out.read_text())
+def ensure_stems(project: Project, model: str) -> None:
+    """model の分離音がそろっていなければ作る（htdemucs_6s は使うときに作る）."""
+    import shutil
+
+    if _stems_complete(project, model):
+        return
+    try:
+        _separate(project, model)
+    finally:
+        shutil.rmtree(_work(project), ignore_errors=True)
+
+
+def _allin1(project: Project) -> dict:
+    """allin1 で拍・小節の頭・セクションを推定する。Demucs の分離音は stems/htdemucs のものを渡す."""
     _install_natten_shim()
-    import subprocess
-
     import allin1
+    import soundfile as sf
 
-    wav = _wav(song, cache)
-    stem_dir = cache / "demix" / "htdemucs" / "track"
-    if not all((stem_dir / f"{s}.wav").exists() for s in STEMS):
-        print("Demucs で音源を分離しています…", file=sys.stderr)
-        subprocess.run([sys.executable, "-m", "demucs", "-n", "htdemucs", "-d", _device(), "-o", str(cache / "demix"),
-                        str(wav)], check=True)
+    wav = _work_wav(project)
+    demix = _work(project) / "demix"
+    track = demix / "htdemucs" / "track"
+    track.mkdir(parents=True, exist_ok=True)
+    for n in STEMS:
+        w = track / f"{n}.wav"
+        if not w.exists():
+            x, sr = sf.read(str(stem_path(project, "htdemucs", n)), always_2d=True)
+            if sr != 44100:
+                import librosa
+
+                x = librosa.resample(x.T, orig_sr=sr, target_sr=44100).T
+            sf.write(str(w), x, 44100, subtype="PCM_16")
     print("allin1 で構成を解析しています…", file=sys.stderr)
     # 解析モデルは MPS の一部演算に未対応なので CPU で動かす（1 曲 1 分ほど）
-    r = allin1.analyze(str(wav), device="cpu", demix_dir=str(cache / "demix"), spec_dir=str(cache / "spec"),
+    r = allin1.analyze(str(wav), device="cpu", demix_dir=str(demix), spec_dir=str(_work(project) / "spec"),
                        keep_byproducts=True, multiprocess=False)
-    data = dict(bpm=r.bpm, beats=r.beats, downbeats=r.downbeats, beat_positions=r.beat_positions,
-                segments=[dict(start=s.start, end=s.end, label=s.label) for s in r.segments])
-    out.write_text(json.dumps(data))
-    return cache, data
+    return dict(bpm=float(r.bpm), beats=[float(t) for t in r.beats], downbeats=[float(t) for t in r.downbeats],
+                beat_positions=[int(b) for b in r.beat_positions],
+                segments=[dict(start=float(s.start), end=float(s.end), label=s.label) for s in r.segments])
 
 
 def _load(path: Path, sr: int, mono=True):
@@ -172,16 +246,15 @@ def _load(path: Path, sr: int, mono=True):
     return y
 
 
-def phrase_groups(cache: Path, downbeats, section_bars, n_bars_per_phrase=4):
+def phrase_groups(project: Project, downbeats, section_bars, n_bars_per_phrase=4):
     """小節ごとの和音の動き（歌と伴奏）で、似ているフレーズに同じ文字を付ける."""
     import librosa
     import numpy as np
     from scipy.cluster.hierarchy import fcluster, linkage
 
     sr, hop = 22050, 512
-    stem_dir = cache / "demix" / "htdemucs" / "track"
-    v = _load(stem_dir / "vocals.wav", sr)
-    acc = _load(stem_dir / "other.wav", sr) + _load(stem_dir / "bass.wav", sr)
+    v = _load(stem_path(project, "htdemucs", "vocals"), sr)
+    acc = _load(stem_path(project, "htdemucs", "other"), sr) + _load(stem_path(project, "htdemucs", "bass"), sr)
     fr = librosa.time_to_frames(np.asarray(downbeats), sr=sr, hop_length=hop)
     sub = np.sort(np.r_[fr, (fr[:-1] + fr[1:]) // 2, (3 * fr[:-1] + fr[1:]) // 4, (fr[:-1] + 3 * fr[1:]) // 4])
     nb = len(fr) - 1
@@ -201,7 +274,6 @@ def phrase_groups(cache: Path, downbeats, section_bars, n_bars_per_phrase=4):
     for b0, b1 in section_bars:
         for s in range(b0, b1, n_bars_per_phrase):
             spans.append((s, min(s + n_bars_per_phrase, b1)))
-    starts = [a for a, _ in spans]
     blocks = [F[a:b].ravel() for a, b in spans]
     L = max(len(b) for b in blocks)
     B = np.stack([np.pad(b, (0, L - len(b))) for b in blocks])
@@ -214,13 +286,14 @@ def phrase_groups(cache: Path, downbeats, section_bars, n_bars_per_phrase=4):
     return phrases, vox.tolist()
 
 
-def analysis_data(song: Path):
+def _compute_analysis_json(project: Project) -> dict:
+    """analysis.json の中身（format と files を除く）を計算する."""
     import numpy as np
     import soundfile as sf
 
-    cache, a1 = run_allin1(song)
+    a1 = _allin1(project)
     db = list(a1["downbeats"])
-    dur = sf.info(str(song)).duration
+    dur = sf.info(str(project.song)).duration
     if db[-1] < dur - 0.5:
         db.append(dur)
     beat = 60.0 / a1["bpm"]
@@ -235,21 +308,20 @@ def analysis_data(song: Path):
         sections.append(dict(index=i, label=s["label"], start=s["start"], end=s["end"], bar0=b0, bar1=b1,
                              pickup=round(max(db[b0] - s["start"], 0), 3) if b0 < len(db) else 0))
     sec_bars = [(s["bar0"], s["bar1"]) for s in sections if s["bar1"] > s["bar0"]]
-    phrases, vox = phrase_groups(cache, db, sec_bars)
+    phrases, vox = phrase_groups(project, db, sec_bars)
     bars = [dict(bar=i, start=db[i], end=db[i + 1], vox=round(vox[i], 3)) for i in range(len(db) - 1)]
-    return dict(song=str(song), duration=dur, bpm=a1["bpm"], beats=a1["beats"], beat_positions=a1["beat_positions"],
-                attacks=_attacks(song, a1["beats"], cache), hits=_hits(song, a1, cache), picks=_load_picks(song), downbeats=db, bars=bars,
-                sections=sections, phrases=phrases, cache=str(cache))
+    return dict(bpm=a1["bpm"], beats=a1["beats"], beat_positions=a1["beat_positions"],
+                attacks=_attacks(project, a1["beats"]), downbeats=db, bars=bars, sections=sections, phrases=phrases,
+                hits=_hits(project, a1), duration=dur)
 
 
-HITS_VERSION = 5
 HIT_KINDS = ("間のあと", "盛り上がり", "強打", "キメ", "歌い出し")
 
 
-def _hits(song: Path, a1, cache: Path):
+def _hits(project: Project, a1):
     """音ハメの候補: 映像の切り替えを合わせると気持ちよい「目立つ音」を、種類と点数を付けて返す.
 
-    拍の格子とは別に、どれかのパート（分離したドラム・ベース・その他・歌）が立ち上がった瞬間をすべて候補にし、
+    拍とは別に、どれかのパート（分離したドラム・ベース・その他・歌）が立ち上がった瞬間をすべて候補にし、
     次の手がかりを 0〜1（曲の中での順位）にして点数にする。
       - 間のあと: 直前 100ms の音量の谷から直後 60ms の山までの差。一瞬静かになってから鳴る音（キメの
         「ちゃ・ちゃ・ちゃん」やブレイク明け）。ユーザーが選んだ切り替え位置ともっともよく合った手がかり
@@ -257,23 +329,15 @@ def _hits(song: Path, a1, cache: Path):
       - 強打: ドラムの立ち上がりが、前後 2 小節のドラムの立ち上がりの中央値よりどれだけ強いか
       - キメ: ドラム・ベース・その他が同時に強く立ち上がる
       - 歌い出し: 歌が無音から立ち上がる
-    時刻は立ち上がりの強さのピーク（音が大きくなり始めて最初に大きく聞こえる所）。結果は曲ごとにキャッシュする。
+    時刻は立ち上がりの強さのピーク（音が大きくなり始めて最初に大きく聞こえる所）。
     """
-    out = cache / "hits.json"
-    if out.exists():
-        d = json.loads(out.read_text())
-        if d.get("version") == HITS_VERSION:
-            return d["hits"]
     import librosa
     import numpy as np
 
     sr, hop = 22050, 128  # 5.8ms
-    stem_dir = cache / "demix" / "htdemucs" / "track"
-    if not all((stem_dir / f"{s}.wav").exists() for s in STEMS):
-        return []
     print("音ハメの候補を探しています…", file=sys.stderr)
-    st = {k: _load(stem_dir / f"{k}.wav", sr) for k in STEMS}
-    mix = _load(_wav(song, cache), sr)
+    st = {k: _load(stem_path(project, "htdemucs", k), sr) for k in STEMS}
+    mix = _load(project.song, sr)
     n = min(len(mix), *(len(v) for v in st.values()))
     mix = mix[:n]
     st = {k: v[:n] for k, v in st.items()}
@@ -357,7 +421,6 @@ def _hits(song: Path, a1, cache: Path):
                          gap=round(r["contrast"], 1), jump=round(r["jump"], 1), acc=round(float(r["acc"]), 2)))
     # 候補はすべて残す。1 フレームより近い候補は、画面が選んでいる fps に合わせてまとめる（mergeHits）。
     # どれを使うかは人が画面で選び、点数は丸の大きさにだけ使う
-    out.write_text(json.dumps(dict(version=HITS_VERSION, hits=hits), ensure_ascii=False))
     return hits
 
 
@@ -385,7 +448,7 @@ def _save_picks(song: Path, picks):
     return ts
 
 
-def _attacks(song: Path, beats, cache: Path):
+def _attacks(project: Project, beats):
     """拍ごとに、実際に音が大きくなり始める瞬間（音の立ち上がり）の時刻を返す.
 
     拍の検出値は音のピークと立ち上がりの間に来る。映像の切り替えは立ち上がりに合わせると気持ちよく感じる
@@ -395,8 +458,7 @@ def _attacks(song: Path, beats, cache: Path):
     import librosa
     import numpy as np
 
-    drums = cache / "demix" / "htdemucs" / "track" / "drums.wav"
-    y = _load(drums if drums.exists() else song, 22050)
+    y = _load(stem_path(project, "htdemucs", "drums"), 22050)
     hop = 64  # 約 3ms
     env = librosa.onset.onset_strength(y=y, sr=22050, hop_length=hop)
     peaks = librosa.onset.onset_detect(onset_envelope=env, sr=22050, hop_length=hop, units="frames")
@@ -423,37 +485,173 @@ def _peaks(song: Path, n=8000):
     return _peaks_of(_load(song, 8000), n)
 
 
-SPEC_VERSION = 1
-
-
-def _spectrogram(song: Path, cache: Path):
+def _spectrogram(song: Path):
     """音ハメを選ぶ拡大波形の上に出すスペクトログラム（メル尺度、10ms ごと）.
 
     低い音ほど行を細かく取るメル尺度で 96 行。音量は曲のいちばん大きい所から -80dB までを 0〜255 にし、
-    低い行から順に 1 列ずつ並べたバイト列を base64 にして返す（画面が色を付けて描く）。曲ごとにキャッシュする。
+    低い行から順に 1 列ずつ並べたバイト列を base64 にして返す（画面が色を付けて描く）。
     """
     import base64
 
-    out = cache / "spectrogram.json"
-    if out.exists():
-        d = json.loads(out.read_text())
-        if d.get("version") == SPEC_VERSION:
-            return d
     import librosa
     import numpy as np
 
     sr, hop, n_mels = 22050, 220, 96
-    y = _load(_wav(song, cache), sr)
+    y = _load(song, sr)
     m = librosa.feature.melspectrogram(y=y, sr=sr, n_fft=2048, hop_length=hop, n_mels=n_mels, fmin=30, fmax=sr / 2)
     db = librosa.power_to_db(m, ref=np.max, top_db=80.0)
     q = np.clip((db + 80.0) / 80.0 * 255, 0, 255).astype(np.uint8)
-    d = dict(version=SPEC_VERSION, bins=n_mels, hop=hop / sr, frames=int(q.shape[1]), fmin=30, fmax=sr / 2,
-             data=base64.b64encode(q.T.tobytes()).decode())
-    out.write_text(json.dumps(d))
+    return dict(bins=n_mels, hop=hop / sr, frames=int(q.shape[1]), fmin=30, fmax=sr / 2,
+                data=base64.b64encode(q.T.tobytes()).decode())
+
+
+def _view(project: Project) -> dict:
+    """画面の波形（全体と 5ms ごと）とスペクトログラム."""
+    import soundfile as sf
+
+    dur = sf.info(str(project.song)).duration
+    return dict(peaks=_peaks(project.song), peaks_fine=_peaks(project.song, int(dur * 200)),
+                spec=_spectrogram(project.song))
+
+
+# --------------------------------------------------------------------------------------
+# つなぎ目を探す特徴量（features.npz）
+# --------------------------------------------------------------------------------------
+def align_stem(x, ssr: int, sr: int, channels: int, n: int):
+    """分離音 x（ch, サンプル）を曲のサンプルレート・チャンネル数・長さにそろえる."""
+    import librosa
+    import numpy as np
+
+    if ssr != sr:
+        x = librosa.resample(x, orig_sr=ssr, target_sr=sr)
+    if x.shape[0] != channels:
+        x = np.repeat(x.mean(0, keepdims=True), channels, 0)
+    return np.pad(x, ((0, 0), (0, max(0, n - x.shape[1]))))[:, :n]
+
+
+def features_of(y, sr: int, voc) -> dict:
+    """曲 y と歌 voc（どちらも（ch, サンプル）の float64）から、つなぎ目を探す特徴量を計算する."""
+    import librosa
+    import numpy as np
+
+    # 和音と音色の特徴（つなぐ 2 点の前後が似ているかを測る）
+    mono = librosa.resample(y.mean(0), orig_sr=sr, target_sr=22050)
+    C = librosa.feature.chroma_cqt(y=mono, sr=22050, hop_length=FEATURE_HOP)
+    M = librosa.feature.mfcc(y=mono, sr=22050, hop_length=FEATURE_HOP, n_mfcc=20)
+    Mz = (M - M.mean(1, keepdims=True)) / (M.std(1, keepdims=True) + 1e-9)
+    # 歌の音量の包絡（声の途切れ目・言葉の切れ目を探す）
+    vr = librosa.feature.rms(y=librosa.resample(voc.mean(0), orig_sr=sr, target_sr=22050),
+                             frame_length=1024, hop_length=128)[0]
+    vref = np.percentile(vr, 95) + 1e-9
+    # 曲の中で普通に出てくる、隣り合うサンプルの差の大きさ（打撃音の立ち上がりなど）
+    jump_p9999 = float(np.percentile(np.abs(np.diff(y.mean(0))), 99.99))
+    return dict(C=C, Mz=Mz, vr=vr, vref=vref, jump_p9999=jump_p9999)
+
+
+def compute_features(project: Project) -> None:
+    """プロジェクトの曲と roformer の歌から特徴量を計算し、analysis/features.npz に float64 のまま書く."""
+    import numpy as np
+    import soundfile as sf
+
+    y, sr = sf.read(str(project.song), always_2d=True)
+    y = y.T.astype(np.float64)
+    x, ssr = sf.read(str(stem_path(project, "roformer", "vocals")), always_2d=True)
+    voc = align_stem(x.T, ssr, sr, y.shape[0], y.shape[1])
+    f = {k: np.asarray(v, dtype=np.float64) for k, v in features_of(y, sr, voc).items()}
+    out = project.analysis_dir / "features.npz"
+    tmp = _tmp_beside(out, ".tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            np.savez(fh, **f)
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+# --------------------------------------------------------------------------------------
+# 凍結した解析の作成と読み込み
+# --------------------------------------------------------------------------------------
+def _artifacts(project: Project) -> list[Path]:
+    """analysis.json が前提にする成果物."""
+    a = project.analysis_dir
+    return ([stem_path(project, "htdemucs", n) for n in STEMS] + [stem_path(project, "roformer", "vocals")]
+            + [a / "features.npz", a / "view.json"])
+
+
+def write_analysis_json(project: Project, data: dict) -> None:
+    """data に format と files（成果物の相対パスと大きさ）を付けて analysis/analysis.json に書く."""
+    d = {k: v for k, v in data.items() if k not in ("picks", "format", "files")}
+    files = [dict(path=f.relative_to(project.root).as_posix(), size=f.stat().st_size) for f in _artifacts(project)]
+    write_json_atomic(project.analysis_dir / "analysis.json", dict(format=ANALYSIS_FORMAT, **d, files=files))
+
+
+def _discard_partial(project: Project) -> None:
+    """analysis.json が無いときに、途中で止まった成果物を消す（そろった分離音だけ残す）."""
+    import shutil
+
+    a = project.analysis_dir
+    shutil.rmtree(_work(project), ignore_errors=True)
+    if not a.exists():
+        return
+    for t in a.rglob("*.tmp"):
+        t.unlink()
+    for f in ("features.npz", "view.json"):
+        (a / f).unlink(missing_ok=True)
+    if project.stems_dir.exists():
+        for d in project.stems_dir.iterdir():
+            if d.name not in MODEL_STEMS or not _stems_complete(project, d.name):
+                shutil.rmtree(d) if d.is_dir() else d.unlink()
+
+
+def run_into(project: Project) -> None:
+    """解析してプロジェクトの analysis/ に置く。そろっている物は作り直さない.
+
+    analysis.json があれば何もしない（成果物が欠けていれば ProjectError）。無ければ途中の物を消し、足りない分離音・
+    特徴量・画面用のデータを作ってから、最後に analysis.json を書く。
+    """
+    import shutil
+
+    if (project.analysis_dir / "analysis.json").exists():
+        load(project)
+        return
+    _discard_partial(project)
+    try:
+        for model in ("htdemucs", "roformer"):
+            if not _stems_complete(project, model):
+                _separate(project, model)
+        if not (project.analysis_dir / "features.npz").exists():
+            compute_features(project)
+        if not (project.analysis_dir / "view.json").exists():
+            write_json_atomic(project.analysis_dir / "view.json", _view(project))
+        write_analysis_json(project, _compute_analysis_json(project))
+    finally:
+        shutil.rmtree(_work(project), ignore_errors=True)
+
+
+def load(project: Project) -> dict:
+    """凍結した解析を読む。無いか欠けていれば ProjectError（作り直さない）."""
+    f = project.analysis_dir / "analysis.json"
+    if not f.exists():
+        raise ProjectError("解析がまだありません")
+    d = json.loads(f.read_text(encoding="utf-8"))
+    if d.get("format") != ANALYSIS_FORMAT:
+        raise ProjectError(f"対応していない解析の形式です（format={d.get('format')}）")
+    for e in d.get("files", []):
+        p = project.root / e["path"]
+        if not p.is_file() or p.stat().st_size != e["size"]:
+            raise ProjectError(f"解析の一部が欠けています: {e['path']}")
+    d.pop("picks", None)
     return d
 
+
+def load_view(project: Project) -> dict:
+    f = project.analysis_dir / "view.json"
+    if not f.exists():
+        raise ProjectError("解析の一部が欠けています: analysis/view.json")
+    return json.loads(f.read_text(encoding="utf-8"))
+
+
 def _default_dir(song: Path) -> Path:
-    """解析結果と書き出しの既定の置き場所: 曲と同じフォルダの analysis/（曲が analysis/ の中なら、そのフォルダ）."""
+    """書き出しの既定の置き場所: 曲と同じフォルダの analysis/（曲が analysis/ の中なら、そのフォルダ）."""
     return song.parent if song.parent.name == "analysis" else song.parent / "analysis"
-
-

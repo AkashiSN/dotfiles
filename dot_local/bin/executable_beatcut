@@ -49,10 +49,11 @@ from pathlib import Path
 # パッケージは bin の隣の libexec/beatcut にある（リポジトリでも ~/.local でも同じ相対位置）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "beatcut"))
 
-from beatcut.analysis import _default_dir, _picks_path  # noqa: E402
+from beatcut.analysis import _default_dir, _picks_path, load, run_into  # noqa: E402
 from beatcut.cutter import Cutter, _mmss, _save_cut_map, default_name, place_by_hash, song_data  # noqa: E402
 from beatcut.markers import _cut_points, _markers_edl, _parse_tc, _resolve_markers, _tc  # noqa: E402
-from beatcut.server import _write_html, serve  # noqa: E402
+from beatcut.project import Project, ProjectError  # noqa: E402
+from beatcut.server import serve  # noqa: E402
 
 
 def beats_cmd(args):
@@ -94,23 +95,17 @@ def beats_cmd(args):
 
 
 def analyze(args):
-    song = Path(args.song).resolve()
-    out = song_data(song)
-    od = Path(args.out).resolve() if args.out else _default_dir(song)
-    od.mkdir(parents=True, exist_ok=True)
-    stem = song.stem
-    (od / f"{stem}.sections.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
-    _write_html(od / f"{stem}.sections.html", out, song)
+    """曲のプロジェクト（<曲名>.beatcut/）を開き（無ければ作り）、解析を analysis/ に置く。そろっていれば計算し直さない."""
+    try:
+        p, _ = Project.for_input(Path(args.song))
+        run_into(p)
+        out = load(p)
+    except ProjectError as e:
+        sys.exit(str(e))
     for s in out["sections"]:
         print(f"[{s['index']:2d}] bar {s['bar0']:3d}-{s['bar1']:3d}  {s['start']:7.2f}-{s['end']:7.2f}s  {s['label']}")
-    print("phrases: " + " ".join(f"{p['bar0']}:{p['group']}" for p in out["phrases"]))
-    print(f"→ {od / (stem + '.sections.html')}")
-    if "cut_from" in out:
-        cf = out["cut_from"]
-        print(f"  {cf['song']} を切った版（削除 {', '.join(cf['remove']) or 'なし'}）。拍と音ハメの候補は元の曲の解析を"
-              f"この版の時刻へ移したもの。小節番号はこの版の頭から数え直している")
-    if args.cmd == "analyze":
-        print(f"  {'切り替え点を' if 'cut_from' in out else '削除してつなぐ所を'}画面で試すなら: beatcut {args.song}")
+    print("phrases: " + " ".join(f"{ph['bar0']}:{ph['group']}" for ph in out["phrases"]))
+    print(f"→ {p.analysis_dir}")
 
 
 def _join_line(j):
