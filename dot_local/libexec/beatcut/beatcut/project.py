@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ from typing import Callable
 
 FORMAT = 1
 SUFFIX = ".beatcut"
-_LOCK = threading.Lock()  # update の読み直し〜保存をプロセス内で直列にする
+_LOCK = threading.RLock()  # 状態の読み直し・更新をプロセス内で直列にする
 
 
 class ProjectError(Exception):
@@ -80,16 +81,31 @@ class Project:
     def save(self) -> None:
         write_json_atomic(self._json, self.state)
 
+    def _read(self) -> dict:
+        return json.loads(self._json.read_text(encoding="utf-8"))
+
     def reload(self) -> None:
-        self.state = json.loads(self._json.read_text(encoding="utf-8"))
+        with _LOCK:
+            self.state = self._read()
+
+    def snapshot(self) -> dict:
+        """ディスクの最新の状態の複製（読み直しも self.state に反映する）。読むだけのときはこれを使う."""
+        with _LOCK:
+            self.state = self._read()
+            return copy.deepcopy(self.state)
 
     def update(self, fn: Callable[[dict], None]) -> dict:
-        """ディスクから読み直して fn を当て、保存する。別のハンドルでの更新を取りこぼさない."""
+        """ディスクから読み直して fn を当て、保存する。別のハンドルでの更新を取りこぼさない.
+
+        fn は読み直した新しい dict に当て、保存してから self.state を差し替えるので、ほかのスレッドが
+        読んでいる self.state を途中で書き換えない。
+        """
         with _LOCK:
-            self.reload()
-            fn(self.state)
-            self.save()
-            return self.state
+            state = self._read()
+            fn(state)
+            write_json_atomic(self._json, state)
+            self.state = state
+            return copy.deepcopy(state)
 
     @classmethod
     def create(cls, song: Path) -> "Project":

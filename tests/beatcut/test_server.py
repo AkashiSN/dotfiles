@@ -233,3 +233,73 @@ def test_rejects_foreign_origin_and_unknown_tab(srv):
     with pytest.raises(urllib.error.HTTPError) as e:
         get(srv, "/v/nope/")
     assert e.value.code == 404
+
+
+def test_concurrent_writes_are_not_lost(proj, monkeypatch):
+    slow = Project.save
+
+    def save(self):  # 読み直しと保存の間を広げ、ほかのスレッドの読み直しが割り込めるようにする
+        import time
+        time.sleep(0.01)
+        slow(self)
+
+    monkeypatch.setattr(Project, "save", save)
+    s = start(proj)
+    errors = []
+
+    def run(fn):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    views = [{"span": i, "vt0": 0.0, "t": 0.0} for i in range(20)]
+    edits = [dict(CUT, xfade_ms=float(i)) for i in range(20)]
+    done = threading.Event()
+
+    def until_done(fn):
+        return lambda: [fn() for _ in iter(lambda: done.is_set(), True)]
+
+    writers = [threading.Thread(target=run, args=(f,)) for f in (
+        lambda: [post(s, "/o/api/view", v) for v in views],
+        lambda: [post(s, "/api/edit", e) for e in edits])]
+    readers = [threading.Thread(target=run, args=(until_done(f),)) for f in (
+        lambda: get_json(s, "/api/project"), lambda: get(s, "/o/"), lambda: location(s, "/"),
+        lambda: get_json(s, "/api/project"))]
+    try:
+        for t in readers + writers:
+            t.start()
+        for t in writers:
+            t.join()
+        done.set()
+        for t in readers:
+            t.join()
+    finally:
+        done.set()
+        stop(s)
+    assert not errors
+    disk = Project.open(proj.root).state
+    assert disk["view"][""] == views[-1] and disk["edit"]["xfade_ms"] == 19.0 and disk["last_tab"] == ""
+
+
+def test_first_get_of_cut_tab_keeps_concurrent_marker_post(srv, proj, monkeypatch):
+    import time
+
+    from beatcut import markers
+
+    saved = _cut_and_save(srv)
+    stem = next(iter(Project.open(proj.root).state["cuts"]))
+    tm = markers.time_map
+
+    def slow_time_map(*a):  # 初めて開いたタブの状態を写すのを遅らせ、その間にマーカーの保存を送る
+        time.sleep(0.3)
+        return tm(*a)
+
+    monkeypatch.setattr(markers, "time_map", slow_time_map)
+    g = threading.Thread(target=get, args=(srv, saved["tab"]))
+    g.start()
+    time.sleep(0.1)
+    post(srv, saved["tab"] + "api/markers",
+         {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [3.0]})
+    g.join()
+    assert load_state(proj, stem).picks == [3.0]

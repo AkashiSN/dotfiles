@@ -78,17 +78,12 @@ class App:
         self.mlock = threading.RLock()  # マーカーの状態の読み直し〜保存（applied を取りこぼさない）
 
     # タブ ----------------------------------------------------------------------------
-    def keys(self) -> list[str]:
-        return [""] + list(self.project.state.get("cuts", {}))
-
+    # プロジェクトの状態は、ほかのスレッドやハンドル（CLI など）も書くので、いつも snapshot で読む
     def has(self, key: str) -> bool:
-        if not key or key in self.project.state.get("cuts", {}):
-            return True
-        self.project.reload()  # ほかのハンドル（CLI など）が保存した版
-        return key in self.project.state.get("cuts", {})
+        return not key or key in self.project.snapshot().get("cuts", {})
 
     def file(self, key: str) -> Path:
-        return self.project.song if not key else self.project.root / self.project.state["cuts"][key]["file"]
+        return self.project.song if not key else self.project.root / self.project.snapshot()["cuts"][key]["file"]
 
     def data(self, key: str) -> dict:
         with self.lock:
@@ -108,18 +103,22 @@ class App:
             self._cutter = Cutter(self.project)
         return self._cutter
 
+    def marker_state(self, key: str) -> MarkerState:
+        """タブのマーカーの状態。初めて開いた版では最初の状態を書くので、マーカーの保存と同じ鍵の中で読む."""
+        with self.mlock:
+            return load_state(self.project, key)
+
     def tab_summary(self, key: str) -> dict:
         d = self.data(key)
-        st = load_state(self.project, key)
+        st = self.marker_state(key)
         return dict(key=key, label=key or self.project.song.stem, url=tab_url(key), duration=d["duration"],
                     markers=len(merged(d, st)), applied=st.applied is not None and st.applied == state_hash(d, st))
 
     def summary(self) -> dict:
-        self.project.reload()
-        s = self.project.state
+        s = self.project.snapshot()
         return dict(name=self.project.root.name, song=s["song"], last_tab=s.get("last_tab", ""), edit=s["edit"],
                     previews=[self.card(p) for p in s.get("previews", [])],
-                    tabs=[self.tab_summary(k) for k in self.keys()])
+                    tabs=[self.tab_summary(k) for k in [""] + list(s.get("cuts", {}))], view=s.get("view", {}))
 
     @staticmethod
     def card(p: dict) -> dict:
@@ -128,11 +127,11 @@ class App:
     def payload(self, key: str) -> dict:
         p = dict(self.data(key))
         p.update(self.view(key))
-        st = load_state(self.project, key)
+        st = self.marker_state(key)
         summary = self.summary()
+        view = summary.pop("view").get(key, {})
         p.update(key=key, name=key or self.project.song.stem, src="audio", server=True, project=summary,
-                 markers=dict(st.to_dict(), state_hash=state_hash(self.data(key), st)),
-                 view=self.project.state.get("view", {}).get(key, {}))
+                 markers=dict(st.to_dict(), state_hash=state_hash(self.data(key), st)), view=view)
         if not key:
             p.update(edit=summary["edit"], previews=summary["previews"])
         return p
@@ -168,8 +167,7 @@ class App:
                 wav = Path(td) / "cut.wav"
                 c.write(out, wav)
                 h = file_sha1(wav)
-            self.project.reload()
-            previews = self.project.state.get("previews", [])
+            previews = self.project.snapshot().get("previews", [])
             same = next((p["id"] for p in previews if p["hash"] == h), None)
             if same:
                 return dict(same=same)
@@ -187,8 +185,7 @@ class App:
         return self.card(entry)
 
     def preview(self, pid: str) -> dict:
-        self.project.reload()
-        p = next((p for p in self.project.state.get("previews", []) if p["id"] == pid), None)
+        p = next((p for p in self.project.snapshot().get("previews", []) if p["id"] == pid), None)
         if p is None:
             raise KeyError(f"版 {pid} はありません")
         return p
@@ -307,8 +304,7 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
             path = self.path.split("?")[0]
             try:
                 if path == "/":
-                    project.reload()
-                    key = project.state.get("last_tab", "")
+                    key = project.snapshot().get("last_tab", "")
                     self._redirect(302, tab_url(key if app.has(key) else ""))
                 elif path == "/api/project":
                     self._json(app.summary())
@@ -336,8 +332,7 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
                 ext = f.suffix.lower().lstrip(".")
                 self._file(f, AUDIO_TYPES.get(ext, "audio/" + ext))
             elif sub == "/api/markers":
-                with app.mlock:
-                    st = load_state(project, key)
+                st = app.marker_state(key)
                 self._json(dict(st.to_dict(), state_hash=state_hash(app.data(key), st)))
             else:
                 self._text(404, "not found")
