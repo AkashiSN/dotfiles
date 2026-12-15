@@ -53,19 +53,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "bea
 from beatcut.analysis import load, run_into  # noqa: E402
 from beatcut.cutter import Cutter, _mmss, cut_data, normalize_remove, save_cut  # noqa: E402
 from beatcut.markers import apply_resolve, export, fps_of, load_state  # noqa: E402
-from beatcut.project import Project, ProjectError  # noqa: E402
+from beatcut.project import ProjectError, resolve_input  # noqa: E402
 from beatcut.server import serve  # noqa: E402
-
-
-def _resolve_input(arg):
-    """引数から（プロジェクト, タブ, 保存した版のファイルを渡されたか）を決める."""
-    path = Path(arg).resolve()
-    p, tab = Project.for_input(path)
-    if tab and tab not in p.state.get("cuts", {}):
-        if not path.is_dir():
-            raise ProjectError(f"{path.name} はこのプロジェクトに保存した版として記録されていません")
-        tab = ""  # 最後に見ていた版が無くなっていたら元の曲を開く
-    return p, tab, bool(tab) and not path.is_dir()
 
 
 def _tab_data(p, tab):
@@ -79,7 +68,7 @@ def _tab_file(p, tab):
 def open_(args):
     """解析が無ければ解析して、画面（サーバー）を開く."""
     try:
-        p, tab, _ = _resolve_input(args.song)
+        p, tab, _ = resolve_input(args.song)
         run_into(p)
     except (ProjectError, ValueError) as e:
         sys.exit(str(e))
@@ -92,7 +81,7 @@ def analyze(args):
     保存した版を渡したときは、元の曲の解析を版の時刻へ移したものを一覧する。
     """
     try:
-        p, tab, _ = _resolve_input(args.song)
+        p, tab, _ = resolve_input(args.song)
         run_into(p)
         out = _tab_data(p, tab)
     except (ProjectError, ValueError) as e:
@@ -115,7 +104,7 @@ def cut(args):
     if not args.remove and not args.trim:
         sys.exit("--remove を指定してください")
     try:
-        p, tab, is_version = _resolve_input(args.song)
+        p, tab, is_version = resolve_input(args.song)
         if is_version:
             sys.exit(f"保存した版 {Path(args.song).name} からは切れません。元の曲（{p.song.name}）か"
                      f"プロジェクト（{p.root.name}）を渡してください")
@@ -161,7 +150,7 @@ def cut(args):
 def beats_cmd(args):
     """画面で決めたマーカーの状態のまま、markers/ に EDL と CSV を書く（--resolve なら Resolve に打つ）."""
     try:
-        p, tab, _ = _resolve_input(args.song)
+        p, tab, _ = resolve_input(args.song)
         if args.tab is not None:
             tab = args.tab
         if tab and tab not in p.state.get("cuts", {}):

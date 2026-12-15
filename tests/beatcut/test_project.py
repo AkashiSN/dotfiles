@@ -120,3 +120,100 @@ def test_update_across_processes_keeps_every_key(tmp_path):
         assert pr.exitcode == 0
     cuts = json.loads((root / "project.json").read_text())["cuts"]
     assert set(cuts) == {f"{w}{i}" for w in "ab" for i in range(30)}
+
+
+def _unrecorded_cut(p):
+    p.cuts_dir.mkdir(exist_ok=True)
+    f = p.cuts_dir / "x.wav"
+    f.write_bytes(b"")
+    return f
+
+
+def test_resolve_input_unrecorded_cut_rejected(tmp_path):
+    import fixture
+    from beatcut.project import resolve_input
+
+    p = fixture.make_project(tmp_path / "w", seconds=40.0)
+    with pytest.raises(ProjectError, match="記録されていません"):
+        resolve_input(_unrecorded_cut(p))
+
+
+def test_resolve_input_missing_last_tab_falls_back(tmp_path):
+    import fixture
+    from beatcut.project import resolve_input
+
+    p = fixture.make_project(tmp_path / "w", seconds=40.0)
+    p.update(lambda s: s.__setitem__("last_tab", "gone"))
+    q, tab, is_version = resolve_input(p.root)
+    assert q.root == p.root and tab == "" and is_version is False
+
+
+def _hold_analysis_lock(root, ready, release):
+    from beatcut.project import analysis_lock
+
+    with analysis_lock(root):
+        ready.set()
+        release.wait(10)
+
+
+def _try_flock(root):
+    import fcntl
+    import os
+
+    fd = os.open(root / ".analysis.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def test_analysis_lock_blocks_other_process(tmp_path):
+    import multiprocessing
+
+    root = Project.create(_song(tmp_path)).root
+    ctx = multiprocessing.get_context("spawn")
+    ready, release = ctx.Event(), ctx.Event()
+    pr = ctx.Process(target=_hold_analysis_lock, args=(root, ready, release))
+    pr.start()
+    try:
+        assert ready.wait(30)
+        assert _try_flock(root) is False
+    finally:
+        release.set()
+        pr.join(30)
+    assert pr.exitcode == 0
+    assert _try_flock(root) is True
+
+
+def test_analysis_lock_is_reentrant_in_a_thread(tmp_path):
+    from beatcut.project import analysis_lock
+
+    root = Project.create(_song(tmp_path)).root
+    with analysis_lock(root):
+        with analysis_lock(root):
+            assert _try_flock(root) is False
+        assert _try_flock(root) is False
+    assert _try_flock(root) is True
+
+
+def test_analysis_lock_does_not_block_project_update(tmp_path):
+    import threading
+
+    from beatcut.project import analysis_lock
+
+    p = Project.create(_song(tmp_path))
+    done = threading.Event()
+
+    def upd():
+        p.update(lambda s: s.__setitem__("k", 1))
+        done.set()
+
+    with analysis_lock(p.root):
+        t = threading.Thread(target=upd)
+        t.start()
+        assert done.wait(2)
+    t.join()
+    assert json.loads((p.root / "project.json").read_text())["k"] == 1

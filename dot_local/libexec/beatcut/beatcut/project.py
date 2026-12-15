@@ -21,6 +21,8 @@ FORMAT = 1
 SUFFIX = ".beatcut"
 _LOCK = threading.RLock()  # 状態の読み直し・更新をプロセス内で直列にする
 _HELD: dict[Path, int] = {}  # このプロセスが flock を持っているプロジェクトと、入れ子の深さ（_LOCK の中で読み書きする）
+_ANALYSIS_LOCK = threading.Lock()  # _ANALYSIS_HELD の読み書きだけを守る（解析の間は持たない）
+_ANALYSIS_HELD: dict[Path, int] = {}  # 解析の鍵をこのプロセスが持っているプロジェクトと、入れ子の深さ
 
 
 class ProjectError(Exception):
@@ -73,6 +75,41 @@ def project_lock(root: Path):
                 del _HELD[root]
         finally:
             os.close(fd)  # 閉じると flock も外れる
+
+
+@contextlib.contextmanager
+def analysis_lock(root: Path):
+    """解析・分離をプロセスの間で 1 つにする（<root>/.analysis.lock の flock）.
+
+    長い処理を包むので _LOCK は取らず、ほかのプロジェクトや同じプロジェクトの更新を止めない。
+    同じプロセスの入れ子では取り直さない（別スレッドは flock で待つ）。
+    """
+    root = Path(root).resolve()
+    with _ANALYSIS_LOCK:
+        if _ANALYSIS_HELD.get(root):
+            _ANALYSIS_HELD[root] += 1
+            nested = True
+        else:
+            nested = False
+    if nested:
+        try:
+            yield
+        finally:
+            with _ANALYSIS_LOCK:
+                _ANALYSIS_HELD[root] -= 1
+        return
+    fd = os.open(root / ".analysis.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with _ANALYSIS_LOCK:
+            _ANALYSIS_HELD[root] = 1
+        try:
+            yield
+        finally:
+            with _ANALYSIS_LOCK:
+                del _ANALYSIS_HELD[root]
+    finally:
+        os.close(fd)  # 閉じると flock も外れる
 
 
 class Project:
@@ -188,3 +225,14 @@ class Project:
         if p.state["song_sha1"] != file_sha1(path):
             raise ProjectError(f"中身の違う {root.name} が既にあります")
         return p, ""
+
+
+def resolve_input(path: Path) -> tuple[Project, str, bool]:
+    """引数から（プロジェクト, タブ, 保存した版のファイルを渡されたか）を決める."""
+    path = Path(path).resolve()
+    p, tab = Project.for_input(path)
+    if tab and tab not in p.state.get("cuts", {}):
+        if not path.is_dir():
+            raise ProjectError(f"{path.name} はこのプロジェクトに保存した版として記録されていません")
+        tab = ""  # 最後に見ていた版が無くなっていたら元の曲を開く
+    return p, tab, bool(tab) and not path.is_dir()
