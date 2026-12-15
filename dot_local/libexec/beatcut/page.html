@@ -53,6 +53,9 @@ a{color:var(--acc)}a.go{font-size:14px;font-weight:600;white-space:nowrap;margin
 #zcv{height:292px;cursor:crosshair;border-radius:6px;background:rgba(127,127,127,.06);margin-top:6px}
 .ptop{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin:0 0 6px}.ptop b{font-size:17px}.mut{color:var(--mut);font-size:12px}
 #saveSt{margin-left:auto}
+#omap{height:52px;cursor:pointer;border-radius:6px;background:rgba(127,127,127,.06)}
+.jl{position:absolute;margin-left:5px;padding:0 6px;border-radius:4px;background:var(--card);border:1px solid #dc2626;color:var(--fg);font-size:11px;line-height:17px;white-space:nowrap;pointer-events:none}
+.jl.l{transform:translateX(-100%);margin-left:-5px}
 .tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);flex-wrap:wrap;margin:0 0 14px}
 .tab{padding:6px 12px;border:1px solid var(--line);border-bottom:none;border-radius:8px 8px 0 0;font-size:13px;color:var(--mut);text-decoration:none;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tab:hover{color:var(--fg)}.tab.on{color:var(--fg);background:var(--card);font-weight:600}
@@ -69,6 +72,8 @@ a{color:var(--acc)}a.go{font-size:14px;font-weight:600;white-space:nowrap;margin
 <label style="margin-left:12px">音量 <input type="range" id="vol" min="0" max="1" step="0.01" value="0.8" style="vertical-align:middle;width:110px"></label>
 <span class="hint" id="hover"></span></div>
 <audio id="au" preload="auto"></audio>
+<div id="origp" hidden><div class="lname" id="olabel">元の曲（暗い所 = 削除した所。帯の色はセクション。クリックで元の曲のその所を聴く）</div>
+<div class="wrap"><canvas id="omap"></canvas></div></div>
 <div id="scroller"><div class="wrap" id="wrap">
 <div class="lname" id="wlabel">波形（クリックでその位置から再生）</div><canvas id="cv"></canvas>
 <div class="bars" id="bars"></div>
@@ -137,7 +142,7 @@ fps <select id="bFps"><option value="23.976" selected>23.976</option><option val
 <table id="tb"><thead><tr><th>#</th><th>セクション</th><th>小節</th><th>時間</th><th>長さ</th></tr></thead><tbody></tbody></table>
 <p class="sub" style="margin-top:18px" id="foot"></p>
 </main>
-<audio id="pa" preload="auto"></audio>
+<audio id="pa" preload="auto"></audio><audio id="oa" preload="none"></audio>
 <script>
 const D=__DATA__;
 const $=id=>document.getElementById(id);
@@ -228,10 +233,10 @@ if(D.view&&D.view.zoom>1){setZoom(D.view.zoom);sc.scrollLeft=(D.view.left||0)/T*
 $('zin').onclick=()=>setZoom(Z*1.6);$('zout').onclick=()=>setZoom(Z/1.6);$('zfit').onclick=()=>setZoom(1);
 sc.addEventListener('wheel',e=>{if(!(e.metaKey||e.ctrlKey))return;e.preventDefault();const r=sc.getBoundingClientRect();const x=e.clientX-r.left;const t=T*(sc.scrollLeft+x)/$('wrap').clientWidth;setZoom(Z*Math.exp(-e.deltaY*0.004),t,x)},{passive:false});
 const vol=$('vol');vol.value=localStorage.getItem('beatcut-vol')||0.8;
-function setVol(){[au,$('pa')].forEach(a=>a.volume=+vol.value);localStorage.setItem('beatcut-vol',vol.value)}
+function setVol(){[au,$('pa'),$('oa')].forEach(a=>a.volume=+vol.value);localStorage.setItem('beatcut-vol',vol.value)}
 vol.oninput=setVol;setVol();
 function follow(t){if(au.paused||Z<=1)return;const x=t/T*$('wrap').clientWidth;if(x<sc.scrollLeft||x>sc.scrollLeft+sc.clientWidth*0.9)sc.scrollLeft=x-sc.clientWidth*0.1}
-function play(a,t){[au,$('pa')].forEach(x=>{if(x!==a)x.pause()});a.currentTime=Math.max(0,t);a.play()}
+function play(a,t){[au,$('pa'),$('oa')].forEach(x=>{if(x!==a)x.pause()});a.currentTime=Math.max(0,t);a.play()}
 $('pp').onclick=()=>au.paused?play(au,au.currentTime):au.pause();
 au.onplay=()=>$('pp').textContent='❚❚ 停止';au.onpause=()=>$('pp').textContent='▶ 再生';
 (function tick(){const t=au.currentTime;$('head').style.left=pct(t);follow(t);if(typeof flashTick==='function')flashTick();if(typeof pickerTick==='function')pickerTick();const b=D.bars.findIndex(b=>t<b.end);$('now').textContent=`${fmt(t)} / bar ${b<0?D.bars.length:b}`;tickPreviews();requestAnimationFrame(tick)})();
@@ -448,6 +453,32 @@ if(au.readyState>=1)restoreView();else{let done=false;const once=()=>{if(!done){
 ['bFps','bStart','bOff','bLat','bGap'].forEach(id=>$(id).addEventListener('input',()=>saveView()));
 au.addEventListener('seeked',()=>saveView());au.addEventListener('pause',()=>saveView());
 if(D.server)$('bRes').hidden=$('bExp').hidden=false;
+
+// ---------- 切った版のタブ: 元の曲の全体マップ（削除した所を暗くする）と、つなぎ目ごとの削除した小節 ----------
+const OF=D.cut_from?.orig,oa=$('oa'),omap=$('omap');
+const barTxt=(a,b)=>`${+a}–${+b}`;
+function drawOrig(){const[c,w,h]=setupCv(omap);const fg=getComputedStyle(document.body).color,OT=OF.duration,x=t=>w*t/OT,SB=13;
+c.font='10px -apple-system,sans-serif';
+OF.sections.forEach(s=>{const a=x(s.start),bw=Math.max(1,x(s.end)-a-1);c.globalAlpha=.75;c.fillStyle=COL[s.label]||'#e5e7eb';c.fillRect(a,0,bw,SB);
+if(bw>18){c.save();c.beginPath();c.rect(a,0,bw,SB);c.clip();c.globalAlpha=1;c.fillStyle='#111';c.fillText(s.label,a+3,10);c.restore()}});
+c.globalAlpha=.45;c.fillStyle=fg;const P=OF.peaks,n=P.length,wy=SB+2,wh=h-wy-2;for(let px=0;px<w;px++){let m=0;for(let i=Math.floor(px*n/w),e=Math.floor((px+1)*n/w);i<e;i++)if(P[i]>m)m=P[i];const hh=m*wh*.95;c.fillRect(px,wy+(wh-hh)/2,1,hh)}
+// 削除した所: 暗くし（暗い地では地の色を重ね、明るい地では灰色を重ねる）、両端に赤い縁、真ん中に ✂ と小節
+const dark=matchMedia('(prefers-color-scheme:dark)').matches,bg=getComputedStyle(document.body).backgroundColor;OF.removed.forEach(([t0,t1,b0,b1])=>{const a=x(t0),b=x(t1);c.globalAlpha=dark?.72:.32;c.fillStyle=dark?bg:'#44403c';c.fillRect(a,0,b-a,h);
+c.globalAlpha=1;c.fillStyle='#dc2626';c.fillRect(a,0,1.5,h);c.fillRect(b-1.5,0,1.5,h);c.fillStyle=fg;c.font='11px -apple-system,sans-serif';c.textAlign='center';
+const full=`✂ 削除 bar ${barTxt(b0,b1)}`,txt=b1>b0&&c.measureText(full).width+8<b-a?full:c.measureText('✂ 削除').width+8<b-a?'✂ 削除':b-a>14?'✂':'';if(txt)c.fillText(txt,(a+b)/2,wy+wh/2+4);c.textAlign='left'});
+if(oa.currentSrc&&(oa.currentTime>0||!oa.paused)){c.globalAlpha=1;c.fillStyle=cssVar('--ph');c.fillRect(x(oa.currentTime)-1,0,2,h)}}
+if(OF){$('origp').hidden=false;$('wlabel').textContent='切った版の波形（クリックでその位置から再生。つなぎ目に ✂ と削除した小節）';
+if(!D.server){omap.style.cursor='default';$('olabel').textContent='元の曲（暗い所 = 削除した所。帯の色はセクション）'}
+const oT=e=>{const r=omap.getBoundingClientRect();return OF.duration*Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))};
+omap.addEventListener('click',e=>{if(!D.server)return;const t=oT(e);if(!oa.currentSrc){oa.src='/o/audio';oa.addEventListener('loadedmetadata',()=>play(oa,t),{once:true});oa.load()}else play(oa,t)});
+omap.addEventListener('mousemove',e=>{const t=oT(e),r=OF.removed.find(([a,b])=>a<=t&&t<b);$('hover').textContent=`元の曲 ${fmt(t)}`+(r?` ・ 削除した所（bar ${barTxt(r[2],r[3])}、${fmt(r[0])}–${fmt(r[1])}）`:'')});
+omap.addEventListener('mouseleave',()=>$('hover').textContent='');
+['play','pause','seeked'].forEach(ev=>oa.addEventListener(ev,drawOrig));
+(function otick(){if(!oa.paused)drawOrig();requestAnimationFrame(otick)})();
+drawOrig();addEventListener('resize',drawOrig);
+// つなぎ目のラベル（切った版の波形の上端。右端に近いものは線の左に出す）
+const jt=cv.offsetTop+3;(D.cut_from.cut_joins||[]).forEach(j=>{const d=document.createElement('div');d.className='jl'+(j.t_out>T*.75?' l':'');d.style.left=pct(j.t_out);d.style.top=jt+'px';
+d.textContent=`✂ bar ${barTxt(j.bar_from,j.bar_to)} を削除`;d.title=`元の曲 ${fmt(j.t_from)}–${fmt(j.t_to)}（${(j.t_to-j.t_from).toFixed(1)} 秒）`;$('joins').appendChild(d)})}
 
 // ---------- 編集とプレビュー（beatcut serve で開いたときだけ） ----------
 const rmRows=[],muRows=[];
