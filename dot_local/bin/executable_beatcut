@@ -1,0 +1,241 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11,<3.12"
+# dependencies = [
+#   "allin1==1.1.0",
+#   # コミットを固定しているので uv は git の取得をせずキャッシュを使う。上げるときはここのコミットを変える
+#   "madmom @ git+https://github.com/CPJKU/madmom@27f032e8947204902c675e5e341a3faf5dc86dae",
+#   "torch>=2.4",
+#   "torchaudio>=2.4",
+#   "demucs>=4.0.1",
+#   "librosa>=0.10",
+#   "soundfile>=0.12",
+#   "scipy>=1.11",
+#   "numpy>=1.26",
+# ]
+# ///
+"""曲の構成（イントロ / Aメロ / サビ …）を解析し、指定したセクションを違和感なく削除し、映像の切り替え点を打つ.
+
+曲ごとに、曲の隣の <曲名>.beatcut/ へ解析・切った版・マーカーの状態を自動で保存する（曲はコピーして入れる）。
+どのコマンドも、引数に曲・プロジェクト（<曲名>.beatcut）・保存した版（<曲名>.beatcut/cuts/x.wav）を取る。
+
+（引数が曲だけ）  解析が無ければ解析し、ローカルのサーバーで画面を開く。
+analyze  解析（凍結済みなら読むだけ）して、セクションとフレーズを一覧する。
+cut      小節の範囲を指定して削除し、つないだ音声を <プロジェクト>/cuts/ へ保存する。つなぎ目ごとに
+           - 前後の小節の頭どうしで、和音と音色がいちばん似ている組を前後 1 小節から選ぶ
+           - 伴奏（元の音 − 歌）は小節の頭の直前で短くクロスフェードする
+           - 歌（BS-RoFormer で分離）は、前側を小節の頭までの声の途切れ目か言葉の切れ目で止め、
+             後ろ側を声の途切れ目から入れる（消した部分の言葉を残さず、次のフレーズの食い込みは残す）
+           - つなぎ目の前後だけ分離音源を合成し、それ以外は元の音をそのまま使う
+           - 前後の無音を削る。--mute で指定した小節の楽器を消せる
+         名前は 曲名_削除…_<中身のハッシュ 8 桁> で、同じ中身のファイルがあれば書かない。cut は元の曲（またはプロジェクト）から行う。
+beats    映像の切り替え点（拍のマーカーと、画面で選んだ手のマーカー）を、画面で決めた状態のまま EDL / CSV
+         （<プロジェクト>/markers/）にするか、Resolve のクリップマーカーにする。
+
+例:
+  beatcut song.flac                                     # 解析 → 画面を開く
+  beatcut cut song.flac --remove 8-16 --remove 48-56   # → song.beatcut/cuts/song_削除8-16_48-56_<ハッシュ>.wav
+  beatcut song.beatcut/cuts/song_削除8-16_48-56_<ハッシュ>.wav  # その版のタブを開く
+  beatcut beats song.flac --resolve                     # 画面で決めたマーカーを Resolve のクリップへ
+    （小節番号は画面・analyze の bar。範囲は「始まり-終わり」で終わりは含まない）
+"""
+
+import argparse
+import json
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+# パッケージは bin の隣の libexec/beatcut にある（リポジトリでも ~/.local でも同じ相対位置）
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "beatcut"))
+
+from beatcut.analysis import load, run_into  # noqa: E402
+from beatcut.cutter import Cutter, _mmss, cut_data, normalize_remove, save_cut  # noqa: E402
+from beatcut.markers import apply_resolve, export, fps_of, load_state  # noqa: E402
+from beatcut.project import Project, ProjectError  # noqa: E402
+from beatcut.server import serve  # noqa: E402
+
+
+def _resolve_input(arg):
+    """引数から（プロジェクト, タブ, 保存した版のファイルを渡されたか）を決める."""
+    path = Path(arg).resolve()
+    p, tab = Project.for_input(path)
+    if tab and tab not in p.state.get("cuts", {}):
+        if not path.is_dir():
+            raise ProjectError(f"{path.name} はこのプロジェクトに保存した版として記録されていません")
+        tab = ""  # 最後に見ていた版が無くなっていたら元の曲を開く
+    return p, tab, bool(tab) and not path.is_dir()
+
+
+def _tab_data(p, tab):
+    return cut_data(p, tab) if tab else load(p)
+
+
+def _tab_file(p, tab):
+    return p.root / p.state["cuts"][tab]["file"] if tab else p.song
+
+
+def open_(args):
+    """解析が無ければ解析して、画面（サーバー）を開く."""
+    try:
+        p, tab, _ = _resolve_input(args.song)
+        run_into(p)
+    except (ProjectError, ValueError) as e:
+        sys.exit(str(e))
+    serve(p, tab, args.port, not args.no_open)
+
+
+def analyze(args):
+    """曲のプロジェクト（<曲名>.beatcut/）を開き（無ければ作り）、解析を analysis/ に置く。そろっていれば計算し直さない.
+
+    保存した版を渡したときは、元の曲の解析を版の時刻へ移したものを一覧する。
+    """
+    try:
+        p, tab, _ = _resolve_input(args.song)
+        run_into(p)
+        out = _tab_data(p, tab)
+    except (ProjectError, ValueError) as e:
+        sys.exit(str(e))
+    where = f"{out['cut_from']['song']} の解析を移したもの" if tab else str(p.analysis_dir)
+    for s in out["sections"]:
+        print(f"[{s['index']:2d}] bar {s['bar0']:3d}-{s['bar1']:3d}  {s['start']:7.2f}-{s['end']:7.2f}s  {s['label']}")
+    print("phrases: " + " ".join(f"{ph['bar0']}:{ph['group']}" for ph in out["phrases"]))
+    print(f"→ {where}")
+
+
+def _join_line(j):
+    return (f"  {_mmss(j['t_out'])}  bar {j['bar_from']:g} → {j['bar_to']:g}（元 {_mmss(j['t_from'])} → "
+            f"{_mmss(j['t_to'])}）  似ている度 {j['score']:.2f} / 2  歌 {j['vocal_out']*1000:+.0f}ms で止めて "
+            f"{j['vocal_in']*1000:+.0f}ms から（声の残り {j['vocal_level']:.2f}）"
+            + ("  ⚠ " + "、".join(j["warnings"]) if j["warnings"] else ""))
+
+
+def cut(args):
+    if not args.remove and not args.trim:
+        sys.exit("--remove を指定してください")
+    try:
+        p, tab, is_version = _resolve_input(args.song)
+        if is_version:
+            sys.exit(f"保存した版 {Path(args.song).name} からは切れません。元の曲（{p.song.name}）か"
+                     f"プロジェクト（{p.root.name}）を渡してください")
+        run_into(p)
+        c = Cutter(p)
+        remove = normalize_remove(args.remove)  # 書き方が違っても同じ音は同じ名前・同じ記録にする
+        out, joins, keep = c.render(remove, args.mute or [], args.search, args.xfade_ms, args.trim)
+        settings = dict(remove=remove, mute=args.mute or [], search=args.search, trim=args.trim,
+                        xfade_ms=args.xfade_ms)
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td) / "cut.wav"
+            c.write(out, w)
+            dst, written = save_cut(p, w, settings, keep, c.head_cut, joins)  # cuts/ に置いて記録する
+        copy = None
+        if args.output:
+            copy = Path(args.output)
+            if copy.is_dir() or not copy.suffix:
+                copy = copy / dst.name
+            try:
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                if copy.suffix.lower() == ".wav":
+                    shutil.copyfile(dst, copy)
+                else:
+                    c.write(out, copy)
+            except shutil.SameFileError:
+                sys.exit(f"-o の {copy} は cuts/ に保存したファイルそのものです（保存は済んでいます: {dst}）")
+            except (OSError, RuntimeError) as e:
+                sys.exit(f"-o の {copy} へ書けませんでした（{e}）。cuts/ への保存は済んでいます: {dst}")
+    except (ValueError, ProjectError) as e:
+        sys.exit(str(e))
+    note = "" if written else "  （同じ中身のファイルがあるので書き出さなかった）"
+    h, t = c.trimmed
+    print(f"{dst}  {_mmss(out.shape[1] / c.sr)}（元 {_mmss(c.dur)}）"
+          + (f"  前の無音 {h:.2f} 秒・後ろの無音 {t:.2f} 秒を削除" if h or t else "") + note)
+    if copy:
+        print(f"コピー: {copy}")
+    for j in joins:
+        print(_join_line(j))
+    if args.report:
+        Path(args.report).write_text(json.dumps(dict(joins=joins, kept=keep), ensure_ascii=False, indent=1))
+
+
+def beats_cmd(args):
+    """画面で決めたマーカーの状態のまま、markers/ に EDL と CSV を書く（--resolve なら Resolve に打つ）."""
+    try:
+        p, tab, _ = _resolve_input(args.song)
+        if args.tab is not None:
+            tab = args.tab
+        if tab and tab not in p.state.get("cuts", {}):
+            sys.exit(f"{p.root.name} に版 {tab} はありません")
+        run_into(p)
+        data = _tab_data(p, tab)
+        st = load_state(p, tab)
+        # 省いた --fps / --start / --offset は、画面でそのタブに選んだ値（表示の状態）を使う
+        view = p.snapshot().get("view", {}).get(tab, {})
+        fps = args.fps if args.fps is not None else fps_of(view.get("fps", 23.976))
+        start = args.start if args.start is not None else str(view.get("start") or "01:00:00:00")
+        offset = args.offset if args.offset is not None else float(view.get("offset") or 0.0)
+        if args.resolve:
+            r = apply_resolve(p, tab, _tab_file(p, tab), data, st)
+            print(f"Resolve のタイムライン「{r['timeline']}」の {r['clips']} クリップに、クリップマーカーを計 {r['markers']} 個打ちました"
+                  f"（{r['fps']}fps。クリップを動かしても付いてくる。この曲の前のマーカー {r['removed']} 個は消しました。"
+                  f"ほかの曲のマーカーは残っています）")
+            if r["failed"]:
+                sys.exit(f"{r['failed']} 個のマーカーを消す・打つのに失敗しました。もう一度打ち直してください")
+            return
+        edl, csv = export(p, tab, data, st, fps, start, offset)
+    except (ProjectError, ValueError, RuntimeError) as e:
+        sys.exit(str(e))
+    print(f"{edl}\n{csv}")
+    print("Resolve: メディアプールでタイムラインを右クリック →「タイムライン」→「読み込み」→「タイムラインマーカー（EDL から）」")
+
+
+COMMANDS = ("open", "analyze", "cut", "beats")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # 「beatcut 曲」だけなら open（解析 → 画面を開く）
+    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        argv.insert(0, "open")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = p.add_subparsers(dest="cmd", required=True)
+    inp = "曲 / プロジェクト（<曲名>.beatcut）/ 保存した版（<曲名>.beatcut/cuts/x.wav）"
+    o = sp.add_parser("open", help="解析が無ければ解析して、画面（ローカルのサーバー）を開く。「beatcut 曲」と同じ")
+    o.add_argument("song", metavar="INPUT", help=inp)
+    o.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
+    o.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
+    o.set_defaults(fn=open_)
+    a = sp.add_parser("analyze", help="構成を解析して、セクションとフレーズを一覧する")
+    a.add_argument("song", metavar="INPUT", help=inp)
+    a.set_defaults(fn=analyze)
+    c = sp.add_parser("cut", help="小節の範囲を削除してつなぎ、プロジェクトの cuts/ に保存する")
+    c.add_argument("song", metavar="INPUT", help="曲 / プロジェクト（保存した版は不可。元の曲から切る）")
+    c.add_argument("--remove", action="append", default=[], metavar="BAR0-BAR1",
+                   help="削除する小節（終わりは含まない）。40.5 のように半端も可（3 拍目の頭）。複数指定可")
+    c.add_argument("-o", "--output", metavar="FILE",
+                   help="cuts/ へ保存して記録したうえで、ここへもコピーを置く（ディレクトリならその中に保存と同じ名前で）")
+    c.add_argument("--no-search", dest="search", action="store_false",
+                   help="つなぎ位置を前後 1 小節から探さず、指定した小節の頭で切る")
+    c.add_argument("--xfade-ms", type=float, default=20, help="伴奏のクロスフェードの長さ（既定 20ms）")
+    c.add_argument("--mute", action="append", metavar="STEM:BAR0-BAR1",
+                   help="指定した小節で楽器を消す（vocals / drums / bass / other / guitar / piano）。複数指定可")
+    c.add_argument("--keep-silence", dest="trim", action="store_false", help="前後の無音を削らない（既定は削る）")
+    c.add_argument("--report", help="つなぎ目の情報を JSON で書き出す")
+    c.set_defaults(fn=cut)
+    b = sp.add_parser("beats", help="画面で決めたマーカーの状態を、Resolve のマーカー EDL と CSV に書き出す（--resolve で Resolve へ直接）")
+    b.add_argument("song", metavar="INPUT", help=inp)
+    b.add_argument("--tab", metavar="STEM", help="対象の版（cuts/ の <stem>）。省略すると、版を渡したならその版、プロジェクトなら最後に見ていた版、曲なら元の曲")
+    b.add_argument("--fps", type=fps_of, help="タイムラインのフレームレート（省くと画面でそのタブに選んだ値。無ければ 23.976）")
+    b.add_argument("--start", help="曲のクリップを置いたタイムラインの位置（省くと画面でそのタブに入れた値。無ければ 01:00:00:00）")
+    b.add_argument("--offset", type=float,
+                   help="曲の何秒目からクリップを再生しているか（省くと画面でそのタブに入れた値。無ければ 0）")
+    b.add_argument("--resolve", action="store_true",
+                   help="EDL を書かず、起動中の Resolve の今のタイムラインで、この曲のクリップにクリップマーカーを打つ"
+                        "（クリップを動かしても付いてくる。fps はタイムラインから取る。Studio が必要）")
+    b.set_defaults(fn=beats_cmd)
+    args = p.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
