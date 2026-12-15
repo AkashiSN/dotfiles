@@ -7,8 +7,8 @@
 - コマンドは `dot_local/bin/executable_beatcut`（展開先 `~/.local/bin/beatcut`）。中身のパッケージと画面は
   `dot_local/libexec/beatcut/`（`beatcut/*.py` と `page.html` / `start.html`。展開先 `~/.local/libexec/beatcut/`）。
   コマンドは自分の隣の `../libexec/beatcut/` から読むので、スクリプトだけ別の場所へコピーしても動かない。
-- メニューバーのアプリ（`~/Applications/beatcut.app`）は `dot_local/libexec/beatcut/app/main.swift` を chezmoi が macOS で
-  ビルドして置く（下の「アプリ」）。アプリが無くても CLI だけで同じことができる。
+- メニューバーのアプリ（`~/Applications/BeatCut.app`）は `dot_local/libexec/beatcut/app/main.swift`（アイコンは `icon.swift`）を
+  chezmoi が macOS でビルドして置く（下の「アプリ」）。アプリが無くても CLI だけで同じことができる。
 - 依存（allin1 / Demucs / PyTorch / librosa / madmom）は `uv run --script` が解決する。ffmpeg が必要。Python は 3.11 に固定
   （madmom / allin1 の対応範囲）。
 - 歌の分離に使う audio-separator（BS-RoFormer）は、依存がぶつからないよう `uv run --with` で別の環境に入れて呼ぶ。
@@ -109,10 +109,20 @@ beatcut beats 曲.beatcut/cuts/曲_削除….wav --resolve       # 起動中の 
 
 ## アプリ（メニューバー）
 
-macOS では `~/Applications/beatcut.app` をダブルクリックして使える。`chezmoi apply` が `swiftc`（Xcode Command Line Tools）で
+macOS では `~/Applications/BeatCut.app` をダブルクリックして使える。`chezmoi apply` が `swiftc`（Xcode Command Line Tools）で
 `dot_local/libexec/beatcut/app/main.swift` からビルドして置く（`run_onchange_after_52-beatcut-app.sh.tmpl`。ソースかスクリプトが
 変わると作り直す。`swiftc` が無いと飛ばす。`xcode-select --install` のあとで `chezmoi apply` をもう一度）。Dock には出ず、
 メニューバーにだけ出る。
+
+- 画面に出す名前（アプリ・開始画面の見出しとタブ・メニューのツールチップ・アラート）は **BeatCut**。コマンド・パス・
+  プロジェクトの拡張子（`beatcut` / `~/.local/libexec/beatcut/` / `<曲名>.beatcut/`）は小文字のまま。
+
+- アイコンは、同じディレクトリの `icon.swift` がビルドのたびに描く（暗い角丸に、SF Symbols の波形を開始画面のアクセント色
+  `#fb923c` で置いたもの）。1024px の PNG を `sips` で各サイズに縮め、`iconutil` で `Contents/Resources/AppIcon.icns` にする。
+  作れなかったときは汎用のアイコンのままアプリを置く。色や形を変えるときは `icon.swift` を直して `chezmoi apply`
+  （Finder の表示が古いままなら、アプリを一度ゴミ箱以外の場所へ動かして戻すか、Finder を再起動する）。
+- ブラウザのタブのアイコンは、同じ形の `dot_local/libexec/beatcut/favicon.svg`。サーバーが `/favicon.svg` で返し、開始画面・
+  プロジェクトの画面・解析の状態の画面がそれを指す。
 
 - 起動すると `beatcut serve --app`（ポートは 8765 固定）を子として動かし、サーバーが待ち受けたら既定のブラウザで開始画面を開く。
   起動の前に `uv` と `ffmpeg` がログインシェル（`zsh -l`）の PATH に見えるか確かめ、無ければ名前を挙げて止まる。初回は uv が

@@ -1,8 +1,8 @@
 // main.swift
-// beatcut のメニューバーのアプリ（~/Applications/beatcut.app）。
+// BeatCut のメニューバーのアプリ（~/Applications/BeatCut.app）。画面に出す名前は BeatCut、コマンドは beatcut。
 //
 // ビルド: chezmoi apply 時に run_onchange_after_52-beatcut-app が swiftc -O main.swift で実行ファイルを作り、
-//         Info.plist（LSUIElement）と合わせて beatcut.app を組み立てる（要 Xcode CLT）
+//         Info.plist（LSUIElement）と合わせて BeatCut.app を組み立てる（要 Xcode CLT）
 //
 // 起動すると 127.0.0.1:8765 を見分ける。
 //   beatcut のサーバーが居る    → 借りる（終了してもサーバーは止めない）
@@ -412,10 +412,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var state: ServerState = .probing { didSet { rebuildMenu() } }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "beatcut")
+        let image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "BeatCut")
         image?.isTemplate = true
         statusItem.button?.image = image
-        statusItem.button?.toolTip = "beatcut"
+        statusItem.button?.toolTip = "BeatCut"
         start()
     }
 
@@ -472,10 +472,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 state = .borrowed
                 openPage()
             case .old:
-                fatal("ポート \(port) で古い beatcut のサーバーが動いています",
+                fatal("ポート \(port) で古い BeatCut のサーバーが動いています",
                       "そのサーバーを止めてから、もう一度起動してください。")
             case .other:
-                fatal("ポート \(port) を beatcut ではないプログラムが使っています",
+                fatal("ポート \(port) を BeatCut ではないプログラムが使っています",
                       "そのプログラムを止めてから、もう一度起動してください。")
             case .busy:
                 fatal("ポート \(port) のサーバーが応答しません",

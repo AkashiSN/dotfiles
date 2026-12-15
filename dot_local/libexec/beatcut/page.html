@@ -1,4 +1,5 @@
 <!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <title>__TITLE__ の構成</title>
 <style>
 :root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff;--cut:rgba(220,38,38,.22);--mute:rgba(37,99,235,.2);--warn:#b45309;--ph:#0284c7;--phfg:#fff}
@@ -547,5 +548,5 @@ $('search').addEventListener('change',ovs);$('trim').addEventListener('change',o
 loadEdit(D.edit||{});saveQueue.known(D.base+'api/edit',spec());editReady=true;
 (D.previews||[]).forEach(p=>card(p,p.settings));
 $('go').onclick=async()=>{const sp=spec();if(!sp.remove.length&&!sp.trim){$('status').innerHTML='<span class="err">削除する範囲を入れてください</span>';return}$('go').disabled=true;$('status').textContent='作っています…（初めて使う楽器の分離は数分かかる）';const t0=performance.now();
-try{const res=await fetch(D.base+'api/cut',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sp)}).then(x=>x.json());if(res.error){showErr($('status'),res.error)}else if(res.same){$('status').textContent=`版 ${res.same} と同じ音なので、新しい版は作りませんでした`;const o=$('pv'+res.same);if(o){o.scrollIntoView({behavior:'smooth',block:'center'});o.classList.remove('flash');void o.offsetWidth;o.classList.add('flash')}}else{$('status').textContent=`版 ${res.id} を作りました（${((performance.now()-t0)/1000).toFixed(1)} 秒）`;card(res,res.settings||sp)}}catch(e){showErr($('status'),'サーバーに繋がりません（beatcut は動いていますか）')}$('go').disabled=false}}
+try{const res=await fetch(D.base+'api/cut',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sp)}).then(x=>x.json());if(res.error){showErr($('status'),res.error)}else if(res.same){$('status').textContent=`版 ${res.same} と同じ音なので、新しい版は作りませんでした`;const o=$('pv'+res.same);if(o){o.scrollIntoView({behavior:'smooth',block:'center'});o.classList.remove('flash');void o.offsetWidth;o.classList.add('flash')}}else{$('status').textContent=`版 ${res.id} を作りました（${((performance.now()-t0)/1000).toFixed(1)} 秒）`;card(res,res.settings||sp)}}catch(e){showErr($('status'),'サーバーに繋がりません（BeatCut は動いていますか）')}$('go').disabled=false}}
 </script>
