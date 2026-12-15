@@ -3,7 +3,9 @@
 # beatcut のメニューバーのアプリ（~/Applications/beatcut.app）を Swift ソースから組み立てる。
 # run_onchange: 下のソースのハッシュか、このスクリプト（Info.plist を含む）が変わると作り直す。
 # source hash: {{ include "dot_local/libexec/beatcut/app/main.swift" | sha256sum }}
+# icon hash: {{ include "dot_local/libexec/beatcut/app/icon.swift" | sha256sum }}
 # BEATCUT_APP_SRC / BEATCUT_APP_DIR でソースと置き場所を差し替えられる（手元で試すとき用）。
+# アイコンの元は SRC と同じディレクトリの icon.swift。
 set -eu
 
 {{ template "shell-log" }}
@@ -22,10 +24,31 @@ fi
 
 mkdir -p "$DEST"
 rm -rf "$TMP"
-mkdir -p "$TMP/Contents/MacOS"
+mkdir -p "$TMP/Contents/MacOS" "$TMP/Contents/Resources"
 trap 'rm -rf "$TMP"' EXIT
 
 xcrun swiftc -O "$SRC" -o "$TMP/Contents/MacOS/beatcut"
+
+# アイコン: icon.swift で 1024px の PNG を描き、各サイズに縮めて .icns にする。
+# 作れなくてもアプリは置く（汎用のアイコンになるだけ）。
+make_icon() {
+	work="$TMP/.icon"
+	set="$work/AppIcon.iconset"
+	mkdir -p "$set"
+	xcrun swiftc -O "$(dirname "$SRC")/icon.swift" -o "$work/icon" &&
+		"$work/icon" "$work/icon.png" || return 1
+	for s in 16 32 128 256 512; do
+		sips -z "$s" "$s" "$work/icon.png" --out "$set/icon_${s}x${s}.png" >/dev/null &&
+			sips -z $((s * 2)) $((s * 2)) "$work/icon.png" --out "$set/icon_${s}x${s}@2x.png" >/dev/null ||
+			return 1
+	done
+	iconutil -c icns "$set" -o "$TMP/Contents/Resources/AppIcon.icns" || return 1
+	rm -rf "$work"
+}
+if ! make_icon; then
+	rm -rf "$TMP/.icon" "$TMP/Contents/Resources/AppIcon.icns"
+	echo "beatcut.app のアイコンを作れませんでした（汎用のアイコンのまま置きます）" >&2
+fi
 
 # LSUIElement: Dock にアイコンを出さず、メニューバーにだけ出す
 cat >"$TMP/Contents/Info.plist" <<'EOF'
@@ -37,6 +60,8 @@ cat >"$TMP/Contents/Info.plist" <<'EOF'
 	<string>ja</string>
 	<key>CFBundleExecutable</key>
 	<string>beatcut</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.dotfiles.beatcut</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -64,5 +89,8 @@ codesign --force --sign - "$TMP" >/dev/null 2>&1 ||
 rm -rf "$APP"
 mv "$TMP" "$APP"
 trap - EXIT
+# Finder と Dock がアイコンの古いキャッシュを使わないよう、置き直したことを知らせる
+touch "$APP"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
 echo "beatcut: アプリを組み立てました ($APP)"
 {{- end }}
