@@ -9,16 +9,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .analysis import FEATURE_HOP, STEMS, STEMS6, ensure_stems, load, load_view, run_into, stem_path
+from .analysis import FEATURE_HOP, STEMS, STEMS6, ensure_stems, load, load_view, stem_path
 from .project import Project, ProjectError, file_sha1, write_json_atomic
-
-
-def _song_analysis(project: Project, song: Path) -> dict:
-    """曲のプロジェクトの解析（無ければ作る）."""
-    run_into(project)
-    d = load(project)
-    d.update(song=str(song))
-    return d
 
 
 # --------------------------------------------------------------------------------------
@@ -44,6 +36,16 @@ def _parse_ranges(specs):
         else:
             merged.append((a, b))
     return merged
+
+
+def _num(x: float) -> str:
+    s = f"{x:g}"
+    return s if float(s) == x else repr(x)
+
+
+def normalize_remove(remove) -> list[str]:
+    """削除範囲を並べ直して接する範囲をまとめた文字列の列にする（8-12 と 12-16 は 8-16）。書き方が違っても同じ音は同じ列になる."""
+    return [f"{_num(a)}-{_num(b)}" for a, b in _parse_ranges(remove)]
 
 
 def _mmss(t):
@@ -471,7 +473,7 @@ def default_name(stem, remove, mute=(), search=True, trim=True, xfade_ms=20.0):
     曲名_削除8-24_40-56[_guitar40-40.5抜き][_探索なし][_無音残し][_xfade40ms]。範囲が無ければ 曲名_無音削除。
     既定どおりの設定（探索あり・無音を削る・xfade 20ms）は名前に入れない。
     """
-    name = f"{stem}_削除" + "_".join(remove) if remove else f"{stem}_無音削除"
+    name = f"{stem}_削除" + "_".join(normalize_remove(remove)) if remove else f"{stem}_無音削除"
     for m in mute or []:
         name += "_" + m.replace(":", "") + "抜き"
     if not search:
@@ -646,14 +648,3 @@ def cut_data(project: Project, key: str) -> dict:
                     joins=[round(o, 3) for _, _, o in segs[1:] if 0 < o < dur], orig=orig, cut_joins=cut_joins)
     return dict(song=str(cut), duration=dur, bpm=src["bpm"], beats=beats, beat_positions=bpos, attacks=att, hits=hits,
                 downbeats=db, bars=bars, sections=sections, phrases=phrases, cut_from=cut_from)
-
-
-def song_data(path: Path):
-    """引数のファイルの解析。プロジェクトに保存した切った版なら cut_data、そうでなければ元の曲の解析."""
-    p, key = Project.for_input(path)
-    if key and key in p.state.get("cuts", {}):
-        return cut_data(p, key)
-    path = Path(path).resolve()
-    if path.parent == p.cuts_dir.resolve():
-        raise ProjectError(f"{path.name} はこのプロジェクトに保存した版として記録されていません")
-    return _song_analysis(p, p.song if path.is_dir() else path)

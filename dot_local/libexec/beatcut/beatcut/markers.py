@@ -18,32 +18,6 @@ INTERVALS = ("none", "beat", "bar", "2bar", "4bar")
 MERGE_S = 1 / 30  # 拍のマーカーと手で選んだマーカーがこれ以内に並んだら 1 本にまとめる
 KEY_TOL = 1e-3  # 外した拍のマーカーを拍の時刻で照合する幅
 
-def _cut_points(data, every="bar", align="attack", lead=1, fps=24000 / 1001, picks=None):
-    """映像の切り替え点（曲の頭からのフレーム番号）.
-
-    every: beat（拍ごと）/ bar（小節の頭）/ 2bar / 4bar / hits（画面で選んだ音ハメの点 picks。秒）。
-    align: attack（音の立ち上がり）/ beat（検出した拍）。hits では align を使わない。
-    lead フレーム前倒しし、フレームへは切り捨てる（映像の切り替えが音より後ろにならない）。
-    """
-    import math
-
-    if every == "hits":
-        ts = data.get("picks") or [] if picks is None else picks
-        return sorted({f for f in (math.floor((t - lead / fps) * fps + 1e-6) for t in ts) if f >= 0})
-    beats, pos_, att = data["beats"], data["beat_positions"], data["attacks"]
-    idx = list(range(len(beats)))
-    if every != "beat":
-        n = {"bar": 1, "2bar": 2, "4bar": 4}[every]
-        heads = [i for i in idx if pos_[i] == 1]
-        idx = heads[::n]
-    out = []
-    for i in idx:
-        t = (att[i] if align == "attack" else beats[i]) - lead / fps
-        f = math.floor(t * fps + 1e-6)
-        if f >= 0:
-            out.append(f)
-    return sorted(set(out))
-
 
 def _tc(frame, fps):
     n = round(fps)

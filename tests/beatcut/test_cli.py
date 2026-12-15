@@ -1,6 +1,7 @@
-import argparse
 import importlib.machinery
 import importlib.util
+import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -18,19 +19,152 @@ def _entry():
     return m
 
 
-@pytest.mark.parametrize("cmd", ["analyze", "open"])
-def test_cut_version_is_not_analyzed(tmp_path, monkeypatch, cmd):
-    from beatcut.cutter import Cutter, save_cut
+@pytest.fixture
+def m():
+    return _entry()
 
-    m = _entry()
-    p = fixture.make_project(tmp_path, seconds=40.0)
-    c = Cutter(p)
-    out, joins, keep = c.render(["8-12"])
-    c.write(out, tmp_path / "w.wav")
-    cut, _ = save_cut(p, tmp_path / "w.wav", dict(remove=["8-12"], mute=[], search=True, trim=True, xfade_ms=20.0),
-                      keep, c.head_cut, joins)
-    monkeypatch.setattr(m, "run_into", lambda *a, **k: pytest.fail("analyzed the cut version"))
-    monkeypatch.setattr(m, "serve", lambda *a, **k: None)
-    args = argparse.Namespace(song=str(cut), cmd=cmd, out=None, port=0, no_open=True)
-    m.analyze(args) if cmd == "analyze" else m.open_(args)
-    assert not (p.cuts_dir / f"{cut.stem}.beatcut").exists()
+
+@pytest.fixture
+def proj(tmp_path):
+    return fixture.make_project(tmp_path / "w", seconds=40.0)
+
+
+@pytest.fixture
+def song(proj):
+    """元の曲（プロジェクトの隣に置いた、コピー元のファイル）."""
+    return proj.root.parent / proj.state["song"]
+
+
+def _cuts(p):
+    return sorted(f.name for f in p.cuts_dir.glob("*.wav")) if p.cuts_dir.exists() else []
+
+
+def test_cut_twice_writes_once(m, proj, song, capsys):
+    m.main(["cut", str(song), "--remove", "8-12"])
+    assert "同じ中身のファイルがあるので書き出さなかった" not in capsys.readouterr().out
+    m.main(["cut", str(song), "--remove", "8-12"])
+    assert "同じ中身のファイルがあるので書き出さなかった" in capsys.readouterr().out
+    assert len(_cuts(proj)) == 1
+    assert len(proj.snapshot()["cuts"]) == 1
+    assert proj.snapshot()["edit"]["remove"] == []  # CLI の cut は画面の編集の入力を変えない
+
+
+def test_cut_name_does_not_depend_on_range_spelling(m, proj, song):
+    m.main(["cut", str(song), "--remove", "8-16"])
+    m.main(["cut", str(song), "--remove", "12-16", "--remove", "8-12"])
+    assert len(_cuts(proj)) == 1
+
+
+def test_default_name_normalizes_ranges():
+    from beatcut.cutter import default_name
+
+    assert default_name("曲", ["12-16", "8-12"]) == default_name("曲", ["8-16"]) == "曲_削除8-16"
+    assert default_name("曲", ["40.50-48.0"]) == "曲_削除40.5-48"
+
+
+def test_cut_of_a_saved_version_is_refused(m, proj, song):
+    m.main(["cut", str(song), "--remove", "8-12"])
+    ver = proj.cuts_dir / _cuts(proj)[0]
+    with pytest.raises(SystemExit) as e:
+        m.main(["cut", str(ver), "--remove", "4-6"])
+    assert "元の曲" in str(e.value)
+    assert len(_cuts(proj)) == 1
+
+
+def test_cut_of_project_dir_cuts_the_original(m, proj):
+    m.main(["cut", str(proj.root), "--remove", "8-12"])
+    assert len(_cuts(proj)) == 1
+
+
+def test_cut_output_is_saved_and_copied(m, proj, song, tmp_path):
+    out = tmp_path / "x.wav"
+    m.main(["cut", str(song), "--remove", "8-12", "-o", str(out)])
+    saved = proj.cuts_dir / _cuts(proj)[0]
+    assert out.is_file() and out.read_bytes() == saved.read_bytes()
+    assert saved.stem in proj.snapshot()["cuts"]
+
+
+def test_cut_output_dir(m, proj, song, tmp_path):
+    d = tmp_path / "out"
+    d.mkdir()
+    m.main(["cut", str(song), "--remove", "8-12", "-o", str(d)])
+    assert (d / _cuts(proj)[0]).is_file()
+
+
+def test_cut_report(m, proj, song, tmp_path):
+    rep = tmp_path / "r.json"
+    m.main(["cut", str(song), "--remove", "8-12", "--report", str(rep)])
+    assert set(json.loads(rep.read_text())) == {"joins", "kept"}
+
+
+def test_beats_exports_to_markers(m, proj, song):
+    m.main(["cut", str(song), "--remove", "8-12"])
+    stem = Path(_cuts(proj)[0]).stem
+    m.main(["beats", str(proj.root), "--tab", stem])
+    names = sorted(f.name for f in proj.markers_dir.iterdir())
+    assert any(n.startswith(f"{stem}_切り替え点_") and n.endswith(".edl") for n in names)
+    assert any(n.startswith(f"{stem}_切り替え点_") and n.endswith(".csv") for n in names)
+
+
+def test_beats_with_nothing_still_replaces_previous_export(m, proj, song):
+    from beatcut.markers import MarkerState, save_state
+
+    m.main(["beats", str(song)])
+    first = [f for f in proj.markers_dir.iterdir() if f.suffix == ".edl"]
+    assert len(first) == 1 and "切り替え点_0本" not in first[0].name
+    save_state(proj, "", MarkerState(interval="none"))
+    m.main(["beats", str(song)])
+    now = [f for f in proj.markers_dir.iterdir() if f.suffix in (".edl", ".csv")]
+    assert sorted(f.suffix for f in now) == [".csv", ".edl"]
+    assert all("切り替え点_0本" in f.name for f in now)
+
+
+def test_beats_unknown_tab(m, proj, song):
+    with pytest.raises(SystemExit):
+        m.main(["beats", str(song), "--tab", "nope"])
+
+
+def test_beats_resolve(m, proj, song, monkeypatch, capsys):
+    seen = {}
+
+    def fake(p, key, file, data, st, resolve=None):
+        seen.update(key=key, file=file)
+        return dict(timeline="T", clips=1, markers=3, removed=0, fps=24, failed=0)
+
+    monkeypatch.setattr(m, "apply_resolve", fake)
+    m.main(["beats", str(song), "--resolve"])
+    assert seen["key"] == "" and seen["file"] == proj.song
+    assert "Resolve" in capsys.readouterr().out
+
+
+def test_open_runs_analysis_and_serves(m, tmp_path, monkeypatch):
+    song = tmp_path / "新曲.flac"
+    shutil.copyfile(fixture.make_project(tmp_path / "w", seconds=20.0).root.parent / "曲.flac", song)
+    calls = {}
+    monkeypatch.setattr(m, "run_into", lambda p: calls.setdefault("run", p))
+    monkeypatch.setattr(m, "serve", lambda p, tab, port, open_browser: calls.update(serve=(p, tab, port, open_browser)))
+    m.main([str(song), "--no-open", "-p", "0"])
+    p, tab, port, ob = calls["serve"]
+    assert calls["run"] is p and tab == "" and port == 0 and ob is False
+    assert (tmp_path / "新曲.beatcut" / "project.json").is_file()
+
+
+def test_open_saved_version_selects_its_tab(m, proj, song, monkeypatch):
+    m.main(["cut", str(song), "--remove", "8-12"])
+    ver = proj.cuts_dir / _cuts(proj)[0]
+    calls = {}
+    monkeypatch.setattr(m, "serve", lambda p, tab, port, open_browser: calls.update(tab=tab))
+    m.main([str(ver), "--no-open"])
+    assert calls["tab"] == ver.stem
+
+
+def test_analyze_prints_sections(m, proj, song, capsys):
+    m.main(["analyze", str(song)])
+    out = capsys.readouterr().out
+    assert "verse" in out and "chorus" in out and "phrases:" in out
+
+
+def test_removed_options_are_rejected(m, proj, song):
+    for opt in (["--every", "bar"], ["--align", "beat"], ["--lead", "1"], ["--color", "Mint"]):
+        with pytest.raises(SystemExit):
+            m.main(["beats", str(song), *opt])

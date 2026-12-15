@@ -640,8 +640,3 @@ def load_view(project: Project) -> dict:
     if not f.exists():
         raise ProjectError("解析の一部が欠けています: analysis/view.json")
     return json.loads(f.read_text(encoding="utf-8"))
-
-
-def _default_dir(song: Path) -> Path:
-    """書き出しの既定の置き場所: 曲と同じフォルダの analysis/（曲が analysis/ の中なら、そのフォルダ）."""
-    return song.parent if song.parent.name == "analysis" else song.parent / "analysis"
