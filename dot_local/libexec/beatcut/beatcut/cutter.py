@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .analysis import FEATURE_HOP, STEMS, STEMS6, ensure_stems, load, load_view, missing_part, stem_path
+from .analysis import FEATURE_HOP, STEMS, STEMS6, ensure_stems, fingerprint, load, load_view, missing_part, stem_path
 from .project import Project, ProjectError, file_sha1, project_lock, write_json_atomic
 
 
@@ -88,7 +88,10 @@ def _mmss(t):
 
 
 def joins_key(remove, search) -> str:
-    """つなぎ目の決定（analysis/joins.json）のキー: 正規化した削除範囲と、前後 1 小節を探すか."""
+    """つなぎ目の決定（analysis/joins.json）のキー: 正規化した削除範囲と、前後 1 小節を探すか.
+
+    記録には、選んだときの解析の指紋（analysis.fingerprint）も付け、今の解析と違う記録は使わない。
+    """
     return json.dumps(dict(remove=[[a, b] for a, b in _parse_ranges(remove)], search=bool(search)),
                       sort_keys=True, separators=(",", ":"))
 
@@ -128,6 +131,7 @@ class Cutter:
         with np.load(f) as z:
             self.C, self.Mz, self.vr = z["C"], z["Mz"], z["vr"]
             self.vref, self.jump_p9999 = float(z["vref"]), float(z["jump_p9999"])
+        self.fingerprint = fingerprint(project)  # 読み込んだ解析の指紋（つなぎ目の記録と照らす）
 
     def read_stem(self, path):
         """分離音を（ch, サンプル）で読む。曲と同じサンプルレートで凍結してあるので再サンプルしない."""
@@ -240,6 +244,7 @@ class Cutter:
 
         def recorded():
             rec = json.loads(jp.read_text(encoding="utf-8")) if jp.is_file() else {}
+            rec = {k: v for k, v in rec.items() if v.get("analysis") == self.fingerprint}  # ほかの解析の記録は捨てる
             c = rec.get(key, {}).get("chosen")
             return rec, (c if c is not None and len(c) == len(ranges) else None)
 
@@ -250,7 +255,7 @@ class Cutter:
                 rec, chosen = recorded()
                 if chosen is None:
                     chosen = found
-                    rec[key] = dict(chosen=found)
+                    rec[key] = dict(analysis=self.fingerprint, chosen=found)
                     write_json_atomic(jp, rec)
 
         joins = []

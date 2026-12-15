@@ -11,7 +11,7 @@ import sys
 import types
 from pathlib import Path
 
-from .project import Project, ProjectError, write_json_atomic
+from .project import Project, ProjectError, project_lock, write_json_atomic
 
 ANALYSIS_FORMAT = 1
 # 解析を読めないときの直し方。消すと analyze が途中から作り直す（そろった分離音は残すが、解析と特徴量は計算し直す）
@@ -210,15 +210,47 @@ def _separate(project: Project, model: str) -> None:
 
 
 def ensure_stems(project: Project, model: str) -> None:
-    """model の分離音がそろっていなければ作る（htdemucs_6s は使うときに作る）."""
+    """model の分離音を用意する（htdemucs_6s は使うときに作る）.
+
+    解析の後に作った分離音も analysis.json の files に足し、ほかの成果物と同じく凍結する。files に載っている分離音が
+    欠けている・大きさが違うときは作り直さず ProjectError（Demucs は毎回結果が違うので、黙って作り直すと前に作った版と
+    音が変わる）。files に無く、そろってもいない（まだ作っていない・途中で止まった）ときだけ分離する。
+    """
     import shutil
 
-    if _stems_complete(project, model):
+    if not (project.analysis_dir / "analysis.json").exists():  # 解析の途中（run_into）から呼ばれたとき
+        if not _stems_complete(project, model):
+            try:
+                _separate(project, model)
+            finally:
+                shutil.rmtree(_work(project), ignore_errors=True)
         return
-    try:
-        _separate(project, model)
-    finally:
-        shutil.rmtree(_work(project), ignore_errors=True)
+    listed = {e["path"] for e in load(project)["files"]}  # 載っている物が欠けていれば load が止める
+    paths = [stem_path(project, model, n) for n in MODEL_STEMS[model]]
+    rels = [p.relative_to(project.root).as_posix() for p in paths]
+    if all(r in listed for r in rels):
+        return
+    if any(r in listed for r in rels):
+        raise missing_part(next(r for r in rels if r not in listed))
+    if not _stems_complete(project, model):
+        try:
+            _separate(project, model)
+        finally:
+            shutil.rmtree(_work(project), ignore_errors=True)
+    _add_files(project, paths)
+
+
+def _add_files(project: Project, paths: list[Path]) -> None:
+    """analysis.json の files に成果物を足す（ほかのプロセスの更新を取りこぼさないよう、ロックの中で読み直して書く）."""
+    f = project.analysis_dir / "analysis.json"
+    with project_lock(project.root):
+        d = json.loads(f.read_text(encoding="utf-8"))
+        have = {e["path"] for e in d["files"]}
+        for p in paths:
+            rel = p.relative_to(project.root).as_posix()
+            if rel not in have:
+                d["files"].append(dict(path=rel, size=p.stat().st_size))
+        write_json_atomic(f, d)
 
 
 def _allin1_inputs(project: Project) -> Path:
@@ -586,14 +618,31 @@ def write_analysis_json(project: Project, data: dict) -> None:
     write_json_atomic(project.analysis_dir / "analysis.json", dict(format=ANALYSIS_FORMAT, **d, files=files))
 
 
+def fingerprint(project: Project) -> str:
+    """つなぎ目の決定（joins.json）が前提にする解析の指紋: analysis.json の中身（files を除く）と features.npz.
+
+    files は後から分離音を足すと変わるので入れない。解析を作り直せば拍や特徴量が変わり、指紋も変わる。
+    """
+    import hashlib
+
+    d = json.loads((project.analysis_dir / "analysis.json").read_text(encoding="utf-8"))
+    d.pop("files", None)
+    h = hashlib.sha1(json.dumps(d, sort_keys=True, ensure_ascii=False).encode())
+    with open(project.analysis_dir / "features.npz", "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _discard_partial(project: Project) -> None:
-    """analysis.json が無いときに、途中で止まった成果物を消す（そろった分離音だけ残す）."""
+    """analysis.json が無いときに、途中で止まった成果物と、前の解析で選んだつなぎ目を消す（そろった分離音だけ残す）."""
     import shutil
 
     a = project.analysis_dir
     shutil.rmtree(_work(project), ignore_errors=True)
     if not a.exists():
         return
+    (a / "joins.json").unlink(missing_ok=True)
     for t in a.rglob("*.tmp"):
         t.unlink()
     for f in ("features.npz", "view.json"):

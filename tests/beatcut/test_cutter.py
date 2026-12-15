@@ -100,3 +100,34 @@ def test_cut_data_survives_moving_the_project(tmp_path):
     q, key = Project.for_input(moved / "cuts" / dst.name)
     assert key == dst.stem
     assert cut_data(q, key)["cut_from"]["orig"]["removed"][0][2:] == [8, 12]
+
+
+def test_join_decisions_are_not_reused_after_reanalysis(tmp_path, monkeypatch):
+    from beatcut import analysis
+
+    p = fixture.make_project(tmp_path)
+    Cutter(p).render(["8-12"])
+    d = analysis.load(p)
+    d["beats"] = [t + 0.01 for t in d["beats"]]  # 作り直した解析（拍が前と変わった）
+    analysis.write_analysis_json(p, d)
+    c = Cutter(p)
+    seen = []
+    search = c._search
+    monkeypatch.setattr(c, "_search", lambda *a, **k: seen.append(1) or search(*a, **k))
+    c.render(["8-12"])
+    assert seen == [1]  # 前の解析で選んだつなぎ目は使わず、探し直す
+    c2 = Cutter(p)
+    monkeypatch.setattr(c2, "_search", lambda *a, **k: pytest.fail("searched again"))
+    c2.render(["8-12"])  # 探し直した結果は今の解析のものとして使い回す
+
+
+def test_join_decisions_survive_adding_stems_to_the_manifest(tmp_path, monkeypatch):
+    p =fixture.make_project(tmp_path)
+    Cutter(p).render(["8-12"])
+    f = p.analysis_dir / "analysis.json"
+    d = json.loads(f.read_text())
+    d["files"].append(dict(path="analysis/view.json", size=(p.analysis_dir / "view.json").stat().st_size))
+    f.write_text(json.dumps(d))
+    c = Cutter(p)
+    monkeypatch.setattr(c, "_search", lambda *a, **k: pytest.fail("searched again"))
+    c.render(["8-12"])

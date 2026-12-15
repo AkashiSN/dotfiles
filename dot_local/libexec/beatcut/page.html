@@ -149,12 +149,16 @@ const $=id=>document.getElementById(id);
 function showErr(el,msg){const e=document.createElement('span');e.className='err';e.textContent=msg;el.replaceChildren(e)}
 // ---------- 自動保存（ページ全体で 1 本の列） ----------
 // put(宛先, 中身, 応答を受ける関数): 300ms 待ってから列に入れる。列は同じ宛先の未送信分を最新だけ残し、1 件ずつ順に送る。
-// 直前に送ったのと同じ中身は送らない。flush(): beforeFlush で登録した関数で今の状態を put させてから、待っている分も列の分も、
-// 待たずに sendBeacon で送り切る（タブ移動・リロード・閉じる前。scroll のようにイベントが後から来るものもここで拾う）。
+// 直前に送ったのと同じ中身は送らない。drain(): beforeFlush で登録した関数で今の状態を put させてから、待っている分も列の分も
+// 送り、送っている途中の分も含めて終わるのを待つ（このサーバーの中のリンクで移る前）。flush(): drain と同じく今の状態を put
+// させてから、待たずに sendBeacon で送り切る（リロード・閉じる前。scroll のようにイベントが後から来るものもここで拾う）。
+// 送る中身には、この画面の名前（_page）と画面の中で増えていく番号（_seq。put した順）を付ける。flush の sendBeacon は送っている
+// 途中の分を待たないので届く順が逆になりうるが、サーバーは同じ画面から書いた番号より古いものを書かない（server.py の in_order）。
 // claim(宛先, 中身): その宛先の未送信分を捨てて中身を送り済みとみなし、送っている途中の分が終わるのを待つ（中身を別の要求で
 // 一緒に送るとき。列の古い分が後から届いて上書きしない）。release(宛先): その要求が失敗したとき、送り済みの印を外す
 const saveQueue=(()=>{
-const WAIT=300,timers=new Map(),waiting=new Map(),pend=new Map(),last=new Map(),hooks=[],idle=[];let busy=false;
+const WAIT=300,timers=new Map(),waiting=new Map(),pend=new Map(),last=new Map(),hooks=[],idle=[];let busy=false,seq=0;
+const PAGE=(crypto.randomUUID&&crypto.randomUUID())||(Date.now().toString(36)+Math.random().toString(36).slice(2));
 const abs=u=>new URL(u,location.href).href;
 const show=(t,err)=>{const el=$('saveSt');el.textContent=t;el.classList.toggle('err',!!err)};
 function enqueue(url,item){pend.delete(url);pend.set(url,item);pump()}
@@ -165,19 +169,24 @@ if(!r.ok||j.error){last.delete(url);show('保存できません: '+(j.error||r.s
 busy=false;idle.splice(0).forEach(f=>f())}
 function claim(url,obj){url=abs(url);clearTimeout(timers.get(url));timers.delete(url);waiting.delete(url);pend.delete(url);last.set(url,JSON.stringify(obj));
 if(!busy&&!timers.size&&!pend.size)show('変更は自動で保存');return busy?new Promise(r=>idle.push(r)):Promise.resolve()}
-function put(url,obj,cb){url=abs(url);const body=JSON.stringify(obj);if(last.get(url)===body)return;last.set(url,body);
-waiting.set(url,{body,cb});clearTimeout(timers.get(url));show('保存を待っています…');
+function put(url,obj,cb){url=abs(url);const sig=JSON.stringify(obj);if(last.get(url)===sig)return;last.set(url,sig);
+const body=JSON.stringify({...obj,_page:PAGE,_seq:++seq});waiting.set(url,{body,cb});clearTimeout(timers.get(url));show('保存を待っています…');
 timers.set(url,setTimeout(()=>{timers.delete(url);const it=waiting.get(url);waiting.delete(url);enqueue(url,it)},WAIT))}
 function release(url){last.delete(abs(url))}
 function known(url,obj){last.set(abs(url),JSON.stringify(obj))}
 function beforeFlush(fn){hooks.push(fn)}
-function flush(){hooks.forEach(fn=>fn());timers.forEach(t=>clearTimeout(t));timers.clear();waiting.forEach((it,u)=>{pend.delete(u);pend.set(u,it)});waiting.clear();
+function now(){hooks.forEach(fn=>fn());timers.forEach(t=>clearTimeout(t));timers.clear();waiting.forEach((it,u)=>{pend.delete(u);pend.set(u,it)});waiting.clear()}
+function drain(){now();pump();return busy?new Promise(r=>idle.push(r)):Promise.resolve()}
+function flush(){now();
 pend.forEach(({body},u)=>{let ok=false;try{ok=navigator.sendBeacon(u,new Blob([body],{type:'application/json'}))}catch(e){}
 if(!ok)fetch(u,{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},body}).catch(()=>{})});pend.clear()}
-return{put,known,claim,release,flush,beforeFlush}})();
+return{put,known,claim,release,drain,flush,beforeFlush}})();
 addEventListener('pagehide',saveQueue.flush);addEventListener('beforeunload',saveQueue.flush);
-// このサーバーの中へのリンク（タブ・保存した版）を押したら、移る前に送り切る
-document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href]');if(a&&a.origin===location.origin&&!a.download)saveQueue.flush()},true);
+// このサーバーの中へのリンク（タブ・保存した版）をそのまま押したら、保存が終わるのを待ってから移る（移った先の画面が保存の
+// 前の状態を読まない）。サーバーが応えないときは 5 秒で諦めて移る（残りは pagehide の flush が送る）。新しいタブで開くときは送り切るだけ
+document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href]');if(!a||a.origin!==location.origin||a.download)return;
+if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||(a.target&&a.target!=='_self')){saveQueue.flush();return}
+e.preventDefault();Promise.race([saveQueue.drain(),new Promise(r=>setTimeout(r,5000))]).then(()=>location.href=a.href)},true);
 // ---------- プロジェクトのタブ ----------
 function renderTabs(){const P=D.project;if(!P){$('ptop').hidden=$('tabs').hidden=true;return}
 const stem=P.tabs[0].label;$('pname').textContent=P.name;$('psong').textContent=`元の曲 ${P.song.split('/').pop()} ・ ${fmt(P.tabs[0].duration)}`;
@@ -278,7 +287,7 @@ function noteSync(st,j){SYNC={sig:JSON.stringify(st),ok:!!j.applied&&j.applied==
 function syncShow(){const ok=SYNC.ok&&SYNC.sig===JSON.stringify(markerState());const el=$('bSync');el.hidden=!ok&&!CUTS.length&&!SYNC.applied;
 el.className='badge'+(ok?' ok':'');el.textContent=ok?'Resolve 済':'未反映';el.title=ok?'今のマーカーを Resolve に打ってある':'今のマーカーはまだ Resolve に打っていない';
 const tab=D.project?.tabs.find(t=>t.key===D.key);if(tab&&(tab.markers!==CUTS.length||tab.applied!==ok)){tab.markers=CUTS.length;tab.applied=ok;renderTabs()}}
-function saveMarkers(){const st=markerState();saveQueue.put('api/markers',st,j=>noteSync(st,j))}
+function saveMarkers(){const st=markerState();saveQueue.put('api/markers',st,j=>{if(!j.stale)noteSync(st,j)})}
 function refreshCuts(){if(!D.attacks)return;const fps=bFps(),lead=+$('bLead').value||0;BASE=baseMarkers();MARKS=mergeMarks(BASE);CUTS=toFrames(MARKS.map(m=>m.t),lead,fps);CUTT=CUTS.map(f=>f/fps);
 const el=$('cuts');el.innerHTML='';MARKS.forEach(m=>{const d=document.createElement('div');d.style.left=pct(m.t);d.style.width='1px';d.style.background=m.kind==='beat'?'var(--fg)':'var(--acc)';d.style.opacity=m.kind==='beat'?.55:1;d.style.border='0';d.style.borderRadius='0';d.style.padding='0';el.appendChild(d)});
 // 本数は、選んでいる fps で打つフレームの数（同じフレームに重なるものは 1 本、前倒しで曲の頭より前になるものは打たない）

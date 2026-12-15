@@ -8,7 +8,7 @@ import fixture
 from beatcut.cutter import cut_data, save_cut
 from beatcut.markers import (MarkerState, apply_resolve, base_markers, export, load_state, merged, resolve_tag,
                              save_state, state_hash, state_path, to_frames)
-from beatcut.project import file_sha1
+from beatcut.project import Project, file_sha1
 
 D = {"beats": [0, .5, 1, 1.5, 2, 2.5, 3, 3.5], "beat_positions": [1, 2, 3, 4] * 2,
      "attacks": [0, .51, 1, 1.5, 2.02, 2.5, 3, 3.5]}
@@ -216,3 +216,60 @@ def test_resolve_hashes_only_files_of_the_same_size(tmp_path, monkeypatch):
     assert r["clips"] == 3  # same ×2 と p.song
     assert sorted(calls) == sorted(x.resolve() for x in (p.song, same, twin))
     assert not fake.clip(other).markers and not fake.clip(twin).markers
+
+
+def _slow_writes():
+    """状態の読み直しと書き込みの間を広げ、ほかのプロセスの更新が割り込めるようにする."""
+    import time
+
+    from beatcut import markers
+
+    write = markers.write_json_atomic
+
+    def slow(path, obj):
+        time.sleep(0.003)
+        write(path, obj)
+
+    markers.write_json_atomic = slow
+
+
+def _autosave_picks(root, n):
+    """画面の自動保存（applied はディスクの値を残す）を n 回."""
+    from beatcut.server import App
+
+    _slow_writes()
+    app = App(Project.open(root))
+    for i in range(n):
+        app.save_markers("", MarkerState(interval="none", picks=[float(i)]))
+
+
+def _apply_resolve_many(root, n):
+    """CLI の beats --resolve（applied を外してから打ち、最後に applied を付ける）を n 回."""
+    from beatcut import analysis
+
+    _slow_writes()
+    p = Project.open(root)
+    data = analysis.load(p)
+    for _ in range(n):
+        apply_resolve(p, "", p.song, data, MarkerState(interval="none", picks=[100.0]),
+                      resolve=fixture.FakeResolve(clips=[p.song]))
+
+
+def test_marker_saves_and_resolve_across_processes_keep_every_field(tmp_path):
+    import multiprocessing
+
+    from beatcut import analysis
+
+    p = fixture.make_project(tmp_path)
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_autosave_picks, args=(p.root, 30)),
+             ctx.Process(target=_apply_resolve_many, args=(p.root, 30))]
+    for pr in procs:
+        pr.start()
+    for pr in procs:
+        pr.join(120)
+        assert pr.exitcode == 0
+    got = load_state(p, "")
+    assert got.picks == [29.0]  # 打つ側が古い状態で上書きしていない
+    # 画面の保存がディスクの applied を古い値へ戻していない
+    assert got.applied == state_hash(analysis.load(p), MarkerState(interval="none", picks=[100.0]))

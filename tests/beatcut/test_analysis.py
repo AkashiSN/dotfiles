@@ -135,7 +135,7 @@ def test_compute_features_shapes_and_dtype(tmp_path):
 def test_ensure_stems_only_separates_missing_model(tmp_path, monkeypatch):
     p = fixture.make_project(tmp_path)
     calls = []
-    monkeypatch.setattr(analysis, "_separate", lambda project, model: calls.append(model))
+    monkeypatch.setattr(analysis, "_separate", _fake_separate(calls))
     analysis.ensure_stems(p, "htdemucs")
     analysis.ensure_stems(p, "htdemucs_6s")
     assert calls == ["htdemucs_6s"]
@@ -213,3 +213,60 @@ def test_missing_artifact_message_tells_how_to_rebuild(tmp_path):
     (p.analysis_dir / "view.json").unlink()
     with pytest.raises(ProjectError, match="beatcut analyze で作り直して"):
         analysis.load(p)
+
+
+def test_rebuild_discards_join_decisions(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    (p.analysis_dir / "joins.json").write_text("{}")
+    (p.analysis_dir / "analysis.json").unlink()
+    monkeypatch.setattr(analysis, "_separate", lambda *a, **k: pytest.fail("separated"))
+    monkeypatch.setattr(analysis, "_compute_analysis_json", _minimal)
+    analysis.run_into(p)
+    assert not (p.analysis_dir / "joins.json").exists()
+
+
+def _fake_separate(calls):
+    def sep(project, model):
+        calls.append(model)
+        for n in analysis.MODEL_STEMS[model]:
+            out = analysis.stem_path(project, model, n)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(out), np.zeros((100, 2)), 44100, subtype="PCM_16")
+    return sep
+
+
+def test_ensure_stems_records_new_stems_in_manifest(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    calls = []
+    monkeypatch.setattr(analysis, "_separate", _fake_separate(calls))
+    analysis.ensure_stems(p, "htdemucs_6s")
+    assert calls == ["htdemucs_6s"]
+    paths = {f["path"] for f in json.loads((p.analysis_dir / "analysis.json").read_text())["files"]}
+    assert "analysis/stems/htdemucs_6s/piano.flac" in paths and "analysis/stems/htdemucs_6s/guitar.flac" in paths
+    analysis.load(p)
+    analysis.ensure_stems(p, "htdemucs_6s")  # そろっていれば作り直さない
+    assert calls == ["htdemucs_6s"]
+
+
+def test_lost_recorded_stem_is_reported_not_regenerated(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    calls = []
+    monkeypatch.setattr(analysis, "_separate", _fake_separate(calls))
+    analysis.ensure_stems(p, "htdemucs_6s")
+    analysis.stem_path(p, "htdemucs_6s", "piano").unlink()
+    with pytest.raises(ProjectError, match="欠けています: analysis/stems/htdemucs_6s/piano.flac"):
+        analysis.load(p)
+    with pytest.raises(ProjectError, match="欠けています: analysis/stems/htdemucs_6s/piano.flac"):
+        analysis.ensure_stems(p, "htdemucs_6s")
+    assert calls == ["htdemucs_6s"] and analysis.stem_path(p, "htdemucs_6s", "guitar").exists()
+
+
+def test_ensure_stems_adopts_complete_unrecorded_stems(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    _fake_separate([])(p, "htdemucs_6s")  # 記録の前に分離してあった分
+    before = analysis.stem_path(p, "htdemucs_6s", "piano").read_bytes()
+    monkeypatch.setattr(analysis, "_separate", lambda *a, **k: pytest.fail("separated again"))
+    analysis.ensure_stems(p, "htdemucs_6s")
+    assert analysis.stem_path(p, "htdemucs_6s", "piano").read_bytes() == before
+    paths = {f["path"] for f in json.loads((p.analysis_dir / "analysis.json").read_text())["files"]}
+    assert "analysis/stems/htdemucs_6s/piano.flac" in paths

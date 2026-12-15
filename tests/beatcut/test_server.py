@@ -395,3 +395,45 @@ def test_range_requests(srv, proj):
     assert _range(srv, f"bytes=5-{size * 10}") == (206, f"bytes 5-{size - 1}/{size}", whole[5:])  # 終わりを詰める
     for bad in ("bytes=abc", "bytes=-", "bytes=-0", "items=0-1", "bytes=0-1,4-5", f"bytes={size}-", "bytes=9-3"):
         assert _range(srv, bad) == (416, f"bytes */{size}", b""), bad
+
+
+MK = {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": []}
+
+
+def test_older_autosave_arriving_late_is_ignored(srv, proj):
+    # 同じ画面の新しい保存（番号 2）の後に、古い保存（番号 1）が届いても書かない
+    post(srv, "/api/edit", dict(CUT, remove=["4-8"], _page="a", _seq=2))
+    assert post(srv, "/api/edit", dict(CUT, remove=["1-2"], _page="a", _seq=1))["stale"] is True
+    post(srv, "/o/api/markers", dict(MK, picks=[2.0], _page="a", _seq=4))
+    assert post(srv, "/o/api/markers", dict(MK, picks=[1.0], _page="a", _seq=3)) == {"stale": True}
+    post(srv, "/o/api/view", {"span": 8, "_page": "a", "_seq": 6})
+    post(srv, "/o/api/view", {"span": 4, "_page": "a", "_seq": 5})
+    s = Project.open(proj.root).state
+    assert s["edit"]["remove"] == ["4-8"] and s["view"][""] == {"span": 8}  # 順番の印は保存しない
+    assert load_state(proj, "").picks == [2.0]
+
+
+def test_autosave_from_another_page_still_applies(srv, proj):
+    post(srv, "/api/edit", dict(CUT, remove=["4-8"], _page="a", _seq=9))
+    post(srv, "/api/edit", dict(CUT, remove=["1-2"], _page="b", _seq=1))  # 開き直した画面は番号が 1 から
+    post(srv, "/o/api/markers", dict(MK, picks=[2.0], _page="a", _seq=9))
+    post(srv, "/o/api/markers", dict(MK, picks=[1.0], _page="b", _seq=1))
+    assert Project.open(proj.root).state["edit"]["remove"] == ["1-2"]
+    assert load_state(proj, "").picks == [1.0]
+    # 前の画面の古い保存が後から届いても、前の画面の中で古ければ書かない
+    post(srv, "/api/edit", dict(CUT, remove=["6-7"], _page="a", _seq=8))
+    assert Project.open(proj.root).state["edit"]["remove"] == ["1-2"]
+
+
+def test_deleted_preview_audio_is_restored_by_making_it_again(srv, proj):
+    r = post(srv, "/api/cut", CUT)
+    f = proj.previews_dir / f"{r['id']}.flac"
+    data = f.read_bytes()
+    f.unlink()
+    with pytest.raises(urllib.error.HTTPError) as e:
+        get(srv, r["url"], raw=True)
+    assert e.value.code == 404 and "previews/" in e.value.read().decode()
+    assert "previews/" in post(srv, "/api/save", {"id": r["id"]}, code=400)["error"]
+    assert post(srv, "/api/cut", CUT) == {"same": r["id"]}
+    assert f.read_bytes() == data and get(srv, r["url"], raw=True) == data
+    assert post(srv, "/api/save", {"id": r["id"]})["written"] is True

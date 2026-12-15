@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .cutter import time_map
-from .project import Project, file_sha1, write_json_atomic
+from .project import Project, file_sha1, project_lock, write_json_atomic
 
 INTERVALS = ("none", "beat", "bar", "2bar", "4bar")
 MERGE_S = 1 / 30  # 拍のマーカーと手で選んだマーカーがこれ以内に並んだら 1 本にまとめる
@@ -96,30 +96,61 @@ def state_path(project: Project, key: str) -> Path:
     return project.markers_dir / f"{key or '_original'}.json"
 
 
+def _read_state(project: Project, key: str) -> MarkerState | None:
+    path = state_path(project, key)
+    return MarkerState.from_dict(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else None
+
+
 def load_state(project: Project, key: str, save: bool = True) -> MarkerState:
     """タブのマーカーの状態。元の曲で未保存なら既定値、切った版で未保存なら元の曲の状態を版の時刻へ写したもの.
 
     save なら写したものを保存する（版を初めて開いたときの一度だけの写し）。save=False は保存せずに返すだけなので、
     タブの見出しのように版を開かずに本数を数えるときに使う（その後に元の曲で変えた分も、開いたときに写る）。
+    写して保存するときは project_lock の中で読み直し、ほかのプロセスが先に書いた状態を上書きしない。
     """
-    path = state_path(project, key)
-    if path.exists():
-        return MarkerState.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    st = _read_state(project, key)
+    if st is not None:
+        return st
     if not key:
         return MarkerState()
+    if not save:
+        return _copied(project, key)
+    with project_lock(project.root):
+        st = _read_state(project, key)
+        if st is None:
+            st = _copied(project, key)
+            write_json_atomic(state_path(project, key), st.to_dict())
+        return st
+
+
+def _copied(project: Project, key: str) -> MarkerState:
+    """元の曲の状態を版 key の時刻へ写したもの."""
     orig = load_state(project, "")
     m = time_map(project, key)[4]
-    st = MarkerState(
+    return MarkerState(
         interval=orig.interval, align=orig.align, lead=orig.lead,
         excluded=[u for t in orig.excluded if (u := m(t)) is not None],
         picks=[u for t in orig.picks if (u := m(t)) is not None])
-    if save:
-        save_state(project, key, st)
-    return st
 
 
-def save_state(project: Project, key: str, st: MarkerState) -> None:
-    write_json_atomic(state_path(project, key), st.to_dict())
+def save_state(project: Project, key: str, st: MarkerState, keep_applied: bool = False) -> MarkerState:
+    """状態を保存する。keep_applied なら applied はディスクの値を残す（画面からの保存。applied はサーバーと CLI だけが書く）.
+
+    読み直し〜書き込みは project_lock の中で行い、ほかのプロセス（CLI の beats --resolve など）の更新を取りこぼさない。
+    """
+    with project_lock(project.root):
+        if keep_applied:
+            st.applied = load_state(project, key).applied
+        write_json_atomic(state_path(project, key), st.to_dict())
+        return st
+
+
+def set_applied(project: Project, key: str, applied: str | None) -> None:
+    """保存済みの状態のうち applied だけを書き換える（ディスクから読み直してから）."""
+    with project_lock(project.root):
+        cur = load_state(project, key)
+        cur.applied = applied
+        write_json_atomic(state_path(project, key), cur.to_dict())
 
 
 # --------------------------------------------------------------------------------------
@@ -256,10 +287,9 @@ def apply_resolve(project: Project, key: str, file: Path, data: dict, st: Marker
     if not items:
         raise RuntimeError(f"今のタイムライン「{tl.GetName()}」の音声トラックに {file.name} と同じ中身のクリップがありません")
 
-    # Resolve を書き換える前に applied を外す（途中で失敗・例外になっても「打ち済み」と見せない）
-    cur = load_state(project, key)
-    cur.applied = None
-    save_state(project, key, cur)
+    # Resolve を書き換える前に applied を外す（途中で失敗・例外になっても「打ち済み」と見せない）。Resolve とやり取りする
+    # 間はロックを持たない
+    set_applied(project, key, None)
 
     removed = failed = 0
     for fid, m in list((tl.GetMarkers() or {}).items()):
@@ -292,7 +322,5 @@ def apply_resolve(project: Project, key: str, file: Path, data: dict, st: Marker
             else:
                 failed += 1
     if failed == 0:
-        cur = load_state(project, key)  # 保存済みの状態のうち applied だけを更新する
-        cur.applied = state_hash(data, st)
-        save_state(project, key, cur)
+        set_applied(project, key, state_hash(data, st))  # 保存済みの状態のうち applied だけを更新する
     return dict(timeline=tl.GetName(), clips=len(items), markers=n, removed=removed, fps=round(fps, 3), failed=failed)

@@ -71,6 +71,8 @@ class App:
         self.lock = threading.Lock()  # 解析の読み込みとキャッシュ
         self.cut_lock = threading.Lock()  # つなぎ直しと版の番号
         self.mlock = threading.RLock()  # マーカーの状態の読み直し〜保存（applied を取りこぼさない）
+        self._seq_locks: dict[str, threading.Lock] = {}  # 宛先ごとの、自動保存の順番の確かめと書き込み
+        self._seqs: dict[str, dict[str, int]] = {}  # 宛先ごとの、画面ごとの最後に書いた番号
 
     # タブ ----------------------------------------------------------------------------
     # プロジェクトの状態は、ほかのスレッドやハンドル（CLI など）も書くので、いつも snapshot で読む
@@ -154,12 +156,30 @@ class App:
             p.update(edit=summary["edit"], previews=summary["previews"])
         return p
 
+    # 自動保存の順番 ----------------------------------------------------------------------
+    def in_order(self, dest: str, page, seq, write):
+        """画面の自動保存を、画面の中で作った順にだけ書く。古い番号が後から届いたら書かずに None を返す.
+
+        画面は自動保存のたびに、開いた画面ごとの名前（page）と、その画面の中で増えていく番号（seq）を付けて送る。
+        閉じる・リロードの直前の送信（sendBeacon）は、送っている途中の前の保存を待てないので、届く順が逆になりうる。
+        宛先（edit / markers:<タブ> / view:<タブ>）ごとに、同じ画面から書いた最後の番号より大きいものだけを書く。
+        別の画面（開き直した画面など）の番号とは比べない。page と seq の無い要求はそのまま書く。
+        """
+        with self._seq_locks.setdefault(dest, threading.Lock()):
+            if page is None or seq is None:
+                return write()
+            seen = self._seqs.setdefault(dest, {})
+            if seq <= seen.get(page, -1):
+                return None
+            r = write()
+            seen[page] = seq
+            return r
+
     # マーカー --------------------------------------------------------------------------
     def save_markers(self, key: str, st: MarkerState) -> dict:
         """受けた状態を保存する（applied はディスクの値を残す）."""
         with self.mlock:
-            st.applied = load_state(self.project, key).applied
-            save_state(self.project, key, st)
+            save_state(self.project, key, st, keep_applied=True)
         return dict(state_hash=state_hash(self.data(key), st), applied=st.applied)
 
     def apply(self, key: str, st: MarkerState) -> dict:
@@ -188,19 +208,34 @@ class App:
             previews = self.project.snapshot().get("previews", [])
             same = next((p["id"] for p in previews if p["hash"] == h), None)
             if same:
+                dst = self.project.previews_dir / f"{same}.flac"
+                if not dst.is_file():  # 音声を消した版は、同じ音（ハッシュが同じ）なので今つないだ音で置き直す
+                    self._write_flac(c, out, dst)
                 return dict(same=same)
             pid = str(max((int(p["id"]) for p in previews), default=0) + 1)
-            dst = self.project.previews_dir / f"{pid}.flac"
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dst.with_name(f".{pid}.tmp.flac")
-            c.write(out, tmp)
-            tmp.replace(dst)
+            self._write_flac(c, out, self.project.previews_dir / f"{pid}.flac")
             card = dict(duration=out.shape[1] / c.sr, joins=joins, kept=keep, peaks=_peaks_of(out.mean(0)[::5]),
                         trimmed=list(c.trimmed), name=default_name(self.project.song.stem, **settings))
             entry = dict(id=pid, settings=settings, hash=h, keep=[[float(a), float(b)] for a, b in keep],
                          head_cut=float(c.head_cut), joins=joins, card=card)
             self.project.update(lambda s: s.setdefault("previews", []).append(entry))
         return self.card(entry)
+
+    @staticmethod
+    def _write_flac(c: Cutter, out, dst: Path) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.stem}.tmp.flac")
+        c.write(out, tmp)
+        tmp.replace(dst)
+
+    def preview_file(self, pid: str) -> Path:
+        """版の音声 previews/<id>.flac。消えていれば作り直し方を添えた ProjectError."""
+        self.preview(pid)
+        f = self.project.previews_dir / f"{pid}.flac"
+        if not f.is_file():
+            raise ProjectError(f"版 {pid} の音声がありません: previews/{pid}.flac"
+                               "（同じ設定でもう一度「プレビューを作る」と置き直す）")
+        return f
 
     def preview(self, pid: str) -> dict:
         p = next((p for p in self.project.snapshot().get("previews", []) if p["id"] == pid), None)
@@ -210,9 +245,7 @@ class App:
 
     def save_preview(self, pid: str) -> dict:
         p = self.preview(pid)
-        src = self.project.previews_dir / f"{pid}.flac"
-        if not src.is_file():
-            raise ProjectError(f"版 {pid} の音声がありません: previews/{pid}.flac")
+        src = self.preview_file(pid)
         with tempfile.TemporaryDirectory() as td:
             wav = Path(td) / "cut.wav"
             flac_to_wav(src, wav)  # 整数のまま移す（浮動小数を通すと丸めで CLI の cut とバイト列が変わる）
@@ -344,6 +377,14 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
                 raise ValueError("要求の形が違います")
             return body
 
+        @staticmethod
+        def _order(body: dict):
+            """自動保存の本文から、画面の名前と番号（App.in_order）を取り除いて返す."""
+            page, seq = body.pop("_page", None), body.pop("_seq", None)
+            if page is not None and (not isinstance(seq, int) or isinstance(seq, bool)):
+                raise ValueError("自動保存の番号の形が違います")
+            return (str(page), seq) if page is not None else (None, None)
+
         def do_GET(self):
             if not self._allowed():
                 return
@@ -355,8 +396,12 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
                 elif path == "/api/project":
                     self._json(app.summary())
                 elif m := re.fullmatch(r"/preview/(\d+)\.flac", path):
-                    app.preview(m.group(1))
-                    self._file(project.previews_dir / f"{m.group(1)}.flac", "audio/flac")
+                    try:
+                        f = app.preview_file(m.group(1))
+                    except ProjectError as e:
+                        self._text(404, f"開けません: {e}")
+                        return
+                    self._file(f, "audio/flac")
                 elif t := self._tab(path):
                     self._get_tab(path, *t)
                 else:
@@ -393,9 +438,10 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
             try:
                 body = self._body()
                 if path == "/api/edit":
+                    order = self._order(body)
                     edit = _settings(body)
-                    project.update(lambda s: s.__setitem__("edit", edit))
-                    self._json(dict(ok=True))
+                    done = app.in_order("edit", *order, lambda: project.update(lambda s: s.__setitem__("edit", edit)))
+                    self._json(dict(ok=True, stale=done is None))
                 elif path == "/api/cut":
                     self._json(app.make_preview(_settings(body)))
                 elif path == "/api/save":
@@ -412,7 +458,10 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
 
         def _post_tab(self, key, sub, body):
             if sub == "/api/markers":
-                self._json(app.save_markers(key, _state(body)))
+                order = self._order(body)
+                st = _state(body)
+                r = app.in_order(f"markers:{key}", *order, lambda: app.save_markers(key, st))
+                self._json(r if r is not None else dict(stale=True))
             elif sub == "/api/resolve":
                 self._json(app.apply(key, _state(body.get("state"))))
             elif sub == "/api/export":
@@ -423,8 +472,10 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
                 self._json(dict(edl=edl.relative_to(project.root).as_posix(),
                                 csv=csv.relative_to(project.root).as_posix()))
             elif sub == "/api/view":
-                project.update(lambda s: s.setdefault("view", {}).__setitem__(key, body))
-                self._json(dict(ok=True))
+                order = self._order(body)
+                done = app.in_order(f"view:{key}", *order,
+                                    lambda: project.update(lambda s: s.setdefault("view", {}).__setitem__(key, body)))
+                self._json(dict(ok=True, stale=done is None))
             else:
                 self._text(404, "not found")
 
