@@ -168,8 +168,8 @@ const sc=$('scroller');
 function setZoom(z,anchorT,anchorX){z=Math.max(1,Math.min(24,z));const w0=$('wrap').clientWidth;if(anchorT===undefined){anchorT=T*(sc.scrollLeft+sc.clientWidth/2)/w0;anchorX=sc.clientWidth/2}Z=z;$('wrap').style.width=(Z*100)+'%';$('zl').textContent='×'+(Math.round(Z*10)/10);barLabels();draw();sc.scrollLeft=anchorT/T*$('wrap').clientWidth-anchorX}
 $('zin').onclick=()=>setZoom(Z*1.6);$('zout').onclick=()=>setZoom(Z/1.6);$('zfit').onclick=()=>setZoom(1);
 sc.addEventListener('wheel',e=>{if(!(e.metaKey||e.ctrlKey))return;e.preventDefault();const r=sc.getBoundingClientRect();const x=e.clientX-r.left;const t=T*(sc.scrollLeft+x)/$('wrap').clientWidth;setZoom(Z*Math.exp(-e.deltaY*0.004),t,x)},{passive:false});
-const vol=$('vol');vol.value=localStorage.getItem('song-sections-vol')||0.8;
-function setVol(){[au,$('pa')].forEach(a=>a.volume=+vol.value);localStorage.setItem('song-sections-vol',vol.value)}
+const vol=$('vol');vol.value=localStorage.getItem('beatcut-vol')||0.8;
+function setVol(){[au,$('pa')].forEach(a=>a.volume=+vol.value);localStorage.setItem('beatcut-vol',vol.value)}
 vol.oninput=setVol;setVol();
 function follow(t){if(au.paused||Z<=1)return;const x=t/T*$('wrap').clientWidth;if(x<sc.scrollLeft||x>sc.scrollLeft+sc.clientWidth*0.9)sc.scrollLeft=x-sc.clientWidth*0.1}
 function play(a,t){[au,$('pa')].forEach(x=>{if(x!==a)x.pause()});a.currentTime=Math.max(0,t);a.play()}
@@ -178,7 +178,7 @@ au.onplay=()=>$('pp').textContent='❚❚ 停止';au.onpause=()=>$('pp').textCon
 (function tick(){const t=au.currentTime;$('head').style.left=pct(t);follow(t);if(typeof flashTick==='function')flashTick();if(typeof pickerTick==='function')pickerTick();const b=D.bars.findIndex(b=>t<b.end);$('now').textContent=`${fmt(t)} / bar ${b<0?D.bars.length:b}`;tickPreviews();requestAnimationFrame(tick)})();
 cv.addEventListener('mousemove',e=>{const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;$('hover').textContent=`カーソル ${fmt(t)} ・ bar ${barExact(t).toFixed(2)}`});
 cv.addEventListener('mouseleave',()=>$('hover').textContent='');
-$('foot').innerHTML=D.server?'':D.cut_from?'音ハメの点を選んで保存するなら: <code>song-sections この版のファイル</code>（この画面をサーバーで開く）':'削除してつなぐ所を画面で試すなら: <code>song-sections 曲</code>（解析してこの画面をサーバーで開く）';
+$('foot').innerHTML=D.server?'':D.cut_from?'音ハメの点を選んで保存するなら: <code>beatcut この版のファイル</code>（この画面をサーバーで開く）':'削除してつなぐ所を画面で試すなら: <code>beatcut 曲</code>（解析してこの画面をサーバーで開く）';
 (D.cut_from?.joins||[]).forEach(t=>{const m=document.createElement('div');m.className='jm';m.style.left=pct(t);$('joins').appendChild(m)});
 
 // ---------- 映像の切り替え点 ----------
@@ -204,7 +204,7 @@ $('bGap').addEventListener('input',()=>{$('bGapV').textContent=$('bGap').value;v
 try{const ac=new (window.AudioContext||window.webkitAudioContext)();const l=(ac.outputLatency||ac.baseLatency||0)*1000;if(l)$('bLat').value=Math.round(l);ac.close()}catch(e){}
 function flashTick(){if(!CUTT.length)return;const t=au.currentTime-(+$('bLat').value||0)/1000;let lo=0,hi=CUTT.length;while(lo<hi){const m=(lo+hi)>>1;if(CUTT[m]<=t)lo=m+1;else hi=m}const f=$('flash');const k=lo;const on=k%2===1;f.style.background=on?'#b45309':'#1e3a8a';f.textContent=on?'B':'A'}
 // ---------- 音ハメを選ぶ（拡大波形・全体マップ・タップ） ----------
-const PK_KEY='song-sections-picks:'+D.name;
+const PK_KEY='beatcut-picks:'+D.name;
 let PICKS=(D.server?(D.picks||[]):JSON.parse(localStorage.getItem(PK_KEY)||'null')||D.picks||[]).slice().sort((a,b)=>a-b);
 if(D.cut_from?.picks_from_song)$('pSaved').textContent=`（${D.cut_from.song} で選んだ点のうち、残した所を移した案。まだ保存していない）`;
 const UNDO=[];let visCache=null,focusT=null,hoverT=null,lastPan=0,saveTimer=null;
@@ -296,7 +296,7 @@ refreshCuts();
 if(!D.attacks)$('beatp').hidden=true;
 if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('api/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({every:$('bEvery').value,align:$('bAlign').value,lead:+$('bLead').value||0,picks:PICKS})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個のクリップマーカーを打ちました（${r.fps}fps。クリップを動かしても付いてくる。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
 
-// ---------- 編集とプレビュー（song-sections serve で開いたときだけ） ----------
+// ---------- 編集とプレビュー（beatcut serve で開いたときだけ） ----------
 const rmRows=[],muRows=[];
 const INSTR=['guitar','piano','vocals','drums','bass','other'];
 function numInput(v,cb){const i=document.createElement('input');i.type='number';i.step='0.5';i.min='0';i.value=v;i.oninput=cb;return i}
@@ -339,5 +339,5 @@ if(EDIT){$('edit').hidden=false;$('wlabel').textContent='波形（クリック�
 document.querySelectorAll('.lname').forEach(l=>{if(l.textContent.startsWith('セクション'))l.textContent='セクション（allin1 の推定。クリックで残す / 消す、▶ で再生）';if(l.textContent.startsWith('4 小節'))l.textContent='4 小節ごとのフレーズ（同じ文字 = 似たメロディと和音。クリックで残す / 消す）'});
 $('addrm').onclick=()=>addRm('','');$('addmu').onclick=()=>addMu('guitar','','');
 $('go').onclick=async()=>{const sp=spec();if(!sp.remove.length&&!sp.trim){$('status').innerHTML='<span class="err">削除する範囲を入れてください</span>';return}$('go').disabled=true;$('status').textContent='作っています…（初めて使う楽器の分離は数分かかる）';const t0=performance.now();
-try{const res=await fetch('/api/cut',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sp)}).then(x=>x.json());if(res.error){$('status').innerHTML=`<span class="err">${res.error}</span>`}else if(res.same){$('status').textContent=`版 ${res.same} と同じ音なので、新しい版は作りませんでした`;const o=$('pv'+res.same);if(o){o.scrollIntoView({behavior:'smooth',block:'center'});o.classList.remove('flash');void o.offsetWidth;o.classList.add('flash')}}else{$('status').textContent=`版 ${res.id} を作りました（${((performance.now()-t0)/1000).toFixed(1)} 秒）`;card(res,sp)}}catch(e){$('status').innerHTML=`<span class="err">サーバーに繋がりません（song-sections serve は動いていますか）</span>`}$('go').disabled=false}}
+try{const res=await fetch('/api/cut',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sp)}).then(x=>x.json());if(res.error){$('status').innerHTML=`<span class="err">${res.error}</span>`}else if(res.same){$('status').textContent=`版 ${res.same} と同じ音なので、新しい版は作りませんでした`;const o=$('pv'+res.same);if(o){o.scrollIntoView({behavior:'smooth',block:'center'});o.classList.remove('flash');void o.offsetWidth;o.classList.add('flash')}}else{$('status').textContent=`版 ${res.id} を作りました（${((performance.now()-t0)/1000).toFixed(1)} 秒）`;card(res,sp)}}catch(e){$('status').innerHTML=`<span class="err">サーバーに繋がりません（beatcut serve は動いていますか）</span>`}$('go').disabled=false}}
 </script>

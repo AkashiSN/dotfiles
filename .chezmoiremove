@@ -7,3 +7,6 @@
 # Bedrock 起動を claude-wrapper / codex-wrapper の 2 階層へ整理して不要になった旧スクリプト。
 .local/bin/claude-bedrock-wrapper
 .local/bin/codex-bedrock-spawn
+# beatcut に置き換えたコマンド・画面・スキル。
+.local/bin/song-sections
+.local/libexec/song-sections
