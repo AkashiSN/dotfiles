@@ -883,8 +883,8 @@ def serve(port: int = 8765, *, project: Project | None = None, tab: str = "", op
 
     起動時に、前のサーバーが残した作業プロセスを止める。project を渡すと登録簿へ記録し、ブラウザでそのタブを
     開く（渡さなければ開始画面）。SIGTERM / SIGINT で終わる（serve_until_stopped）。
-    app_mode はアプリの子として動くとき。標準入出力をアプリとのやり取り（AppPicker）に使い、標準入力の EOF
-    （アプリが終わった）でも終わる。メッセージは標準エラーにだけ書き、ブラウザはアプリが開く。
+    app_mode はアプリの子として動くとき。標準入出力をアプリとのやり取り（AppPicker）に使い、待ち受けたら
+    {"op": "ready", "instance": …} を知らせる。標準入力の EOF（アプリが終わった）でも終わる。メッセージは標準エラーにだけ書き、ブラウザはアプリが開く。
     待ち受けられなければ OSError。
     """
     with _StopSignals() as sigs:
@@ -915,6 +915,8 @@ def _serve(port, project, tab, open_browser, app_mode, sigs):
         origin = f"http://127.0.0.1:{srv.server_address[1]}"
         how = "" if app_mode else "（Ctrl-C で終了）"
         print(f"beatcut: {origin}/ で待ち受けています{how}", file=sys.stderr, flush=True)
+        if app_mode:
+            picker.send(dict(op="ready", instance=srv.instance))  # アプリは /api/status の名乗りと照らし合わせる
         url = f"{origin}/"
         if project is not None:
             url = origin + hub.open(project, tab)

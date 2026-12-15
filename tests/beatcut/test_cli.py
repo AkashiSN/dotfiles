@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -434,7 +435,11 @@ def test_serve_app_mode_exits_on_stdin_eof(state):
     proc = _spawn_serve(state, "--app", "-p", "0")
     try:
         port = _listening_port(proc)
-        assert probe(port)[0] == "beatcut"
+        kind, st = probe(port)
+        assert kind == "beatcut"
+        # 待ち受けたら、/api/status と同じ名乗りを標準出力の最初の行で知らせる
+        assert select.select([proc.stdout], [], [], 5)[0], "ready の行が出ませんでした"
+        assert json.loads(proc.stdout.readline()) == {"op": "ready", "instance": st["instance"]}
         proc.stdin.close()
         assert proc.wait(timeout=5) == 0
         assert proc.stdout.read() == ""  # 標準出力はアプリとのやり取りだけ

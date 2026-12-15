@@ -180,11 +180,13 @@ func describeWaitStatus(_ st: Int32) -> String {
 /// posix_spawn の POSIX_SPAWN_SETPGROUP（pgroup 0）で、子を自分を頭とする新しいプロセスグループに入れる。
 /// beatcut は uv を経て Python のサーバーを起動するので、止めるときはプロセスの pid ではなくグループ（-pid）へ送る。
 /// POSIX_SPAWN_CLOEXEC_DEFAULT で 0〜2 番以外の fd を子へ渡さず、SIGPIPE は既定の扱いに戻して渡す。
-/// コールバック（onPick / onLine / onExit）はメインスレッドで呼ぶ。
+/// コールバック（onPick / onExit）はメインスレッドで呼ぶ。
 final class ServerProcess {
     let pid: pid_t
     private(set) var tail: [String] = []
     private(set) var exited = false
+    /// 子が待ち受けを始めたときに知らせた名乗り（/api/status の instance と同じ）
+    private(set) var readyInstance: String?
     var onPick: ((Int, String) -> Void)?
     var onExit: ((Int32) -> Void)?
 
@@ -241,7 +243,7 @@ final class ServerProcess {
         reap()
     }
 
-    /// 標準出力はアプリとのやり取りの JSON の行だけ。pick の要求をメインスレッドへ渡す.
+    /// 標準出力はアプリとのやり取りの JSON の行だけ。ready の名乗りを覚え、pick の要求をメインスレッドへ渡す.
     private func readStdout() {
         let lines = LineSplitter()
         stdout.readabilityHandler = { [weak self] h in
@@ -251,11 +253,18 @@ final class ServerProcess {
                 return
             }
             for line in lines.feed(data) {
-                guard let msg = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                      msg["op"] as? String == "pick",
-                      let n = msg["id"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { continue }
-                let kind = msg["kind"] as? String ?? ""
-                DispatchQueue.main.async { self?.onPick?(n.intValue, kind) }
+                guard let msg = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
+                switch msg["op"] as? String {
+                case "ready":
+                    guard let instance = msg["instance"] as? String, !instance.isEmpty else { continue }
+                    DispatchQueue.main.async { self?.readyInstance = instance }
+                case "pick":
+                    guard let n = msg["id"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { continue }
+                    let kind = msg["kind"] as? String ?? ""
+                    DispatchQueue.main.async { self?.onPick?(n.intValue, kind) }
+                default:
+                    continue
+                }
             }
         }
     }
@@ -328,23 +337,25 @@ final class ServerProcess {
     private var groupAlive: Bool { kill(-pid, 0) == 0 || errno == EPERM }
 
     /// グループへ SIGTERM を送り、quitDeadline 秒で消えなければ SIGKILL。グループが消えたら done.
+    ///
+    /// 見回りはメインキューで回す。終了の確定を待つ間（.terminateLater）AppKit は run loop を modal panel の
+    /// モードで回すので、既定のモードだけの Timer は動かない。メインキューはどのモードでも処理される。
     func stop(_ done: @escaping () -> Void) {
         kill(-pid, SIGTERM)
         let start = Date()
         var killed = false
-        Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [self] timer in
-            if !groupAlive {
-                timer.invalidate()
+        func check() {
+            let elapsed = Date().timeIntervalSince(start)
+            if !groupAlive || (killed && elapsed >= quitDeadline + 3) {
                 return done()
             }
-            if !killed && Date().timeIntervalSince(start) >= quitDeadline {
+            if !killed && elapsed >= quitDeadline {
                 killed = true
                 kill(-pid, SIGKILL)
-            } else if killed && Date().timeIntervalSince(start) >= quitDeadline + 3 {
-                timer.invalidate()
-                done()
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: check)
         }
+        check()
     }
 }
 
@@ -353,7 +364,7 @@ final class ServerProcess {
 /// サーバーの pick の要求に NSOpenPanel で答える。一度に 1 つだけ出す.
 final class FilePicker {
     private var showing = false
-    private static let songExtensions = ["flac", "wav", "mp3", "m4a", "aiff"]
+    private static let songExtensions = ["flac", "wav", "mp3", "m4a", "aiff", "aif"]
 
     func pick(kind: String, _ done: @escaping (String?) -> Void) {
         guard !showing, kind == "song" || kind == "project" else { return done(nil) }
@@ -499,7 +510,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         server.onPick = { [weak self, weak server] id, kind in
-            self?.picker.pick(kind: kind) { path in server?.reply(id: id, path: path) }
+            guard let self = self, let server = server else { return }
+            guard self.serving(server) else { return server.reply(id: id, path: nil) }
+            self.picker.pick(kind: kind) { path in server.reply(id: id, path: path) }
         }
         server.onExit = { [weak self, weak server] status in
             guard let self = self, let server = server else { return }
@@ -509,12 +522,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         waitUntilListening(server)
     }
 
+    /// server が所有中で、待ち受けを始めている（ダイアログの要求に答えてよい）.
+    private func serving(_ server: ServerProcess) -> Bool {
+        switch state {
+        case .owned(let s, _): return s === server
+        case .starting(let s): return s === server && server.readyInstance != nil
+        default: return false
+        }
+    }
+
     /// 子が待ち受けるまで /api/status を見続ける。初回は uv が依存を取ってくるので数分かかることがある.
+    ///
+    /// 所有と決めるのは、/api/status の instance が子の知らせた名乗り（ready）と一致したときだけ。子がまだ
+    /// 名乗っていなければ待ち続ける（ほかのサーバーが 8765 を持っていれば、子は bind に失敗して終わり、
+    /// serverExited が借りる側に回す）。名乗りと違う beatcut が答えたら、そのサーバーを借り、子は止める。
     private func waitUntilListening(_ server: ServerProcess) {
         prober.probe { [self] result in
             guard case .starting(let current) = state, current === server, !server.exited else { return }
-            if case .beatcut(let st) = result {
-                state = .owned(server, instance: st.instance)
+            if case .beatcut(let st) = result, let mine = server.readyInstance {
+                if st.instance == mine {
+                    state = .owned(server, instance: mine)
+                } else {
+                    state = .borrowed
+                    server.stop {}
+                }
                 openPage()
                 return
             }

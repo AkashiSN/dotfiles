@@ -57,6 +57,8 @@ class NoPicker(Picker):
 class AppPicker(Picker):
     """アプリへ {"id": n, "op": "pick", "kind": …} を 1 行で書き、{"id": n, "path": …} か {"id": n, "cancel": true} を待つ.
 
+    サーバーは待ち受けを始めたら send で {"op": "ready", "instance": …} を 1 度書く（アプリが自分の子の名乗りを知る）。
+
     読み取りは別のスレッド 1 本。形の崩れた行と、待っていない id の返事は捨てる。入力が EOF になると（アプリが
     終わった）待っている要求も以後の要求も None（取り消し）で終える。available は True のまま。
     on_eof は入力が EOF になったときに読み取りのスレッドから 1 度だけ呼ぶ（サーバーはこれで終わり始める）。
@@ -102,6 +104,17 @@ class AppPicker(Picker):
         if self._on_eof is not None:
             self._on_eof()
 
+    def send(self, msg: dict) -> bool:
+        """アプリへ 1 行の JSON を書く。書けなければ（アプリが終わった）False."""
+        line = json.dumps(msg, ensure_ascii=False) + "\n"
+        with self._write_lock:
+            try:
+                self._out.write(line)
+                self._out.flush()
+            except (OSError, ValueError):
+                return False
+        return True
+
     def _pick(self, kind: str) -> Path | None:
         with self._cond:
             if self._closed:
@@ -110,13 +123,8 @@ class AppPicker(Picker):
             n = self._next
             self._waiting.add(n)
         try:
-            line = json.dumps(dict(id=n, op="pick", kind=kind), ensure_ascii=False) + "\n"
-            with self._write_lock:
-                try:
-                    self._out.write(line)
-                    self._out.flush()
-                except (OSError, ValueError):
-                    return None
+            if not self.send(dict(id=n, op="pick", kind=kind)):
+                return None
             with self._cond:
                 self._cond.wait_for(lambda: n in self._replies or self._closed)
                 reply = self._replies.pop(n, None)
