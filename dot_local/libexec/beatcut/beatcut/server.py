@@ -23,6 +23,7 @@ from .analysis import _peaks_of
 from .cutter import Cutter, cut_data, default_name, flac_to_wav, save_cut
 from .markers import (INTERVALS, MarkerState, apply_resolve, export, fps_of, load_state, merged, save_state,
                       state_hash, to_frames)
+from .picker import KINDS, NoPicker, PickerBusy
 from .project import Project, ProjectError, file_sha1, resolve_input
 from .registry import Registry
 
@@ -486,7 +487,12 @@ def _byte_range(header: str, size: int) -> tuple[int, int] | None:
 
 
 def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTPServer:
-    """127.0.0.1:port で待ち受けるサーバー（port=0 なら空いている所）。プロジェクトは hub が持つ."""
+    """127.0.0.1:port で待ち受けるサーバー（port=0 なら空いている所）。プロジェクトは hub が持つ.
+
+    picker はファイルのダイアログ（無ければ NoPicker で、ダイアログを出せない扱い）。
+    """
+    if picker is None:
+        picker = NoPicker()
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -608,7 +614,8 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                     self._html(200, START.read_text(encoding="utf-8"))
                 elif path == "/api/status":
                     self._json(dict(service="beatcut", api=API_VERSION, instance=self.server.instance,
-                                    jobs=hub.job_states(), picking=False))
+                                    jobs=hub.job_states(), picker=picker.available,
+                                    picking=picker.busy))
                 elif path == "/api/recent":
                     self._json(dict(projects=hub.registry.recent()))
                 elif (r := self._project(path)) is not None:
@@ -689,7 +696,7 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                 return
             path = self.path.split("?")[0]
             try:
-                if path in ("/api/open", "/api/analyze", "/api/recent/hide"):
+                if path in ("/api/open", "/api/analyze", "/api/recent/hide", "/api/pick"):
                     self._post_api(path, self._body())
                     return
                 r = self._project(path)
@@ -705,7 +712,23 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                 err = dict(error=f"サーバーで失敗しました: {e}")
                 self._fail(lambda: self._json(err, 500))
 
+        def _pick(self, body):
+            kind = body.get("kind")
+            if kind not in KINDS:
+                raise ValueError("kind は song か project です")
+            if not picker.available:
+                raise ValueError("この環境ではダイアログを出せません")
+            try:
+                chosen = picker.pick(kind)
+            except PickerBusy as e:
+                self._json(dict(error=str(e)), 409)
+                return
+            self._json(dict(cancelled=True) if chosen is None else hub.open_input(chosen))
+
         def _post_api(self, path, body):
+            if path == "/api/pick":
+                self._pick(body)
+                return
             pid = str(body.get("id", ""))
             if path == "/api/recent/hide":
                 hub.registry.hide(pid)

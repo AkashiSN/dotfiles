@@ -64,5 +64,29 @@ async function load(){
     $('list').replaceChildren(...r.projects.map(row));$('empty').hidden=r.projects.length>0}
   catch(e){$('msg').textContent=offline}
 }
+async function pick(kind,btn){
+  $('msg').textContent='';
+  const btns=[$('pickSong'),$('pickProject')];
+  btns.forEach(b=>b.disabled=true);
+  const label=btn.textContent;btn.textContent='ダイアログが開いています';
+  try{
+    const res=await fetch('/api/pick',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind})});
+    const r=await res.json();
+    if(res.status===409){$('msg').textContent='選択中です';return}
+    if(r.error){$('msg').textContent=r.error;return}
+    if(r.cancelled)return;
+    location.href=r.url;
+  }catch(e){$('msg').textContent=offline}
+  finally{btn.textContent=label;btns.forEach(b=>b.disabled=false)}
+}
+async function setupPick(){
+  try{const s=await fetch('/api/status').then(x=>x.json());
+    if(!s.picker)return;
+    $('pickSong').hidden=false;$('pickProject').hidden=false;
+    $('pickSong').onclick=()=>pick('song',$('pickSong'));
+    $('pickProject').onclick=()=>pick('project',$('pickProject'));
+  }catch(e){}
+}
+setupPick();
 load();
 </script>

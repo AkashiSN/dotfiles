@@ -13,6 +13,7 @@ import pytest
 import fixture
 from beatcut.jobs import JobQueue
 from beatcut.markers import load_state
+from beatcut.picker import Picker
 from beatcut.project import Project
 from beatcut.registry import Registry
 from beatcut.server import PAGE, Hub, make_server
@@ -800,3 +801,69 @@ def test_start_page_escapes(srv):
     assert code == 200 and "/api/recent" in html and "textContent" in html
     assert "innerHTML" not in html and "insertAdjacentHTML" not in html and "document.write" not in html
     assert "プロジェクト一覧へ" in PAGE.read_text(encoding="utf-8")
+
+
+class FakePicker(Picker):
+    """決めた結果を返す偽のピッカー。gate があれば開くまで待つ."""
+
+    def __init__(self, result=None, available=True, gate=None):
+        super().__init__()
+        self.result, self.available, self.gate = result, available, gate
+        self.kinds = []
+
+    def _pick(self, kind):
+        self.kinds.append(kind)
+        if self.gate is not None:
+            self.gate.wait(10)
+        return self.result
+
+
+def start_with_picker(picker):
+    hub = Hub(Registry())
+    s = make_server(0, hub, picker=picker)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s
+
+
+def test_pick_endpoint_opens_and_cancels(proj):
+    picker = FakePicker(proj.root)
+    s = start_with_picker(picker)
+    try:
+        st = get_json(s, "/api/status")
+        assert st["picker"] is True and st["picking"] is False
+        r = post(s, "/api/pick", {"kind": "project"})
+        assert r["url"].startswith("/p/") and r["analysis"]["status"] == "ready"
+        picker.result = None
+        assert post(s, "/api/pick", {"kind": "song"}) == {"cancelled": True}
+        assert picker.kinds == ["project", "song"]
+        assert post(s, "/api/pick", {"kind": "other"}, code=400)["error"]
+        assert post(s, "/api/pick", {}, code=400)["error"]
+        picker.result = proj.root / "nope"
+        assert post(s, "/api/pick", {"kind": "project"}, code=400)["error"]
+    finally:
+        stop(s)
+
+
+def test_pick_busy_409(proj):
+    gate = threading.Event()
+    picker = FakePicker(None, gate=gate)
+    s = start_with_picker(picker)
+    try:
+        t = threading.Thread(target=lambda: post(s, "/api/pick", {"kind": "song"}), daemon=True)
+        t.start()
+        assert _until(lambda: get_json(s, "/api/status")["picking"] is True)
+        assert post(s, "/api/pick", {"kind": "song"}, code=409)["error"] == "選択中です"
+    finally:
+        gate.set()
+        stop(s)
+
+
+def test_pick_unavailable_400(proj):
+    for picker in (None, FakePicker(available=False)):
+        s = start_with_picker(picker)
+        try:
+            st = get_json(s, "/api/status")
+            assert st["picker"] is False and st["picking"] is False
+            assert "ダイアログを出せません" in post(s, "/api/pick", {"kind": "song"}, code=400)["error"]
+        finally:
+            stop(s)
