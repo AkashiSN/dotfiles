@@ -1,8 +1,8 @@
 <!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__TITLE__ の構成</title>
 <style>
-:root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff;--cut:rgba(220,38,38,.22);--mute:rgba(37,99,235,.2);--warn:#b45309}
-@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#ededed;--mut:#9a9a9a;--line:#2c2c2c;--acc:#fb923c;--card:#1f1f1f;--cut:rgba(248,113,113,.25);--mute:rgba(96,165,250,.25);--warn:#fbbf24}}
+:root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff;--cut:rgba(220,38,38,.22);--mute:rgba(37,99,235,.2);--warn:#b45309;--ph:#0284c7;--phfg:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#ededed;--mut:#9a9a9a;--line:#2c2c2c;--acc:#fb923c;--card:#1f1f1f;--cut:rgba(248,113,113,.25);--mute:rgba(96,165,250,.25);--warn:#fbbf24;--ph:#38bdf8;--phfg:#0b1220}}
 [hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"Hiragino Sans",sans-serif}
 main{max-width:1200px;margin:0 auto;padding:28px 24px 60px}
@@ -102,9 +102,10 @@ fps <select id="bFps"><option value="23.976" selected>23.976</option><option val
 <canvas id="ocv"></canvas>
 <canvas id="zcv"></canvas>
 <div class="row" style="flex-wrap:wrap;justify-content:space-between"><span class="hint" id="pHover">&nbsp;</span>
-<span>拡大 <select id="pSpan"><option value="2">2 小節</option><option value="4" selected>4 小節</option><option value="8">8 小節</option></select>
+<span><button id="pHome" title="Home">⏮ 先頭</button>
+拡大 <select id="pSpan"><option value="2">2 小節</option><option value="4" selected>4 小節</option><option value="8">8 小節</option></select>
 <button id="pUndo" title="Z">取り消し</button><button id="pClear">全部外す</button></span></div>
-<div class="hint" style="margin:4px 0"><kbd>Space</kbd> 再生 / 停止　<kbd>T</kbd> 聴きながら押すと、近くの候補を選ぶ（近くに無ければ押した所）　丸をクリック: 選ぶ / 外す　波形をクリック: そこから再生　<kbd>option</kbd>+クリック: 候補の無い所に点を置く　<kbd>←</kbd><kbd>→</kbd> 候補を移る　<kbd>Enter</kbd> 選ぶ / 外す　<kbd>P</kbd> その少し前から聴く　<kbd>Z</kbd> 取り消し　横スクロールで拡大部分を動かす</div>
+<div class="hint" style="margin:4px 0"><kbd>Space</kbd> 再生 / 停止　<kbd>Home</kbd> 先頭へ　波形・スペクトログラムをクリック: そこから再生（点は選ばない）　水色の ▼ をドラッグ: 再生位置を動かす　下の帯の丸をクリック: 選ぶ / 外す　帯で <kbd>option</kbd>+クリック: 候補の無い所に点を置く　<kbd>T</kbd> 聴きながら押すと、近くの候補を選ぶ（近くに無ければ押した所）　<kbd>←</kbd><kbd>→</kbd> 候補を移る　<kbd>Enter</kbd> 選ぶ / 外す　<kbd>P</kbd> その少し前から聴く　<kbd>Z</kbd> 取り消し　横スクロールで拡大部分を動かす</div>
 <div class="row">直前のタメ <input type="range" id="bGap" min="0" max="24" step="1" value="12" style="width:140px"> <span id="bGapV">12</span> dB 以上 <span class="hint">（鳴る直前に一瞬静かになる深さ。これより浅い候補は出さない。0 で全部。表示を絞るだけで、選んだ点は消えない）</span></div>
 </div>
 <div class="hint" style="margin-top:6px">ズレて聞こえるとき: 人は拍ちょうどより、音が大きくなり始める瞬間か少し前の切り替えを気持ちよく感じる（1〜2 フレーム前倒しがよく合う）。拍はフレームの間に来るので、ここではフレームへ切り捨てて音より後ろにならないようにしている。曲の頭の無音を切ったクリップに置き換えたときは、「曲の何秒目から再生」で合わせる。</div>
@@ -208,14 +209,16 @@ const cv=$('cv');
 const draw=()=>drawWave(cv,D.peaks,T,D.bars.filter(b=>b.bar%barStep()==0).map(b=>b.start));
 draw();addEventListener('resize',()=>{draw();redrawPreviews()});
 const sc=$('scroller');
-// 表示の状態（拡大率と左端の時刻）はタブごとにプロジェクトへ保存する
-const viewNow=()=>({zoom:Math.round(Z*1000)/1000,left:Math.round(T*sc.scrollLeft/$('wrap').clientWidth*1000)/1000});
+// 表示の状態はタブごとにプロジェクトへ保存する（上の波形の拡大率と左端、音ハメの拡大の倍率・表示位置・再生位置、
+// 切り替え点の fps・曲を置いた位置・曲の何秒目から・音の遅れの補正、直前のタメの閾値）
+const r3=x=>Math.round(x*1000)/1000;
+const viewNow=()=>({zoom:r3(Z),left:r3(T*sc.scrollLeft/$('wrap').clientWidth),span:+$('pSpan').value,vt0:r3(VT0),t:r3(au.currentTime),
+fps:$('bFps').value,start:$('bStart').value,offset:+$('bOff').value||0,lat:+$('bLat').value||0,gap:+$('bGap').value||0});
 let viewReady=false;  // 保存してあった表示へ戻し終えるまでは保存しない
 const saveView=()=>{if(viewReady)saveQueue.put('api/view',viewNow())};
 function setZoom(z,anchorT,anchorX){z=Math.max(1,Math.min(24,z));const w0=$('wrap').clientWidth;if(anchorT===undefined){anchorT=T*(sc.scrollLeft+sc.clientWidth/2)/w0;anchorX=sc.clientWidth/2}Z=z;$('wrap').style.width=(Z*100)+'%';$('zl').textContent='×'+(Math.round(Z*10)/10);barLabels();draw();sc.scrollLeft=anchorT/T*$('wrap').clientWidth-anchorX;saveView()}
 sc.addEventListener('scroll',saveView);saveQueue.beforeFlush(saveView);
 if(D.view&&D.view.zoom>1){setZoom(D.view.zoom);sc.scrollLeft=(D.view.left||0)/T*$('wrap').clientWidth}
-saveQueue.known('api/view',viewNow());viewReady=true;
 $('zin').onclick=()=>setZoom(Z*1.6);$('zout').onclick=()=>setZoom(Z/1.6);$('zfit').onclick=()=>setZoom(1);
 sc.addEventListener('wheel',e=>{if(!(e.metaKey||e.ctrlKey))return;e.preventDefault();const r=sc.getBoundingClientRect();const x=e.clientX-r.left;const t=T*(sc.scrollLeft+x)/$('wrap').clientWidth;setZoom(Z*Math.exp(-e.deltaY*0.004),t,x)},{passive:false});
 const vol=$('vol');vol.value=localStorage.getItem('beatcut-vol')||0.8;
@@ -279,7 +282,7 @@ function saveMarkers(){saveQueue.put('api/markers',markerState(),()=>{$('pSaved'
 function heardT(){return au.currentTime-(+$('bLat').value||0)/1000}
 // T: 押した瞬間に近い候補を選ぶ。人は少し早くも遅くも押すので前後 0.15 秒から、近さと目立ち方で選ぶ
 function tap(){const t=heardT();let best=null,bs=-1e9;visHits().forEach(h=>{const d=Math.abs(h.t-t);if(d<=0.15){const sc=h.score-d*4;if(sc>bs){bs=sc;best=h}}});const pt=best?best.t:Math.round(t*1e4)/1e4;focusT=pt;if(!isPicked(pt))setPicks([...PICKS,pt]);$('pHover').textContent='選んだ: '+fmt(pt)+' ・ bar '+barExact(pt).toFixed(2)+(best?'':'（近くに候補が無いので押した所に置いた）')}
-function ensureVisible(t){const sp=vSpan();if(t<VT0||t>VT0+sp)VT0=Math.max(0,Math.min(T-sp,t-sp*0.25))}
+function ensureVisible(t){const sp=vSpan();if(t<VT0||t>VT0+sp){VT0=Math.max(0,Math.min(T-sp,t-sp*0.25));saveView()}}
 function moveFocus(dir){const ref=focusT??heardT();const ts=[...new Set([...visHits().map(h=>h.t),...PICKS])].sort((a,b)=>a-b);let t=null;if(dir>0)t=ts.find(x=>x>ref+0.001);else for(let i=ts.length-1;i>=0;i--)if(ts[i]<ref-0.001){t=ts[i];break}
 if(t==null)return;focusT=t;ensureVisible(t);lastPan=performance.now();hoverInfo(t)}
 function hoverInfo(t){const h=allHits().find(x=>Math.abs(x.t-t)<0.002);const fps=bFps();$('pHover').textContent=`${fmt(t)} ・ 曲のフレーム ${(t*fps).toFixed(1)} ・ bar ${barExact(t).toFixed(2)}`+(h?` ・ 手がかり: ${hitCues(h).join('・')} ・ 点数 ${h.score.toFixed(2)} ・ 直前のタメ ${h.gap}dB`:' ・ 候補ではない所')+(isPicked(t)?' ・ 選んでいる':'')}
@@ -291,8 +294,17 @@ D.sections.forEach(s=>{const[a,b]=secT(s);c.fillStyle=COL[s.label]||'#e5e7eb';c.
 c.globalAlpha=.4;c.fillStyle=fg;const n=D.peaks.length;for(let x=0;x<w;x++){let m=0;for(let i=Math.floor(x*n/w),e=Math.floor((x+1)*n/w);i<e;i++)if(D.peaks[i]>m)m=D.peaks[i];const hh=m*(h-8)*.95;c.fillRect(x,(h-6-hh)/2,1,hh)}
 c.globalAlpha=1;c.fillStyle=cssVar('--acc');PICKS.forEach(t=>c.fillRect(Math.round(w*t/T),0,1.5,h-6));
 const sp=vSpan();c.globalAlpha=.1;c.fillStyle=fg;c.fillRect(w*VT0/T,0,w*sp/T,h);c.strokeStyle=fg;c.lineWidth=1.5;c.globalAlpha=.8;c.strokeRect(w*VT0/T+.75,.75,Math.max(4,w*sp/T)-1.5,h-1.5);
-c.globalAlpha=1;c.fillStyle=cssVar('--acc');c.fillRect(w*au.currentTime/T-1,0,2,h)}
+c.globalAlpha=1;c.fillStyle=cssVar('--ph');c.fillRect(w*phT()/T-1,0,2,h)}
 function zx(t,w){return(t-VT0)/vSpan()*w}
+// 拡大部分の縦の割り付け。下の帯（高さ BAND_H）が点を選ぶ所、その上（スペクトログラム・波形）はクリックで再生する所。
+// 上端 PH_H は再生位置の ▼ と時刻のラベル
+const BAND_H=36,PH_H=16;
+function zLayout(h){return{wy:h-BAND_H,cy:h-18}}
+// マウスの位置が拡大部分のどこか（帯の中か、▼ の上か）と、その時刻
+function zoneAt(e){const r=zcv.getBoundingClientRect();const x=e.clientX-r.left,y=e.clientY-r.top;const t=Math.max(0,Math.min(T,VT0+x/r.width*vSpan()));
+return{x,y,t,band:y>=zLayout(r.height).wy,ph:y<PH_H&&Math.abs(x-zx(phT(),r.width))<=10}}
+// 再生位置（▼ をドラッグしている間はドラッグしている所）
+let phDrag=null;const phT=()=>phDrag?phDrag.t:au.currentTime;
 // スペクトログラム: 曲全体を色付きの画像（キャンバスの幅の上限があるので 4096 列ずつ）にしておき、拡大している所を切り出して描く
 const SPEC_TILES=[];const SPEC_TW=4096;
 function specColor(v){const st=[[0,0,0,4],[0.25,59,15,112],[0.5,140,41,129],[0.7,222,73,104],[0.85,254,159,109],[1,252,253,191]];v/=255;for(let i=1;i<st.length;i++)if(v<=st[i][0]){const a=st[i-1],b=st[i],f=(v-a[0])/(b[0]-a[0]);return[0,1,2].map(j=>a[j+1]+(b[j+1]-a[j+1])*f)}return st[st.length-1].slice(1)}
@@ -301,7 +313,7 @@ for(let x0=0;x0<nf;x0+=SPEC_TW){const tw=Math.min(SPEC_TW,nf-x0);const cv=docume
 for(let x=0;x<tw;x++)for(let b=0;b<nb;b++){const v=raw.charCodeAt((x0+x)*nb+b);const col=lut[v];const o=((nb-1-b)*tw+x)*4;im.data[o]=col[0];im.data[o+1]=col[1];im.data[o+2]=col[2];im.data[o+3]=255}cx.putImageData(im,0,0);SPEC_TILES.push({x0,tw,cv})}}
 function drawSpec(c,w,y,hgt,t1){buildSpec();const S=D.spec,f0=VT0/S.hop,f1=t1/S.hop;c.globalAlpha=1;c.imageSmoothingEnabled=true;
 SPEC_TILES.forEach(tl=>{const a=Math.max(f0,tl.x0),b=Math.min(f1,tl.x0+tl.tw);if(b<=a)return;c.drawImage(tl.cv,a-tl.x0,0,b-a,S.bins,(a-f0)/(f1-f0)*w,y,(b-a)/(f1-f0)*w,hgt)})}
-function drawZoom(){const[c,w,h]=setupCv(zcv);const fg=getComputedStyle(document.body).color,acc=cssVar('--acc');const sp=vSpan(),t1=VT0+sp;const wy=h-36;  // 下 36px は候補の丸
+function drawZoom(){const[c,w,h]=setupCv(zcv);const fg=getComputedStyle(document.body).color,acc=cssVar('--acc');const sp=vSpan(),t1=VT0+sp;const{wy,cy}=zLayout(h);
 const SB=D.spec?12+Math.round((wy-12)*0.55):12;  // 上はスペクトログラム（12〜SB）、その下が波形
 if(D.spec)drawSpec(c,w,12,SB-12,t1);
 // 拍と小節
@@ -309,30 +321,45 @@ c.font='10px -apple-system,sans-serif';D.beats.forEach((b,i)=>{if(b<VT0-1||b>t1+
 // 波形
 c.globalAlpha=.5;c.fillStyle=fg;const n=PF.length,i0=VT0/T*n,i1=t1/T*n;for(let x=0;x<w;x++){let m=0;const a=Math.floor(i0+x*(i1-i0)/w),e=Math.max(a+1,Math.floor(i0+(x+1)*(i1-i0)/w));for(let i=Math.max(a,0);i<e&&i<n;i++)if(PF[i]>m)m=PF[i];const hh=m*(wy-SB-6)*.95;c.fillRect(x,SB+3+(wy-SB-3-hh)/2,1,hh)}
 // 選んだ点（縦線）と間隔
-const inV=PICKS.map((t,k)=>[t,k]).filter(([t])=>t>=VT0-sp&&t<=t1+sp);c.globalAlpha=1;c.fillStyle=acc;inV.forEach(([t])=>c.fillRect(Math.round(zx(t,w))-1,12,2,h-12));
+// 帯より上は幅 1 の破線（再生位置と見分ける）、帯の中は実線
+const inV=PICKS.map((t,k)=>[t,k]).filter(([t])=>t>=VT0-sp&&t<=t1+sp);c.globalAlpha=1;c.fillStyle=acc;c.strokeStyle=acc;c.lineWidth=1;c.setLineDash([4,4]);
+inV.forEach(([t])=>{const x=Math.round(zx(t,w))+.5;c.globalAlpha=.85;c.beginPath();c.moveTo(x,12);c.lineTo(x,wy);c.stroke();c.globalAlpha=1;c.fillRect(x-1.5,wy,2,h-wy)});c.setLineDash([]);
 c.font='11px -apple-system,sans-serif';c.textAlign='center';inV.forEach(([t,k])=>{const nx=PICKS[k+1];if(nx===undefined)return;const a=zx(t,w),b=zx(nx,w);if(b<0||a>w||b-a<34)return;const d=nx-t;c.fillStyle=d<1?'#dc2626':fg;c.globalAlpha=.85;c.fillText(d.toFixed(1)+'秒',(a+b)/2,SB+14)});c.textAlign='left';
 // 候補の丸（大きさ = 目立ち方、色 = 種類、白い縁 = 選んだ）
-const cy=h-18;visHits().forEach(hh=>{if(hh.t<VT0-.2||hh.t>t1+.2)return;const x=zx(hh.t,w);const r=2.5+6*Math.max(0,Math.min(1,(hh.score-0.2)/0.9));const on=isPicked(hh.t);c.globalAlpha=on?1:.4;c.fillStyle=on?acc:fg;c.beginPath();c.arc(x,cy,r,0,7);c.fill();if(on){c.strokeStyle=fg;c.lineWidth=2;c.stroke()}});
+visHits().forEach(hh=>{if(hh.t<VT0-.2||hh.t>t1+.2)return;const x=zx(hh.t,w);const r=2.5+6*Math.max(0,Math.min(1,(hh.score-0.2)/0.9));const on=isPicked(hh.t);c.globalAlpha=on?1:.4;c.fillStyle=on?acc:fg;c.beginPath();c.arc(x,cy,r,0,7);c.fill();if(on){c.strokeStyle=fg;c.lineWidth=2;c.stroke()}});
 // 候補ではない所に置いた点（四角）
 c.globalAlpha=1;c.fillStyle=acc;PICKS.forEach(t=>{if(t<VT0||t>t1||allHits().some(x=>Math.abs(x.t-t)<0.002))return;c.fillRect(zx(t,w)-4,cy-4,8,8)});
 // フォーカスとホバー
 [[focusT,fg,2],[hoverT,acc,1.5]].forEach(([t,col,lw])=>{if(t==null||t<VT0||t>t1)return;c.globalAlpha=.9;c.strokeStyle=col;c.lineWidth=lw;c.beginPath();c.arc(zx(t,w),cy,11,0,7);c.stroke()});
-// 再生位置
-c.globalAlpha=1;c.fillStyle=acc;c.fillRect(zx(au.currentTime,w)-1,0,2,h)}
+// 再生位置（水色の線と、上の ▼ と時刻）
+const pt=phT(),px=zx(pt,w);if(px<-60||px>w+60)return;const ph=cssVar('--ph');c.globalAlpha=1;c.fillStyle=ph;c.fillRect(px-1,8,2,h-8);
+c.beginPath();c.moveTo(px-8,0);c.lineTo(px+8,0);c.lineTo(px,11);c.closePath();c.fill();
+c.font='11px -apple-system,sans-serif';const lab=fmt(pt),lw=c.measureText(lab).width+10,lx=px+10+lw>w?px-10-lw:px+10;c.fillRect(lx,1,lw,15);
+c.fillStyle=cssVar('--phfg');c.textAlign='center';c.fillText(lab,lx+lw/2,12);c.textAlign='left'}
 function drawPicker(){if($('picker').hidden)return;$('pCount').textContent=`${PICKS.length} 点を選択 ・ 表示中の候補 ${visHits().length} / ${allHits().length}`;drawOverview();drawZoom()}
 // 再生中は再生位置を追う（ページ送り。手で動かした直後 2.5 秒は追わない）
-function pickerTick(){if($('picker').hidden)return;const t=au.currentTime,sp=vSpan();if(!au.paused&&performance.now()-lastPan>2500&&(t<VT0||t>VT0+sp*0.9))VT0=Math.max(0,Math.min(T-sp,t-sp*0.1));drawOverview();drawZoom()}
-// 拡大波形: カーソルの近く（左右 9px 以内）の丸か置いた点
-function nearAt(e){const r=zcv.getBoundingClientRect();const x=e.clientX-r.left;const t=VT0+x/r.width*vSpan();let best=null,bd=9;[...visHits().map(h=>h.t),...PICKS].forEach(tt=>{const d=Math.abs(zx(tt,r.width)-x);if(d<bd){bd=d;best=tt}});return{t,near:best}}
-zcv.addEventListener('mousemove',e=>{const{t,near}=nearAt(e);hoverT=near;if(near!=null)hoverInfo(near);else $('pHover').textContent=`${fmt(t)} ・ bar ${barExact(t).toFixed(2)}（クリックでここから再生）`});
+function pickerTick(){if($('picker').hidden)return;const t=au.currentTime,sp=vSpan();if(!au.paused&&!phDrag&&performance.now()-lastPan>2500&&(t<VT0||t>VT0+sp*0.9)){VT0=Math.max(0,Math.min(T-sp,t-sp*0.1));saveView()}drawOverview();drawZoom()}
+// 帯の中で、カーソルの近く（左右 9px 以内）の丸か置いた点
+function nearAt(z){const w=zcv.getBoundingClientRect().width;let best=null,bd=9;[...visHits().map(h=>h.t),...PICKS].forEach(tt=>{const d=Math.abs(zx(tt,w)-z.x);if(d<bd){bd=d;best=tt}});return best}
+zcv.addEventListener('mousemove',e=>{if(phDrag)return;const z=zoneAt(e);const near=z.band?nearAt(z):null;hoverT=near;zcv.style.cursor=z.ph?'ew-resize':z.band?(near!=null?'pointer':'default'):'crosshair';
+if(z.ph)$('pHover').textContent=`再生位置 ${fmt(phT())}（ドラッグで動かす）`;else if(near!=null)hoverInfo(near);else $('pHover').textContent=`${fmt(z.t)} ・ bar ${barExact(z.t).toFixed(2)}`+(z.band?'（丸をクリックで選ぶ / 外す。option+クリックでここに点を置く）':'（クリックでここから再生）')});
 zcv.addEventListener('mouseleave',()=>{hoverT=null});
-zcv.addEventListener('click',e=>{const{t,near}=nearAt(e);if(e.altKey){const pt=Math.round(t*1e4)/1e4;focusT=pt;setPicks([...PICKS,pt]);hoverInfo(pt);return}if(near!=null){focusT=near;togglePick(near);hoverInfo(near)}else play(au,t)});
-zcv.addEventListener('wheel',e=>{if(e.metaKey||e.ctrlKey)return;e.preventDefault();const d=Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY;const sp=vSpan();VT0=Math.max(0,Math.min(T-sp,VT0+d/zcv.clientWidth*sp));lastPan=performance.now()},{passive:false});
+// ▼ を押してドラッグすると再生位置が動く。離したとき、再生中ならそこから再生、停止中なら位置だけ変える
+let phSkipClick=false;
+zcv.addEventListener('mousedown',e=>{const z=zoneAt(e);if(!z.ph)return;e.preventDefault();phDrag={t:au.currentTime,moved:false};lastPan=performance.now()});
+addEventListener('mousemove',e=>{if(!phDrag)return;phDrag.t=zoneAt(e).t;phDrag.moved=true;lastPan=performance.now();$('pHover').textContent=`再生位置 ${fmt(phDrag.t)}`});
+addEventListener('mouseup',()=>{if(!phDrag)return;const{t,moved}=phDrag;phDrag=null;phSkipClick=true;setTimeout(()=>{phSkipClick=false},0);lastPan=performance.now();if(!moved)return;if(au.paused)au.currentTime=t;else play(au,t)});
+zcv.addEventListener('click',e=>{if(phSkipClick)return;const z=zoneAt(e);if(!z.band){play(au,z.t);return}
+if(e.altKey){const pt=Math.round(z.t*1e4)/1e4;focusT=pt;setPicks([...PICKS,pt]);hoverInfo(pt);return}const near=nearAt(z);if(near!=null){focusT=near;togglePick(near);hoverInfo(near)}});
+zcv.addEventListener('wheel',e=>{if(e.metaKey||e.ctrlKey)return;e.preventDefault();const d=Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY;const sp=vSpan();VT0=Math.max(0,Math.min(T-sp,VT0+d/zcv.clientWidth*sp));lastPan=performance.now();saveView()},{passive:false});
 // 全体マップ: クリック・ドラッグで拡大する所を動かし、離した所に再生位置も移す
 let odrag=false;const oT=e=>{const r=ocv.getBoundingClientRect();return T*Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))};
-const oMove=e=>{const sp=vSpan();VT0=Math.max(0,Math.min(T-sp,oT(e)-sp/2));lastPan=performance.now()};
+const oMove=e=>{const sp=vSpan();VT0=Math.max(0,Math.min(T-sp,oT(e)-sp/2));lastPan=performance.now();saveView()};
 ocv.addEventListener('mousedown',e=>{odrag=true;oMove(e)});addEventListener('mousemove',e=>{if(odrag)oMove(e)});addEventListener('mouseup',()=>{if(!odrag)return;odrag=false;lastPan=0;const t=VT0+vSpan()*0.1;if(au.paused)au.currentTime=t;else play(au,t)});
-$('pSpan').addEventListener('input',()=>{const sp=vSpan();VT0=Math.max(0,Math.min(T-sp,au.currentTime-sp*0.1))});
+$('pSpan').addEventListener('input',()=>{const sp=vSpan();VT0=Math.max(0,Math.min(T-sp,au.currentTime-sp*0.1));saveView()});
+// 先頭へ（再生位置を 0 に、拡大部分を頭へ）
+function toStart(){au.currentTime=0;VT0=0;lastPan=performance.now();saveView()}
+$('pHome').onclick=toStart;
 $('pUndo').onclick=()=>{if(UNDO.length)setPicks(UNDO.pop(),true)};
 $('pClear').onclick=()=>{if(PICKS.length){setPicks([]);$('pHover').textContent='全部外しました（取り消し / Z で戻せる）'}};
 addEventListener('keydown',e=>{if($('picker').hidden||(e.target.closest&&e.target.closest('input,select,textarea')))return;const k=e.key;if(e.metaKey||e.ctrlKey||e.altKey)return;
@@ -341,7 +368,8 @@ else if(k==='ArrowRight'||k==='ArrowLeft'){e.preventDefault();moveFocus(k==='Arr
 else if(k==='Enter'){if(focusT!=null){e.preventDefault();togglePick(focusT);hoverInfo(focusT)}}
 else if(k==='Backspace'||k==='Delete'){if(focusT!=null&&isPicked(focusT)){e.preventDefault();togglePick(focusT)}}
 else if(k==='p'||k==='P'){if(focusT!=null){e.preventDefault();play(au,focusT-1.5)}}
-else if(k==='z'||k==='Z'){e.preventDefault();if(UNDO.length)setPicks(UNDO.pop(),true)}});
+else if(k==='z'||k==='Z'){e.preventDefault();if(UNDO.length)setPicks(UNDO.pop(),true)}
+else if(k==='Home'){e.preventDefault();toStart()}});
 addEventListener('resize',drawPicker);
 document.querySelectorAll('#picker button,#pp').forEach(b=>b.addEventListener('click',()=>b.blur()));
 if(MK.interval)$('bEvery').value=MK.interval;if(MK.align)$('bAlign').value=MK.align;if(MK.lead!==undefined)$('bLead').value=MK.lead;
@@ -349,6 +377,18 @@ if(MK.interval)$('bEvery').value=MK.interval;if(MK.align)$('bAlign').value=MK.al
 saveQueue.known('api/markers',markerState());
 refreshCuts();
 if(!D.attacks)$('beatp').hidden=true;
+// 保存してあった表示の状態を、音の長さが分かってから戻す（戻し終えるまでは保存しない）
+function restoreView(){const v=D.view||{};
+if(v.fps!==undefined&&[...$('bFps').options].some(o=>o.value===String(v.fps)))$('bFps').value=String(v.fps);
+if(v.start!==undefined)$('bStart').value=v.start;if(v.offset!==undefined)$('bOff').value=v.offset;if(v.lat!==undefined)$('bLat').value=v.lat;
+if(v.gap!==undefined){$('bGap').value=v.gap;$('bGapV').textContent=$('bGap').value;visCache=null}
+if(v.span!==undefined&&[...$('pSpan').options].some(o=>+o.value===+v.span))$('pSpan').value=String(+v.span);
+if(v.t!==undefined)au.currentTime=Math.max(0,Math.min(T,+v.t||0));
+VT0=Math.max(0,Math.min(T-vSpan(),v.vt0!==undefined?+v.vt0||0:au.currentTime-vSpan()*0.1));
+refreshCuts();saveQueue.known('api/view',viewNow());viewReady=true}
+if(au.readyState>=1)restoreView();else{let done=false;const once=()=>{if(!done){done=true;restoreView()}};au.addEventListener('loadedmetadata',once,{once:true});au.addEventListener('error',once,{once:true})}
+['bFps','bStart','bOff','bLat','bGap'].forEach(id=>$(id).addEventListener('input',()=>saveView()));
+au.addEventListener('seeked',()=>saveView());au.addEventListener('pause',()=>saveView());
 if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('api/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({state:markerState()})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個のクリップマーカーを打ちました（${r.fps}fps。クリップを動かしても付いてくる。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
 
 // ---------- 編集とプレビュー（beatcut serve で開いたときだけ） ----------
