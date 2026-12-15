@@ -1131,16 +1131,24 @@ def cut(args):
         out, joins, keep = c.render(args.remove, args.mute or [], args.search, args.xfade_ms, args.trim)
     except ValueError as e:
         sys.exit(str(e))
-    name = _default_name(c.song.stem, args.remove, args.mute or [], args.search, args.trim, args.xfade_ms) + ".wav"
     dst = Path(args.output) if args.output else _default_dir(c.song)
-    if dst.is_dir() or not dst.suffix:
-        dst = dst / name
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    c.write(out, dst)
+    note = ""
+    if dst.is_dir() or not dst.suffix:  # 既定の名前: 設定 + 中身のハッシュ。同じ中身が既にあれば書かない
+        import tempfile
+
+        stem = _default_name(c.song.stem, args.remove, args.mute or [], args.search, args.trim, args.xfade_ms)
+        with tempfile.TemporaryDirectory() as td:
+            w = Path(td) / "cut.wav"
+            c.write(out, w)
+            dst, written = _place_by_hash(w, dst, stem)
+        note = "" if written else "  （同じ中身のファイルがあるので書き出さなかった）"
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        c.write(out, dst)
     _save_cut_map(dst, c.song, keep, c.head_cut, dict(remove=args.remove, mute=args.mute or [], search=args.search,
                                                     trim=args.trim, xfade_ms=args.xfade_ms))
     h, t = c.trimmed
-    print(f"{dst}  {_mmss(out.shape[1] / c.sr)}（元 {_mmss(c.dur)}）" + (f"  前の無音 {h:.2f} 秒・後ろの無音 {t:.2f} 秒を削除" if h or t else ""))
+    print(f"{dst}  {_mmss(out.shape[1] / c.sr)}（元 {_mmss(c.dur)}）" + (f"  前の無音 {h:.2f} 秒・後ろの無音 {t:.2f} 秒を削除" if h or t else "") + note)
     for j in joins:
         print(_join_line(j))
     if args.report:
@@ -1148,7 +1156,8 @@ def cut(args):
 
 
 def _default_name(stem, remove, mute=(), search=True, trim=True, xfade_ms=20.0):
-    """書き出すファイル名の既定。作ったときの設定を全部入れ、名前から同じ物を作り直せるようにする.
+    """書き出すファイル名の既定（書き出すときに _place_by_hash が中身のハッシュを付ける）。作ったときの設定を全部入れ、
+    名前から同じ物を作り直せるようにする.
 
     曲名_削除8-24_40-56[_guitar40-40.5抜き][_探索なし][_無音残し][_xfade40ms]。範囲が無ければ 曲名_無音削除。
     既定どおりの設定（探索あり・無音を削る・xfade 20ms）は名前に入れない。
@@ -1165,6 +1174,34 @@ def _default_name(stem, remove, mute=(), search=True, trim=True, xfade_ms=20.0):
     return name
 
 
+def _file_hash(p: Path) -> str:
+    h = hashlib.sha1()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _place_by_hash(src: Path, d: Path, stem: str):
+    """src を d/<stem>_<中身のハッシュ 8 桁><拡張子> に置く。中身が同じファイルが既にあれば書かない.
+
+    名前が中身で決まるので、同じ設定で作り直しても同じ音なら上書きも重複もせず、違う音なら別の名前になる。
+    （dst, 書いたか）を返す。
+    """
+    import shutil
+
+    h = _file_hash(src)
+    d.mkdir(parents=True, exist_ok=True)
+    for n in (8, 16, 40):  # 先頭 8 桁が別の中身と重なったときだけ長くする
+        dst = d / f"{stem}_{h[:n]}{src.suffix}"
+        if not dst.exists():
+            shutil.copyfile(src, dst)
+            return dst, True
+        if _file_hash(dst) == h:
+            return dst, False
+    raise ValueError(f"{dst} が別の中身で既にあります")
+
+
 def _default_dir(song: Path) -> Path:
     """解析結果と書き出しの既定の置き場所: 曲と同じフォルダの analysis/（曲が analysis/ の中なら、そのフォルダ）."""
     return song.parent if song.parent.name == "analysis" else song.parent / "analysis"
@@ -1179,9 +1216,10 @@ CUTMAP_VERSION = 1
 AUDIO_EXTS = (".flac", ".wav", ".mp3", ".m4a", ".aac", ".aiff", ".aif", ".ogg")
 _NUM = r"\d+(?:\.\d+)?"
 _RANGE = rf"{_NUM}-{_NUM}"
-# _default_name が付ける名前: 曲名_削除8-24_40-56[_guitar40-40.5抜き][_探索なし][_無音残し][_xfade40ms]
+# _default_name が付ける名前: 曲名_削除8-24_40-56[_guitar40-40.5抜き][_探索なし][_無音残し][_xfade40ms][_<ハッシュ>]
 _CUT_NAME = re.compile(rf"^(?P<base>.+)_(?:削除(?P<rm>{_RANGE}(?:_{_RANGE})*)|無音削除)"
-                       rf"(?P<opts>(?:_(?:[a-z]+{_RANGE}抜き|探索なし|無音残し|xfade{_NUM}ms))*)$")
+                       rf"(?P<opts>(?:_(?:[a-z]+{_RANGE}抜き|探索なし|無音残し|xfade{_NUM}ms))*)"
+                       r"(?:_(?P<hash>[0-9a-f]{8,40}))?$")  # 書き出すときに付ける中身のハッシュ（無い名前も読む）
 
 
 def _save_cut_map(dst: Path, song: Path, keep, head_cut, settings):
@@ -1211,7 +1249,8 @@ def _parse_cut_name(stem):
         else:
             mm = re.fullmatch(rf"([a-z]+)({_RANGE})抜き", tok)
             s["mute"].append(f"{mm[1]}:{mm[2]}")
-    return (m["base"], s) if _default_name(m["base"], **s) == stem else None
+    named = stem[: m.start("hash") - 1] if m["hash"] else stem
+    return (m["base"], s) if _default_name(m["base"], **s) == named else None
 
 
 def _find_original(cut: Path, base: str):
@@ -1360,11 +1399,13 @@ def song_data(song: Path):
 def serve(args):
     """解析の画面に削除範囲の編集とプレビューを付けて、ローカルの HTTP サーバーで開く.
 
-    / は渡した曲の画面。画面で保存した版は /v/<版>/ に、その版の切り替え点・音ハメを選ぶ画面を開く（初めて開いた
-    ときに作る）。渡した曲が切った版なら、切り替え点・音ハメの画面だけを開く（削除の編集はしない）。
+    / は渡した曲の画面。画面で保存したファイルは /v/<ファイル名（拡張子なし）>/ に、そのファイルの切り替え点・音ハメを
+    選ぶ画面を開く（初めて開いたときに作る）。渡した曲が切った版なら、切り替え点・音ハメの画面だけを開く（削除の編集は
+    しない）。プレビューの版は音が変わったときだけ増やす（同じ音なら前の版を指す）。
     """
     import shutil
     import tempfile
+    from urllib.parse import quote, unquote
     import threading
     import webbrowser
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1374,23 +1415,23 @@ def serve(args):
     print("解析結果を読み込んでいます…", file=sys.stderr)
     data = song_data(song)
     cutter = None if "cut_from" in data else Cutter(song)
-    # 画面ごとの曲・解析・HTML。"" が渡した曲、ほかは保存した版（キーはプレビューの番号）
+    # 画面ごとの曲・解析・HTML。"" が渡した曲、ほかは保存したファイル（キーはファイル名の拡張子なし）
     # 画面の HTML は開くたびに、そのときの音ハメの点を入れて作る（保存した点が読み込み直しで戻らないように）
     views = {"": dict(song=song, data=data, payload=_payload(data, song, "audio/original", server=True))}
     tmp = Path(tempfile.mkdtemp(prefix="song-sections-"))
     previews = {}
+    saved = {}  # 画面で保存したファイル: ファイル名の拡張子なし → パス
     lock = threading.Lock()
     vlock = threading.Lock()
 
     def view_of(key):
         if key in views:
             return views[key]
-        pv = previews.get(key)
-        if not pv or "saved" not in pv:
+        if key not in saved:
             return None
         with vlock:
             if key not in views:
-                dst = pv["saved"]
+                dst = saved[key]
                 print(f"{dst.name} の切り替え点の画面を作っています…", file=sys.stderr)
                 d = song_data(dst)
                 views[key] = dict(song=dst, data=d, payload=_payload(d, dst, "audio/original", server=True))
@@ -1466,7 +1507,7 @@ def serve(args):
             if not path.startswith("/v/"):
                 return views[""], path
             _, _, key, *rest = path.split("/", 3)
-            return view_of(key), "/" + (rest[0] if rest else "")
+            return view_of(unquote(key)), "/" + (rest[0] if rest else "")
 
         def do_GET(self):
             if not self._allowed():
@@ -1527,8 +1568,15 @@ def serve(args):
                         pid = str(len(previews) + 1)
                         wav = tmp / f"{pid}.wav"
                         cutter.write(out, wav)
-                    name = _default_name(song.stem, **settings)
-                    previews[pid] = dict(path=wav, name=name, keep=keep, head_cut=head_cut, settings=settings)
+                        h = _file_hash(wav)
+                        same = next((k for k, p in previews.items() if p["hash"] == h), None)
+                        if same:  # 前の版と同じ音なので、版を増やさずその版を指す
+                            wav.unlink()
+                            self._json(dict(same=same))
+                            return
+                        name = _default_name(song.stem, **settings)
+                        previews[pid] = dict(path=wav, name=name, keep=keep, head_cut=head_cut, settings=settings,
+                                             hash=h)
                     self._json(dict(id=pid, url=f"/preview/{pid}.wav", duration=out.shape[1] / cutter.sr,
                                     joins=joins, kept=keep, peaks=_peaks_of(out.mean(0)[::5]), trimmed=trimmed,
                                     name=name))
@@ -1552,16 +1600,14 @@ def serve(args):
                 elif path == "/api/save":
                     pid = str(body["id"])
                     pv = previews[pid]
-                    name = pv["name"] + ".wav"
-                    outdir.mkdir(parents=True, exist_ok=True)
-                    dst = outdir / name
-                    shutil.copyfile(pv["path"], dst)
-                    # 切り替え点・音ハメを選ぶ画面（/v/<版>/）のために、元の曲のどこを使っているかを残す
+                    # 名前に中身のハッシュを付けるので、同じ音のファイルが既にあれば書かず、上書きもしない
+                    dst, written = _place_by_hash(pv["path"], outdir, pv["name"])
+                    # 切り替え点・音ハメを選ぶ画面（/v/<ファイル名>/）のために、元の曲のどこを使っているかを残す
                     _save_cut_map(dst, song, pv["keep"], pv["head_cut"], pv["settings"])
-                    pv["saved"] = dst
-                    views.pop(pid, None)
-                    print(f"保存: {dst}", file=sys.stderr)
-                    self._json(dict(path=str(dst), beats=f"/v/{pid}/"))
+                    saved[dst.stem] = dst
+                    print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"),
+                          file=sys.stderr)
+                    self._json(dict(path=str(dst), written=written, beats=f"/v/{quote(dst.stem)}/"))
                 else:
                     self._send(404, b"not found", "text/plain")
             except (ValueError, KeyError) as e:
@@ -1610,7 +1656,7 @@ def main():
     c.add_argument("--remove", action="append", default=[], metavar="BAR0-BAR1",
                    help="削除する小節（終わりは含まない）。40.5 のように半端も可（3 拍目の頭）。複数指定可")
     c.add_argument("-o", "--output", help="書き出す先。ディレクトリならその中に既定の名前で（既定: 曲のフォルダの analysis/。"
-                                          "名前は 曲名_削除8-24_40-56 のように設定が分かるもの）")
+                                          "名前は 曲名_削除8-24_40-56_<中身のハッシュ 8 桁> のように設定と中身が分かるもの。同じ中身が既にあれば書かない）")
     c.add_argument("--no-search", dest="search", action="store_false",
                    help="つなぎ位置を前後 1 小節から探さず、指定した小節の頭で切る")
     c.add_argument("--xfade-ms", type=float, default=20, help="伴奏のクロスフェードの長さ（既定 20ms）")
