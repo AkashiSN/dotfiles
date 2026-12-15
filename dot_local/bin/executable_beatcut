@@ -52,7 +52,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "bea
 
 from beatcut.analysis import _default_dir, _picks_path, load, run_into  # noqa: E402
 from beatcut.cutter import Cutter, _mmss, cut_data, default_name, place_by_hash, save_cut, song_data  # noqa: E402
-from beatcut.markers import _cut_points, _markers_edl, _parse_tc, _resolve_markers, _tc  # noqa: E402
+from beatcut.markers import _cut_points, _markers_edl, _parse_tc, _tc, MarkerState, apply_resolve  # noqa: E402
 from beatcut.project import Project, ProjectError  # noqa: E402
 from beatcut.server import serve  # noqa: E402
 
@@ -65,7 +65,12 @@ def beats_cmd(args):
               file=sys.stderr)
     if args.resolve:
         try:
-            r = _resolve_markers(song, data, args.every, args.align, args.lead, args.color)
+            hits = args.every == "hits"
+            p, key = Project.for_input(song)
+            key = key if key in p.state.get("cuts", {}) else ""
+            r = apply_resolve(p, key, song if key else p.song, data, MarkerState(
+                interval="none" if hits else args.every, align=args.align, lead=args.lead,
+                picks=data.get("picks") or [] if hits else []))
         except RuntimeError as e:
             sys.exit(str(e))
         print(f"Resolve のタイムライン「{r['timeline']}」の {r['clips']} クリップに、クリップマーカーを計 {r['markers']} 個打ちました"

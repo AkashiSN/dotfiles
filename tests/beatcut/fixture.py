@@ -69,3 +69,68 @@ def make_project(tmp: Path, seconds=20.0, bpm=120.0) -> Project:
         duration=seconds)
     analysis.write_analysis_json(p, d)
     return p
+
+
+class _FakeClip:
+    def __init__(self, path: Path, fail_add_at):
+        self.path = Path(path)
+        self.markers: dict = {}
+        self._fail = fail_add_at
+
+    def GetMediaPoolItem(self):
+        clip = self
+        return type("MP", (), {"GetClipProperty": lambda s, k: str(clip.path) if k == "File Path" else ""})()
+
+    def GetMarkers(self):
+        return dict(self.markers)
+
+    def AddMarker(self, frame, color, name, note, duration, custom_data=""):
+        if frame in self._fail or frame in self.markers:
+            return False
+        self.markers[frame] = dict(color=color, name=name, note=note, duration=duration, customData=custom_data)
+        return True
+
+    def DeleteMarkerAtFrame(self, frame):
+        return self.markers.pop(frame, None) is not None
+
+
+class FakeResolve:
+    """DaVinciResolveScript の Resolve オブジェクトの最小の偽物（音声トラック 1 本にクリップを並べる）."""
+
+    def __init__(self, clips, fail_add_at=(), fps="24"):
+        self.clips = [_FakeClip(c, set(fail_add_at)) for c in clips]
+        self.markers: dict = {}
+        self.fps = fps
+
+    def clip(self, path):
+        return next(c for c in self.clips if c.path == Path(path))
+
+    def GetProjectManager(self):
+        return self
+
+    def GetCurrentProject(self):
+        return self
+
+    def GetCurrentTimeline(self):
+        return self
+
+    def GetSetting(self, name):
+        return self.fps if name == "timelineFrameRate" else ""
+
+    def GetName(self):
+        return "タイムライン 1"
+
+    def GetStartFrame(self):
+        return 0
+
+    def GetTrackCount(self, kind):
+        return 1 if kind == "audio" else 0
+
+    def GetItemListInTrack(self, kind, idx):
+        return self.clips if kind == "audio" and idx == 1 else []
+
+    def GetMarkers(self):
+        return dict(self.markers)
+
+    def DeleteMarkerAtFrame(self, frame):
+        return self.markers.pop(frame, None) is not None

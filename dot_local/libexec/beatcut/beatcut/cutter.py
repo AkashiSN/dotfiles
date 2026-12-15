@@ -539,29 +539,25 @@ def _bar_at(downbeats, t):
     return int(b) if float(b).is_integer() else b
 
 
-def cut_data(project: Project, key: str) -> dict:
-    """元の曲の解析を、切った版 cuts/<key> の時刻へ移す（曲の解析と同じ形に cut_from を足したもの）.
+def time_map(project: Project, key: str):
+    """切った版 cuts/<key> について（保存情報, 残した区間, 切った版の長さ, 区間の検索, 時刻の写し）を返す.
 
-    小節番号は切った版の頭から数え直す。cut_from には、つなぎ目（切った版の秒）と、元の曲の全体マップ用の
-    orig（長さ・セクション・波形・削った所）と、つなぎ目ごとのラベル用の cut_joins を入れる。
+    残した区間は (元の曲での頭, 終わり, 切った版でのその頭の時刻)。seg_of(t) は元の曲の t を含む区間の
+    (頭, 切った版でのその頭の時刻) で、削った所か切った版の外なら None。m(t) は t を切った版の秒へ写す（同じ条件で None）。
     """
-    import numpy as np
     import soundfile as sf
 
     try:
         info = project.state["cuts"][key]
     except KeyError:
         raise ProjectError(f"{key} はこのプロジェクトに保存した版ではありません") from None
-    cut = project.root / info["file"]
-    src = load(project)
-    dur = sf.info(str(cut)).duration
+    dur = sf.info(str(project.root / info["file"])).duration
     segs, o = [], -info["head_cut"]
     for a, b in info["keep"]:
         segs.append((a, b, o))
         o += b - a
 
     def seg_of(t):
-        """元の曲の t を含む残した区間（頭, 切った版でのその頭の時刻）。削った所か、切った版の外なら None."""
         for a, b, o in segs:
             if a - 1e-6 <= t < b - 1e-6:
                 return (a, o) if -1e-6 <= o + t - a < dur else None
@@ -570,6 +566,21 @@ def cut_data(project: Project, key: str) -> dict:
     def m(t):
         s = seg_of(t)
         return None if s is None else round(max(s[1] + t - s[0], 0.0), 4)
+
+    return info, segs, dur, seg_of, m
+
+
+def cut_data(project: Project, key: str) -> dict:
+    """元の曲の解析を、切った版 cuts/<key> の時刻へ移す（曲の解析と同じ形に cut_from を足したもの）.
+
+    小節番号は切った版の頭から数え直す。cut_from には、つなぎ目（切った版の秒）と、元の曲の全体マップ用の
+    orig（長さ・セクション・波形・削った所）と、つなぎ目ごとのラベル用の cut_joins を入れる。
+    """
+    import numpy as np
+
+    info, segs, dur, seg_of, m = time_map(project, key)
+    cut = project.root / info["file"]
+    src = load(project)
 
     beats, bpos, att = [], [], []
     for t, p, at in zip(src["beats"], src["beat_positions"], src["attacks"]):
