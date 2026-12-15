@@ -30,7 +30,7 @@ from .markers import (INTERVALS, MarkerState, apply_resolve, export, fps_of, loa
                       state_hash, to_frames)
 from .jobs import JobQueue, reap_leftovers
 from .picker import KINDS, NoPicker, PickerBusy, default_picker
-from .project import Project, ProjectError, file_sha1, resolve_input
+from .project import Project, ProjectError, enclosing_project, file_sha1, resolve_input
 from .registry import Registry
 
 # 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/beatcut/page.html に置く。
@@ -39,7 +39,7 @@ PAGE = Path(__file__).resolve().parent.parent / "page.html"
 # 開始画面（最近のプロジェクトの一覧）。データは /api/recent から読む
 START = Path(__file__).resolve().parent.parent / "start.html"
 AUDIO_TYPES = {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}
-API_VERSION = 1
+API_VERSION = 1  # アプリ（app/main.swift の probe）も同じ値を見る
 
 # 解析が済んでいないプロジェクトの画面。__TITLE__ と __DATA__（{"id", "name", "analysis"}）を置き換えて使う。
 # 解析を待っている・解析中なら /api/status を 2 秒ごとに見て、終わったら開き直す
@@ -106,8 +106,9 @@ def tab_url(base: str, key: str) -> str:
 
 
 def _fill(template: str, title: str, data: dict) -> str:
+    """< は \\u003c にして埋め込む（名前の </script> や <!-- が script の要素を壊さない）."""
     return template.replace("__TITLE__", html.escape(title)).replace(
-        "__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
+        "__DATA__", json.dumps(data, ensure_ascii=False).replace("<", "\\u003c"))
 
 
 def _render(payload: dict) -> str:
@@ -749,7 +750,14 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
             except PickerBusy as e:
                 self._json(dict(error=str(e)), 409)
                 return
-            self._json(dict(cancelled=True) if chosen is None else hub.open_input(chosen))
+            if chosen is None:
+                self._json(dict(cancelled=True))
+                return
+            if kind == "project" and enclosing_project(chosen) is None:
+                raise ValueError(f"{chosen.name} はプロジェクト（<曲名>.beatcut のフォルダ）ではありません")
+            if kind == "song" and not chosen.is_file():
+                raise ValueError(f"{chosen.name} は曲のファイルではありません")
+            self._json(hub.open_input(chosen))
 
         def _post_api(self, path, body):
             if path == "/api/pick":
@@ -896,7 +904,9 @@ def _serve(port, project, tab, open_browser, app_mode, sigs):
 
     stop = threading.Event()
     if app_mode:
-        inp = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
+        # sys.stdin とは別のハンドルで読む。読み取りのスレッドが止まったまま終わっても、終わりの片付けが
+        # sys.stdin のバッファに触れて止まらない
+        inp = io.TextIOWrapper(os.fdopen(os.dup(0), "rb"), encoding="utf-8", errors="replace")
         picker = default_picker(True, inp, _protocol_stdout(), on_eof=stop.set)
         open_browser = False
     else:

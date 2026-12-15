@@ -88,6 +88,7 @@ final class StatusProber: NSObject, URLSessionTaskDelegate {
             case .json(let st):
                 if let st = st as? [String: Any], let service = st["service"] {
                     guard service as? String == "beatcut" else { return finish(.other) }
+                    // 1 は beatcut/server.py の API_VERSION と同じ値にする（上げるときは両方を変える）
                     guard (st["api"] as? Int) == 1 else { return finish(.old) }
                     let jobs = st["jobs"] as? [[String: Any]] ?? []
                     let working = jobs.contains { ["queued", "running"].contains($0["status"] as? String ?? "") }

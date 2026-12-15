@@ -207,18 +207,22 @@ class Project:
 
         *.beatcut ならそれを開いて最後に見ていたタブ、*.beatcut/cuts/<x>.wav ならそのプロジェクトのタブ x、
         プロジェクトの中のほかのファイル（曲のコピーなど）ならそのプロジェクトの元の曲、ばらの音声なら隣の
-        <曲名>.beatcut（無ければ作る。あれば曲の中身が同じときだけ開く）。無いパスは何も作らずに断る。
+        <曲名>.beatcut（無ければ作る。あれば曲の中身が同じときだけ開く）。無いパスと、プロジェクトでも
+        その中でもないフォルダは何も作らずに断る。
         """
         path = Path(path).resolve()
         if not path.exists():
             raise ProjectError(f"{path} がありません")
-        if path.suffix == SUFFIX and path.is_dir():
+        up = enclosing_project(path)
+        if up == path:
             p = cls.open(path)
             return p, p.state.get("last_tab", "")
-        for up in path.parents:
-            if up.suffix == SUFFIX and up.is_dir():
-                rel = path.relative_to(up).parts
-                return cls.open(up), (path.stem if len(rel) == 2 and rel[0] == "cuts" else "")
+        if up is not None:
+            rel = path.relative_to(up).parts
+            return cls.open(up), (path.stem if len(rel) == 2 and rel[0] == "cuts" else "")
+        if path.is_dir():
+            raise ProjectError(f"{path.name} はプロジェクト（<曲名>{SUFFIX} のフォルダ）ではありません。"
+                               f"曲のファイルか {SUFFIX} のフォルダを指定してください")
         root = path.parent / f"{path.stem}{SUFFIX}"
         if not (root / "project.json").exists():
             return cls.create(path), ""
@@ -226,6 +230,15 @@ class Project:
         if p.state["song_sha1"] != file_sha1(path):
             raise ProjectError(f"中身の違う {root.name} が既にあります")
         return p, ""
+
+
+def enclosing_project(path: Path) -> Path | None:
+    """path そのものか、path を含む *.beatcut のフォルダ。どちらでもなければ None."""
+    path = Path(path).resolve()
+    for up in (path, *path.parents):
+        if up.suffix == SUFFIX and up.is_dir():
+            return up
+    return None
 
 
 def resolve_input(path: Path) -> tuple[Project, str, bool]:

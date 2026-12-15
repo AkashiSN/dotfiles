@@ -1,13 +1,15 @@
 """解析と分離を作業プロセスで 1 つずつ回す待ち行列.
 
-作業プロセスはそれぞれ新しいプロセスグループで起動し、<workers_dir>/<pgid> に起動の識別とコマンド行を
-JSON で記録する（サーバーが落ちても、次の起動で reap_leftovers が止められるように）。終わったらグループに
-残った子も止め、回収して記録を消す。
-段階は作業プロセスの標準出力の {"stage": キー} の行から拾い、標準エラーは最後の 20 行を持つ。
+作業プロセスはそれぞれ新しいプロセスグループで起動し、<workers_dir>/<pgid> に起動の識別・コマンド行・
+持ち主（待ち行列の OwnerLock の名前）を JSON で記録する（サーバーが落ちても、次の起動で reap_leftovers が
+止められるように）。終わったらグループに残った子も止め、回収して記録を消す。
+段階は作業プロセスの標準出力の {"stage": キー} の行から拾う。標準エラーの行はサーバーの標準エラーへそのまま流し、
+最後の 20 行を持つ。
 """
 from __future__ import annotations
 
 import collections
+import fcntl
 import functools
 import json
 import os
@@ -16,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -91,8 +94,67 @@ def _marker(argv: list[str]) -> str:
     return argv[1] if len(argv) > 1 else argv[0]
 
 
-def write_record(workers_dir: Path, pgid: int, argv: list[str]) -> None:
-    write_json_atomic(Path(workers_dir) / str(pgid), {"boot": _boot_id(), "argv": argv})
+class OwnerLock:
+    """待ち行列（サーバー）が動いている印。<workers_dir>/server-<pid>-<乱数>.lock を LOCK_EX で持ち続ける.
+
+    ロックは見える前に取る（別名で作って取ってから名前を変える）ので、reap_leftovers が取れるロックは
+    持ち主が終わった（落ちた）ものだけ。release でファイルを消してロックを放す。
+    """
+
+    def __init__(self, workers_dir: Path):
+        workers_dir = Path(workers_dir)
+        workers_dir.mkdir(parents=True, exist_ok=True)
+        self.name = f"server-{os.getpid()}-{uuid.uuid4().hex[:8]}.lock"
+        self.path = workers_dir / self.name
+        tmp = workers_dir / (self.name + ".tmp")
+        fd = os.open(tmp, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.replace(tmp, self.path)
+        except BaseException:
+            os.close(fd)
+            tmp.unlink(missing_ok=True)
+            raise
+        self._fd: int | None = fd
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        self.path.unlink(missing_ok=True)
+        os.close(self._fd)
+        self._fd = None
+
+
+def _take_if_free(lock: Path) -> int | None:
+    """持ち主の終わったロックを取って fd を返す。持ち主が動いていれば None。ファイルが無ければ -1."""
+    try:
+        fd = os.open(lock, os.O_RDWR)
+    except FileNotFoundError:
+        return -1
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _owner_running(workers_dir: Path, owner) -> bool:
+    """記録の持ち主のロックを今も誰かが持っているか。持ち主の無い・形の違う記録は False."""
+    if not isinstance(owner, str) or not owner.endswith(".lock") or Path(owner).name != owner:
+        return False
+    fd = _take_if_free(workers_dir / owner)
+    if fd is None:
+        return True
+    if fd >= 0:
+        os.close(fd)
+    return False
+
+
+def write_record(workers_dir: Path, pgid: int, argv: list[str], owner: str | None = None) -> None:
+    write_json_atomic(Path(workers_dir) / str(pgid), {"boot": _boot_id(), "argv": argv, "owner": owner})
 
 
 def _group_commands() -> dict[int, list[str]]:
@@ -107,10 +169,11 @@ def _group_commands() -> dict[int, list[str]]:
 
 
 def reap_leftovers(workers_dir: Path | None = None) -> int:
-    """記録に残った作業プロセスのグループへ SIGKILL を送り、記録を消す。送れた数を返す。
+    """持ち主の終わった記録の作業プロセスのグループへ SIGKILL を送り、記録を消す。送れた数を返す。
 
+    持ち主（OwnerLock）がまだ動いている記録には触らない（別のサーバーが回している作業）。
     同じ起動のうちの記録で、そのグループに作業プロセスのコマンド行が今も居るときだけ送る
-    （PID が使い回された無関係のグループは止めない）。
+    （PID が使い回された無関係のグループは止めない）。持ち主の終わったロックのファイルも消す。
     """
     workers_dir = Path(workers_dir) if workers_dir else workers_default()
     if not workers_dir.is_dir():
@@ -119,11 +182,21 @@ def reap_leftovers(workers_dir: Path | None = None) -> int:
     groups = None
     n = 0
     for f in workers_dir.iterdir():
+        if f.name.endswith(".tmp"):
+            continue  # OwnerLock が作っている途中
+        if f.name.endswith(".lock"):
+            fd = _take_if_free(f)
+            if fd is not None and fd >= 0:
+                f.unlink(missing_ok=True)
+                os.close(fd)
+            continue
         try:
             rec = json.loads(f.read_text(encoding="utf-8"))
+            if _owner_running(workers_dir, rec.get("owner")):
+                continue
             argv = [str(a) for a in rec["argv"]]
             same_boot = boot is not None and rec.get("boot") == boot
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             same_boot = False
         if same_boot and f.name.isdigit() and argv:
             if groups is None:
@@ -146,6 +219,7 @@ class JobQueue:
         self._current: Job | None = None
         self._proc: subprocess.Popen | None = None
         self._stopping = False
+        self._owner = OwnerLock(self.workers_dir)
         self._thread = threading.Thread(target=self._run, name="beatcut-jobs", daemon=True)
         self._thread.start()
 
@@ -192,6 +266,7 @@ class JobQueue:
             if self._current is not None:
                 self._finish(self._current, "failed", STOPPED)
                 self._current = None
+        self._owner.release()
 
     def _kill_group(self, proc: subprocess.Popen, timeout: float) -> None:
         pgid = proc.pid
@@ -235,7 +310,7 @@ class JobQueue:
         self.workers_dir.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True, text=True, encoding="utf-8", errors="replace")
-        write_record(self.workers_dir, proc.pid, cmd)
+        write_record(self.workers_dir, proc.pid, cmd, self._owner.name)
         self._proc = proc
         return proc
 
@@ -252,9 +327,17 @@ class JobQueue:
                     with self._cond:
                         job.stage = msg["stage"]
 
+        def read_errors():
+            for line in proc.stderr:
+                tail.append(line.rstrip("\n"))
+                try:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                except (OSError, ValueError):
+                    pass
+
         readers = [threading.Thread(target=read_stages, daemon=True),
-                   threading.Thread(target=lambda: tail.extend(line.rstrip("\n") for line in proc.stderr),
-                                    daemon=True)]
+                   threading.Thread(target=read_errors, daemon=True)]
         for r in readers:
             r.start()
         rc = proc.wait()

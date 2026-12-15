@@ -96,6 +96,21 @@ def test_for_input_missing_path_creates_nothing(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_for_input_refuses_a_plain_folder(tmp_path):
+    folder = tmp_path / "素材"
+    folder.mkdir()
+    with pytest.raises(ProjectError, match="プロジェクト"):
+        Project.for_input(folder)
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["素材"]
+
+
+def test_for_input_folder_inside_project_opens_it(tmp_path):
+    p = Project.create(_song(tmp_path))
+    (p.root / "cuts").mkdir(exist_ok=True)
+    q, tab = Project.for_input(p.root / "cuts")
+    assert q.root == p.root
+
+
 def _update_many(root, who, n):
     import time
 

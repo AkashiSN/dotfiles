@@ -30,6 +30,11 @@ def _gone(pid):
     return False
 
 
+def _records(workers):
+    """作業プロセスの記録（動いている待ち行列のロックは除く）."""
+    return [f for f in workers.iterdir() if not f.name.endswith(".lock")]
+
+
 @pytest.fixture
 def queues(tmp_path):
     made = []
@@ -76,7 +81,7 @@ def test_runs_one_at_a_time_in_order(queues, tmp_path):
     events = _log(log)
     assert events == [e for r in roots for e in ({"start": str(r), "argv": [str(r)]}, {"end": str(r)})]
     assert not q.busy()
-    assert list((tmp_path / "workers").iterdir()) == []
+    assert _records(tmp_path / "workers") == []
 
 
 def test_submit_dedupes(queues, tmp_path):
@@ -115,6 +120,15 @@ def test_failure_keeps_stderr_tail(queues, tmp_path):
     assert st["error"] == "\n".join(f"行 {i}" for i in range(10, 30))
 
 
+def test_worker_stderr_reaches_server_stderr(queues, tmp_path, capsys):
+    # 作業プロセスの標準エラーは全部サーバーの標準エラー（アプリではログのファイル）へ流す
+    q = queues(lambda kind, root, model: [sys.executable, FAKE, "fail"])
+    job = q.submit("analyze", tmp_path / "a.beatcut")
+    q.wait(job)
+    err = capsys.readouterr().err
+    assert all(f"行 {i}\n" in err for i in range(30))
+
+
 def test_stage_is_reported(queues, tmp_path):
     gate = tmp_path / "gate"
     q = queues(lambda kind, root, model: [sys.executable, FAKE, "gate", str(gate), "features"])
@@ -146,7 +160,7 @@ def test_stop_kills_grandchildren(queues, tmp_path):
     waiting = q.submit("analyze", tmp_path / "b.beatcut")
     assert _until(pidfile.exists)
     grandchild = int(pidfile.read_text())
-    assert len(list((tmp_path / "workers").iterdir())) == 1
+    assert len(_records(tmp_path / "workers")) == 1
     q.stop(timeout=2.0)
     q.wait(job)
     q.wait(waiting)
@@ -196,6 +210,51 @@ def test_reap_leftovers(tmp_path):
     assert reap_leftovers(tmp_path / "none") == 0
 
 
+def test_reap_leftovers_spares_workers_of_a_running_server(tmp_path):
+    workers = tmp_path / "workers"
+    pidfile = tmp_path / "pid"
+    argv = [sys.executable, FAKE, "hang", str(pidfile)]
+    owner = jobs.OwnerLock(workers)  # 動いている別のサーバーの名乗り
+    worker = subprocess.Popen(argv, start_new_session=True)
+    try:
+        assert _until(pidfile.exists)
+        jobs.write_record(workers, worker.pid, argv, owner.name)
+        assert reap_leftovers(workers) == 0
+        time.sleep(0.1)
+        assert worker.poll() is None
+        assert (workers / str(worker.pid)).exists()
+        owner.release()  # そのサーバーが終わった（落ちた）
+        assert reap_leftovers(workers) == 1
+        worker.wait(timeout=5)
+    finally:
+        owner.release()
+        if worker.poll() is None:
+            os.killpg(worker.pid, 9)
+            worker.wait()
+    assert list(workers.iterdir()) == []
+
+
+def test_reap_leftovers_removes_locks_of_ended_servers(tmp_path):
+    workers = tmp_path / "workers"
+    held = jobs.OwnerLock(workers)
+    workers.joinpath("server-1-dead.lock").touch()  # 落ちたサーバーが残した名乗り
+    assert reap_leftovers(workers) == 0
+    assert sorted(f.name for f in workers.iterdir()) == [held.name]
+    held.release()
+    assert list(workers.iterdir()) == []
+
+
+def test_queue_holds_its_owner_lock_until_stopped(tmp_path):
+    workers = tmp_path / "workers"
+    q = JobQueue(command=lambda kind, root, model: ["true"], workers_dir=workers)
+    locks = [f.name for f in workers.iterdir()]
+    assert len(locks) == 1 and locks[0].endswith(".lock")
+    assert reap_leftovers(workers) == 0
+    assert [f.name for f in workers.iterdir()] == locks
+    q.stop(timeout=1.0)
+    assert list(workers.iterdir()) == []
+
+
 def test_reap_leftovers_skips_unrelated_groups(tmp_path):
     workers = tmp_path / "workers"
     decoys = [subprocess.Popen(["sleep", "60"], start_new_session=True) for _ in range(2)]
@@ -224,7 +283,7 @@ def test_worker_leftovers_are_killed_on_exit(queues, tmp_path):
     q.wait(job)
     assert job.status == "done"
     assert _until(lambda: _gone(int(pidfile.read_text())))
-    assert list((tmp_path / "workers").iterdir()) == []
+    assert _records(tmp_path / "workers") == []
 
 
 def test_root_with_newline_and_japanese(queues, tmp_path):

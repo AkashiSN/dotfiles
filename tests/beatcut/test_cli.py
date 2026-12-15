@@ -482,3 +482,72 @@ def test_open_refuses_a_silent_port(m, song, monkeypatch):
     with pytest.raises(SystemExit) as e:
         m.main(["open", str(song), "-p", "8790", "--no-open"])
     assert "応答しません" in str(e.value.code)
+
+
+def test_serve_app_mode_exits_cleanly_on_sigterm(state):
+    # 標準入力を開いたまま（アプリが動いている）で SIGTERM を受けても、終了コード 0 で終わる
+    proc = _spawn_serve(state, "--app", "-p", "0")
+    try:
+        _listening_port(proc)
+        assert select.select([proc.stdout], [], [], 5)[0], "ready の行が出ませんでした"
+        assert json.loads(proc.stdout.readline())["op"] == "ready"
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 0
+        assert "Fatal Python error" not in proc.stderr.read()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_serve_returns_on_sigterm(state, monkeypatch):
+    from beatcut import server
+
+    made = []
+    real = server.make_server
+
+    def make(*a, **k):
+        srv = real(*a, **k)
+        made.append(srv)
+        return srv
+
+    monkeypatch.setattr(server, "make_server", make)
+
+    def kill_when_listening():
+        if _until(lambda: made):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=kill_when_listening, daemon=True).start()
+    server.serve(0, open_browser=False)
+    with pytest.raises(OSError):
+        socket.create_connection(made[0].server_address, timeout=1).close()
+    assert [f for f in (state / "workers").iterdir()] == []
+
+
+def _serve_in_use(*a, **k):
+    import errno
+
+    raise OSError(errno.EADDRINUSE, "Address already in use")
+
+
+def test_open_hands_off_when_a_server_took_the_port_meanwhile(m, song, proj, monkeypatch):
+    # 調べたときは空いていたが、解析している間に beatcut のサーバーがそのポートで動き出した
+    answers = iter([("none", None), ("beatcut", {})])
+    monkeypatch.setattr(m.client, "probe", lambda port: next(answers))
+    monkeypatch.setattr(m, "run_into", lambda p: None)
+    monkeypatch.setattr(m, "serve", _serve_in_use)
+    handed = []
+    monkeypatch.setattr(m, "_hand_off", lambda args: handed.append(args.port))
+    m.main(["open", str(song), "-p", "8790", "--no-open"])
+    assert handed == [8790]
+
+
+def test_open_reports_a_port_taken_by_something_else_meanwhile(m, song, proj, monkeypatch):
+    answers = iter([("none", None), ("other", None)])
+    monkeypatch.setattr(m.client, "probe", lambda port: next(answers))
+    monkeypatch.setattr(m, "run_into", lambda p: None)
+    monkeypatch.setattr(m, "serve", _serve_in_use)
+    monkeypatch.setattr(m, "_hand_off", lambda args: pytest.fail("引き渡した"))
+    with pytest.raises(SystemExit) as e:
+        m.main(["open", str(song), "-p", "8790", "--no-open"])
+    assert "待ち受けられませんでした" in str(e.value.code)

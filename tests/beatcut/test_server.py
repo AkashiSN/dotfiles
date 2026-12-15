@@ -1,5 +1,6 @@
 import json
 import re
+import shutil
 import sys
 import threading
 import time
@@ -797,6 +798,32 @@ def test_rejects_foreign_requests(proj):
         stop(s)
 
 
+def _embedded_data(page):
+    m = re.search(r"const D=(.*?);\n", page)
+    assert m, page[:200]
+    return m.group(1)
+
+
+def test_embedded_data_has_no_raw_lt(proj, tmp_path):
+    # フォルダの名前に <!--<script> があっても、埋め込んだデータの中に < をそのまま出さない
+    odd = "a<!--<script>"
+    ready = Project.open(Path(shutil.copytree(proj.root, tmp_path / f"{odd}.beatcut")))
+    song = tmp_path / "x" / f"{odd}.flac"
+    song.parent.mkdir()
+    shutil.copyfile(proj.song, song)
+    bare = Project.create(song)  # 解析の無いプロジェクト（解析の状態の画面）
+    for p in (ready, bare):
+        s, pid = start_with(p, None)
+        try:
+            code, page = get_code(s, f"/p/{pid}/o/")
+            assert code == 200
+            data = _embedded_data(page)
+            assert "<" not in data
+            assert odd in json.dumps(json.loads(data), ensure_ascii=False)  # 読み戻すと元の名前
+        finally:
+            stop(s)
+
+
 def test_start_page_escapes(srv):
     s, _ = srv
     code, html = get_code(s, "/")
@@ -842,6 +869,31 @@ def test_pick_endpoint_opens_and_cancels(proj):
         assert post(s, "/api/pick", {}, code=400)["error"]
         picker.result = proj.root / "nope"
         assert post(s, "/api/pick", {"kind": "project"}, code=400)["error"]
+    finally:
+        stop(s)
+
+
+def test_pick_refuses_the_wrong_kind_of_path(proj, tmp_path):
+    folder = tmp_path / "素材"
+    folder.mkdir()
+    song = tmp_path / proj.state["song"]
+    shutil.copyfile(proj.song, song)  # 曲はプロジェクトの隣に置く（中身が同じなのでそのプロジェクトを開く）
+    picker = FakePicker(folder)
+    s = start_with_picker(picker)
+    try:
+        before = sorted(tmp_path.iterdir())
+        assert "プロジェクト" in post(s, "/api/pick", {"kind": "project"}, code=400)["error"]
+        assert "曲" in post(s, "/api/pick", {"kind": "song"}, code=400)["error"]
+        picker.result = song
+        assert "プロジェクト" in post(s, "/api/pick", {"kind": "project"}, code=400)["error"]
+        assert sorted(tmp_path.iterdir()) == before  # 何も作らない
+        picker.result = proj.root
+        assert "曲" in post(s, "/api/pick", {"kind": "song"}, code=400)["error"]
+        picker.result = proj.root / "cuts"
+        (proj.root / "cuts").mkdir(exist_ok=True)
+        assert post(s, "/api/pick", {"kind": "project"})["url"].startswith("/p/")
+        picker.result = song
+        assert post(s, "/api/pick", {"kind": "song"})["url"].startswith("/p/")
     finally:
         stop(s)
 

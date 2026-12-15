@@ -45,6 +45,7 @@ beats    映像の切り替え点（拍のマーカーと、画面で選んだ�
 
 import argparse
 import contextlib
+import errno
 import json
 import os
 import shutil
@@ -77,6 +78,7 @@ def open_(args):
     """解析が無ければ解析して、画面（サーバー）を開く.
 
     ポートで beatcut のサーバーが動いていれば新しく起動せず、そのサーバーに開いてもらう（解析もそのサーバーが行う）。
+    解析している間に beatcut のサーバーがそのポートで動き出したときも、待ち受けに失敗したところでそちらへ引き渡す。
     """
     if args.port != 0:
         kind, _ = client.probe(args.port)
@@ -93,7 +95,12 @@ def open_(args):
         run_into(p)
     except (ProjectError, ValueError) as e:
         sys.exit(str(e))
-    _serve(args.port, project=p, tab=tab, open_browser=not args.no_open)
+    try:
+        serve(args.port, project=p, tab=tab, open_browser=not args.no_open)
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE and args.port != 0 and client.probe(args.port)[0] == "beatcut":
+            return _hand_off(args)
+        _cannot_listen(args.port, e)
 
 
 def _hand_off(args):
@@ -111,11 +118,15 @@ def _hand_off(args):
         webbrowser.open(url)
 
 
+def _cannot_listen(port, e):
+    sys.exit(f"ポート {port} で待ち受けられませんでした（{e}）")
+
+
 def _serve(port, **kw):
     try:
         serve(port, **kw)
     except OSError as e:
-        sys.exit(f"ポート {port} で待ち受けられませんでした（{e}）")
+        _cannot_listen(port, e)
 
 
 def serve_cmd(args):
