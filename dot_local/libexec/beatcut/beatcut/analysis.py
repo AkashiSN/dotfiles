@@ -10,10 +10,13 @@ import os
 import sys
 import types
 from pathlib import Path
+from typing import Callable
 
-from .project import Project, ProjectError, project_lock, write_json_atomic
+from .project import Project, ProjectError, analysis_lock, project_lock, write_json_atomic
 
 ANALYSIS_FORMAT = 1
+# 解析の段階。run_into が実行する順（画面の進み具合に使う）
+STAGES = ("stems", "vocals", "features", "view", "structure", "hits")
 # 解析を読めないときの直し方。消すと analyze が途中から作り直す（そろった分離音は残すが、解析と特徴量は計算し直す）
 REBUILD = ("analysis/analysis.json を消してから beatcut analyze で作り直してください"
            "（作り直すと拍やつなぎ目が前と変わり、同じ設定で切っても音が変わることがあります）")
@@ -209,35 +212,66 @@ def _separate(project: Project, model: str) -> None:
         _to_flac(_work(project) / "demix" / model / "track" / f"{n}.wav", stem_path(project, model, n), sr)
 
 
+def _model_rels(project: Project, model: str) -> tuple[list[Path], list[str]]:
+    paths = [stem_path(project, model, n) for n in MODEL_STEMS[model]]
+    return paths, [p.relative_to(project.root).as_posix() for p in paths]
+
+
+def _separate_clean(project: Project, model: str) -> None:
+    import shutil
+
+    try:
+        _separate(project, model)
+    finally:
+        shutil.rmtree(_work(project), ignore_errors=True)
+
+
+def stems_ready(project: Project, model: str) -> bool:
+    """model の分離音が使える状態かを返す。分離はしない.
+
+    凍結済みなら analysis.json の files に全部載っていれば True、一部だけ載っているときは ensure_stems と同じ
+    ProjectError。載っていなければ（まだ記録していない）ファイルがそろっているかを返す。
+    """
+    if not (project.analysis_dir / "analysis.json").exists():
+        return _stems_complete(project, model)
+    listed = {e["path"] for e in load(project)["files"]}
+    _, rels = _model_rels(project, model)
+    if all(r in listed for r in rels):
+        return True
+    if any(r in listed for r in rels):
+        raise missing_part(next(r for r in rels if r not in listed))
+    return _stems_complete(project, model)
+
+
 def ensure_stems(project: Project, model: str) -> None:
     """model の分離音を用意する（htdemucs_6s は使うときに作る）.
 
     解析の後に作った分離音も analysis.json の files に足し、ほかの成果物と同じく凍結する。files に載っている分離音が
     欠けている・大きさが違うときは作り直さず ProjectError（Demucs は毎回結果が違うので、黙って作り直すと前に作った版と
     音が変わる）。files に無く、そろってもいない（まだ作っていない・途中で止まった）ときだけ分離する。
+    分離するときはプロジェクトの解析の鍵を取り、取れたらそろったかを確かめ直す（待つ間にほかが作ったかもしれない）。
     """
-    import shutil
-
     if not (project.analysis_dir / "analysis.json").exists():  # 解析の途中（run_into）から呼ばれたとき
         if not _stems_complete(project, model):
-            try:
-                _separate(project, model)
-            finally:
-                shutil.rmtree(_work(project), ignore_errors=True)
+            with analysis_lock(project.root):
+                if not _stems_complete(project, model):
+                    _separate_clean(project, model)
         return
-    listed = {e["path"] for e in load(project)["files"]}  # 載っている物が欠けていれば load が止める
-    paths = [stem_path(project, model, n) for n in MODEL_STEMS[model]]
-    rels = [p.relative_to(project.root).as_posix() for p in paths]
-    if all(r in listed for r in rels):
+    paths, rels = _model_rels(project, model)
+    if stems_ready(project, model):
+        listed = {e["path"] for e in load(project)["files"]}
+        if all(r in listed for r in rels):
+            return
+        _add_files(project, paths)  # そろっているが記録の前に作った分
         return
-    if any(r in listed for r in rels):
-        raise missing_part(next(r for r in rels if r not in listed))
-    if not _stems_complete(project, model):
-        try:
-            _separate(project, model)
-        finally:
-            shutil.rmtree(_work(project), ignore_errors=True)
-    _add_files(project, paths)
+    with analysis_lock(project.root):
+        if stems_ready(project, model):  # 待つ間にほかが作った
+            listed = {e["path"] for e in load(project)["files"]}
+            if not all(r in listed for r in rels):
+                _add_files(project, paths)
+            return
+        _separate_clean(project, model)
+        _add_files(project, paths)
 
 
 def _add_files(project: Project, paths: list[Path]) -> None:
@@ -339,11 +373,13 @@ def phrase_groups(project: Project, downbeats, section_bars, n_bars_per_phrase=4
     return phrases, vox.tolist()
 
 
-def _compute_analysis_json(project: Project) -> dict:
+def _compute_analysis_json(project: Project, on_stage: Callable[[str], None] | None = None) -> dict:
     """analysis.json の中身（format と files を除く）を計算する."""
     import numpy as np
     import soundfile as sf
 
+    if on_stage:
+        on_stage("structure")
     a1 = _allin1(project)
     db = list(a1["downbeats"])
     dur = sf.info(str(project.song)).duration
@@ -363,6 +399,8 @@ def _compute_analysis_json(project: Project) -> dict:
     sec_bars = [(s["bar0"], s["bar1"]) for s in sections if s["bar1"] > s["bar0"]]
     phrases, vox = phrase_groups(project, db, sec_bars)
     bars = [dict(bar=i, start=db[i], end=db[i + 1], vox=round(vox[i], 3)) for i in range(len(db) - 1)]
+    if on_stage:
+        on_stage("hits")
     return dict(bpm=a1["bpm"], beats=a1["beats"], beat_positions=a1["beat_positions"],
                 attacks=_attacks(project, a1["beats"]), downbeats=db, bars=bars, sections=sections, phrases=phrases,
                 hits=_hits(project, a1), duration=dur)
@@ -653,29 +691,41 @@ def _discard_partial(project: Project) -> None:
                 shutil.rmtree(d) if d.is_dir() else d.unlink()
 
 
-def run_into(project: Project) -> None:
+def run_into(project: Project, on_stage: Callable[[str], None] | None = None) -> None:
     """解析してプロジェクトの analysis/ に置く。そろっている物は作り直さない.
 
-    analysis.json があれば何もしない（成果物が欠けていれば ProjectError）。無ければ途中の物を消し、足りない分離音・
-    特徴量・画面用のデータを作ってから、最後に analysis.json を書く。
+    analysis.json があれば何もしない（成果物が欠けていれば ProjectError）。無ければ解析の鍵を取り、取れたら
+    analysis.json の有無を確かめ直す（待つ間にほかが終えたら読むだけ）。続いて途中の物を消し、足りない分離音・
+    特徴量・画面用のデータを作ってから、最後に analysis.json を書く。段階に入るたびに on_stage(STAGES のキー)。
     """
     import shutil
+
+    def stage(key: str) -> None:
+        if on_stage:
+            on_stage(key)
 
     if (project.analysis_dir / "analysis.json").exists():
         load(project)
         return
-    _discard_partial(project)
-    try:
-        for model in ("htdemucs", "roformer"):
-            if not _stems_complete(project, model):
-                _separate(project, model)
-        if not (project.analysis_dir / "features.npz").exists():
-            compute_features(project)
-        if not (project.analysis_dir / "view.json").exists():
-            write_json_atomic(project.analysis_dir / "view.json", _view(project))
-        write_analysis_json(project, _compute_analysis_json(project))
-    finally:
-        shutil.rmtree(_work(project), ignore_errors=True)
+    with analysis_lock(project.root):
+        if (project.analysis_dir / "analysis.json").exists():
+            load(project)
+            return
+        _discard_partial(project)
+        try:
+            for key, model in (("stems", "htdemucs"), ("vocals", "roformer")):
+                stage(key)
+                if not _stems_complete(project, model):
+                    _separate(project, model)
+            stage("features")
+            if not (project.analysis_dir / "features.npz").exists():
+                compute_features(project)
+            stage("view")
+            if not (project.analysis_dir / "view.json").exists():
+                write_json_atomic(project.analysis_dir / "view.json", _view(project))
+            write_analysis_json(project, _compute_analysis_json(project, on_stage))
+        finally:
+            shutil.rmtree(_work(project), ignore_errors=True)
 
 
 def load(project: Project) -> dict:

@@ -238,3 +238,56 @@ def test_beats_without_view_state_uses_fixed_defaults(m, proj, song):
     m.main(["beats", str(song)])
     name, _ = _csv_rows(proj)
     assert name.endswith("_23.976fps.csv")
+
+
+def test_analyze_progress_prints_json_lines(m, proj, song, capsys):
+    m.main(["analyze", str(song), "--progress"])
+    out = capsys.readouterr().out
+    assert all(isinstance(json.loads(line), dict) for line in out.splitlines())  # 一覧は出さない
+
+
+def test_analyze_progress_emits_stages(m, proj, song, capsys):
+    (proj.analysis_dir / "analysis.json").unlink()
+    from beatcut import analysis
+    orig = analysis._compute_analysis_json
+
+    def fake(p, on_stage=None):
+        on_stage("structure")
+        on_stage("hits")
+        return json.loads((proj.analysis_dir / "saved.json").read_text())
+
+    d = dict(bpm=120.0, beats=[0.0], beat_positions=[1], attacks=[0.0], downbeats=[0.0, 2.0],
+             bars=[dict(bar=0, start=0.0, end=2.0, vox=0.0)], sections=[], phrases=[], hits=[], duration=20.0)
+    (proj.analysis_dir / "saved.json").write_text(json.dumps(d))
+    analysis._compute_analysis_json = fake
+    try:
+        m.main(["analyze", str(song), "--progress"])
+    finally:
+        analysis._compute_analysis_json = orig
+    keys = [json.loads(line)["stage"] for line in capsys.readouterr().out.splitlines()]
+    assert keys == list(analysis.STAGES)
+
+
+def test_analyze_stems_requires_frozen_analysis(m, proj, song):
+    (proj.analysis_dir / "analysis.json").unlink()
+    with pytest.raises(SystemExit) as e:
+        m.main(["analyze", str(song), "--stems", "htdemucs_6s", "--progress"])
+    assert "解析" in str(e.value)
+
+
+def test_analyze_stems_makes_extra_stems(m, proj, song, capsys, monkeypatch):
+    import numpy as np
+    import soundfile as sf
+    from beatcut import analysis
+
+    def sep(p, model):
+        for n in analysis.MODEL_STEMS[model]:
+            out = analysis.stem_path(p, model, n)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(out), np.zeros((100, 2)), 44100, subtype="PCM_16")
+
+    monkeypatch.setattr(analysis, "_separate", sep)
+    m.main(["analyze", str(song), "--stems", "htdemucs_6s", "--progress"])
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines == [{"stage": "stems"}]
+    assert analysis.stems_ready(proj, "htdemucs_6s")

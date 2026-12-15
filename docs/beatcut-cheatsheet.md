@@ -21,6 +21,8 @@ beatcut 曲.beatcut                  # プロジェクトを開く（最後に�
 beatcut 曲.beatcut/cuts/曲_削除8-24_40-56_1a2b3c4d.wav   # 保存した版のタブを開く
 beatcut 曲.flac -p 8770 --no-open   # ポートを変える（既定 8765。0 で空いている所）・ブラウザを開かない
 beatcut analyze 曲.flac             # 解析だけ（凍結済みなら読むだけ）して、セクションとフレーズを一覧する
+beatcut analyze 曲.flac --progress  # 一覧の代わりに、段階（stems / vocals / features / view / structure / hits）を {"stage": キー} の JSON 1 行ずつで出す
+beatcut analyze 曲.flac --stems htdemucs_6s  # 解析済みのプロジェクトに、その分離音だけを足す
 beatcut cut 曲.flac --remove 8-24 --remove 40-56            # → 曲.beatcut/cuts/曲_削除8-24_40-56_<ハッシュ>.wav
 beatcut cut 曲.flac --remove 40.5-56 --mute guitar:40-40.5  # → cuts/曲_削除40.5-56_guitar40-40.5抜き_<ハッシュ>.wav
 beatcut cut 曲.flac --remove 8-16 --no-search               # → cuts/曲_削除8-16_探索なし_<ハッシュ>.wav

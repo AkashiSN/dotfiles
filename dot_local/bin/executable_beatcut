@@ -50,7 +50,7 @@ from pathlib import Path
 # パッケージは bin の隣の libexec/beatcut にある（リポジトリでも ~/.local でも同じ相対位置）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "beatcut"))
 
-from beatcut.analysis import load, run_into  # noqa: E402
+from beatcut.analysis import MODEL_STEMS, ensure_stems, load, run_into, stems_ready  # noqa: E402
 from beatcut.cutter import Cutter, _mmss, cut_data, normalize_remove, save_cut  # noqa: E402
 from beatcut.markers import apply_resolve, export, fps_of, load_state  # noqa: E402
 from beatcut.project import ProjectError, resolve_input  # noqa: E402
@@ -79,13 +79,33 @@ def analyze(args):
     """曲のプロジェクト（<曲名>.beatcut/）を開き（無ければ作り）、解析を analysis/ に置く。そろっていれば計算し直さない.
 
     保存した版を渡したときは、元の曲の解析を版の時刻へ移したものを一覧する。
+    --progress は段階に入るたびに標準出力へ {"stage": キー} を 1 行ずつ書き、一覧は出さない（サーバーの作業プロセス用）。
+    --stems MODEL は解析済みのプロジェクトに、その分離音だけを足す。
     """
+    def emit(key):
+        print(json.dumps({"stage": key}), flush=True)
+
+    on_stage = emit if args.progress else None
+    if args.stems:
+        try:
+            p, _, _ = resolve_input(args.song)
+            if not (p.analysis_dir / "analysis.json").exists():
+                sys.exit("解析がまだ終わっていません。先に beatcut analyze で解析してください")
+            if not stems_ready(p, args.stems):
+                if on_stage:
+                    on_stage("stems")
+                ensure_stems(p, args.stems)
+        except (ProjectError, ValueError) as e:
+            sys.exit(str(e))
+        return
     try:
         p, tab, _ = resolve_input(args.song)
-        run_into(p)
+        run_into(p, on_stage)
         out = _tab_data(p, tab)
     except (ProjectError, ValueError) as e:
         sys.exit(str(e))
+    if args.progress:
+        return
     where = f"{out['cut_from']['song']} の解析を移したもの" if tab else str(p.analysis_dir)
     for s in out["sections"]:
         print(f"[{s['index']:2d}] bar {s['bar0']:3d}-{s['bar1']:3d}  {s['start']:7.2f}-{s['end']:7.2f}s  {s['label']}")
@@ -196,6 +216,9 @@ def main(argv=None):
     o.set_defaults(fn=open_)
     a = sp.add_parser("analyze", help="構成を解析して、セクションとフレーズを一覧する")
     a.add_argument("song", metavar="INPUT", help=inp)
+    a.add_argument("--progress", action="store_true", help="一覧の代わりに、段階を {\"stage\": キー} の JSON 1 行ずつで標準出力へ書く")
+    a.add_argument("--stems", metavar="MODEL", choices=sorted(MODEL_STEMS),
+                   help="解析済みのプロジェクトに、この分離音（htdemucs_6s など）だけを作る")
     a.set_defaults(fn=analyze)
     c = sp.add_parser("cut", help="小節の範囲を削除してつなぎ、プロジェクトの cuts/ に保存する")
     c.add_argument("song", metavar="INPUT", help="曲 / プロジェクト（保存した版は不可。元の曲から切る）")
