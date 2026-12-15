@@ -84,6 +84,8 @@ def open_(args):
             return _hand_off(args)
         if kind == "old":
             sys.exit(f"ポート {args.port} で古い beatcut のサーバーが動いています。止めてからもう一度開いてください")
+        if kind == "busy":
+            sys.exit(f"ポート {args.port} のサーバーが応答しません。止まっていないか確かめてから、もう一度開いてください")
         if kind == "other":
             sys.exit(f"ポート {args.port} は beatcut ではないものが使っています。-p で別のポートを指定してください")
     try:

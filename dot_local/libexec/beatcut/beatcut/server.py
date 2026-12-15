@@ -867,7 +867,10 @@ def serve_until_stopped(srv: ThreadingHTTPServer, stop: threading.Event,
 
 
 def _protocol_stdout() -> TextIO:
-    """標準出力をアプリとのやり取りだけに使う。fd 1 を標準エラーへ向け、元の標準出力は返すハンドルだけが持つ."""
+    """標準出力をアプリとのやり取りだけに使う。fd 1 を標準エラーへ向け、元の標準出力は返すハンドルだけが持つ.
+
+    fd 1 は戻さない（プロセスが終わるまで標準エラーを向いたまま）。serve --app で起動した、そのためだけのプロセスで使う。
+    """
     sys.stdout.flush()
     out = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
     os.dup2(2, 1)
@@ -908,13 +911,18 @@ def _serve(port, project, tab, open_browser, app_mode, sigs):
     except BaseException:
         queue.stop()
         raise
-    origin = f"http://127.0.0.1:{srv.server_address[1]}"
-    how = "" if app_mode else "（Ctrl-C で終了）"
-    print(f"beatcut: {origin}/ で待ち受けています{how}", file=sys.stderr, flush=True)
-    url = f"{origin}/"
-    if project is not None:
-        url = origin + hub.open(project, tab)
-        print(f"→ {url}（プロジェクト {project.root}）", file=sys.stderr, flush=True)
-    if open_browser:
-        webbrowser.open(url)
+    try:
+        origin = f"http://127.0.0.1:{srv.server_address[1]}"
+        how = "" if app_mode else "（Ctrl-C で終了）"
+        print(f"beatcut: {origin}/ で待ち受けています{how}", file=sys.stderr, flush=True)
+        url = f"{origin}/"
+        if project is not None:
+            url = origin + hub.open(project, tab)
+            print(f"→ {url}（プロジェクト {project.root}）", file=sys.stderr, flush=True)
+        if open_browser:
+            webbrowser.open(url)
+    except BaseException:
+        srv.server_close()
+        queue.stop()
+        raise
     serve_until_stopped(srv, stop, sigs)

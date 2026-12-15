@@ -98,3 +98,10 @@ def test_open_remote_error_text(servers):
     port = servers(make_server(0, Hub(Registry())))
     with pytest.raises(RuntimeError, match="ありません"):
         open_remote(port, "nope", "")
+
+
+def test_probe_silent_server_is_busy():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()  # 繋がるが、受け取った要求に答えない
+        assert probe(s.getsockname()[1], timeout=0.3) == ("busy", None)

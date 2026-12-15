@@ -32,6 +32,15 @@ def m():
     return _entry()
 
 
+@pytest.fixture(autouse=True)
+def no_real_default_port(monkeypatch):
+    """既定のポート 8765 は見に行かない（手元で動いているサーバーにテストが左右されない）."""
+    from beatcut import client
+
+    real = client.probe
+    monkeypatch.setattr(client, "probe", lambda port, *a, **k: ("none", None) if port == 8765 else real(port, *a, **k))
+
+
 @pytest.fixture
 def proj(tmp_path):
     return fixture.make_project(tmp_path / "w", seconds=40.0)
@@ -189,6 +198,7 @@ def _unrecorded(proj):
 
 @pytest.mark.parametrize("cmd", [["analyze"], ["open", "--no-open"], ["beats"], ["cut", "--remove", "4-8"]])
 def test_unrecorded_version_is_refused(m, proj, monkeypatch, cmd):
+    monkeypatch.setattr(m.client, "probe", lambda port: ("none", None))
     monkeypatch.setattr(m, "serve", lambda *a, **k: pytest.fail("served"))
     f = _unrecorded(proj)
     with pytest.raises(SystemExit) as e:
@@ -459,3 +469,11 @@ def test_serve_sigterm_stops_workers(state, tmp_path):
     assert list(workers.iterdir()) == []
     with pytest.raises(OSError):
         socket.create_connection(srv.server_address, timeout=1).close()
+
+
+def test_open_refuses_a_silent_port(m, song, monkeypatch):
+    monkeypatch.setattr(m, "serve", lambda *a, **k: pytest.fail("新しいサーバーを起こした"))
+    monkeypatch.setattr(m.client, "probe", lambda port: ("busy", None))
+    with pytest.raises(SystemExit) as e:
+        m.main(["open", str(song), "-p", "8790", "--no-open"])
+    assert "応答しません" in str(e.value.code)

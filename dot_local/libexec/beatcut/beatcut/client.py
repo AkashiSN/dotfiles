@@ -15,6 +15,10 @@ class _Unreachable(Exception):
     """繋がらない（誰も待ち受けていない・時間切れ）."""
 
 
+class _Silent(Exception):
+    """繋がったが、時間内に答えない."""
+
+
 def _request(port: int, method: str, path: str, body: dict | None = None,
              timeout: float = 1.0) -> tuple[int, bytes]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -36,9 +40,11 @@ def _request(port: int, method: str, path: str, body: dict | None = None,
 
 
 def _get_json(port: int, path: str, timeout: float):
-    """200 で JSON が返れば中身、そうでなければ None。繋がらなければ _Unreachable."""
+    """200 で JSON が返れば中身、そうでなければ None。繋がらなければ _Unreachable、答えなければ _Silent."""
     try:
         status, data = _request(port, "GET", path, timeout=timeout)
+    except TimeoutError:
+        raise _Silent from None
     except (OSError, http.client.HTTPException):
         return None
     if status != 200:
@@ -53,7 +59,8 @@ def probe(port: int, timeout: float = 1.0) -> tuple[str, dict | None]:
     """port で動いているものを見分ける.
 
     "beatcut"（名乗りが合う。名乗りも返す）/ "old"（beatcut だが api の版が違う、または /api/status の無い
-    1 つのプロジェクトだけを開くサーバー）/ "other"（答えるが beatcut ではない）/ "none"（繋がらない）。
+    1 つのプロジェクトだけを開くサーバー）/ "other"（答えるが beatcut ではない）/ "busy"（繋がるが時間内に
+    答えない）/ "none"（繋がらない）。
     """
     try:
         st = _get_json(port, "/api/status", timeout)
@@ -64,6 +71,8 @@ def probe(port: int, timeout: float = 1.0) -> tuple[str, dict | None]:
         project = _get_json(port, "/api/project", timeout)
     except _Unreachable:
         return "none", None
+    except _Silent:
+        return "busy", None
     if isinstance(project, dict) and "tabs" in project:
         return "old", None
     return "other", None
