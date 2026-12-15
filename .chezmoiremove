@@ -10,3 +10,4 @@
 # beatcut に置き換えたコマンド・画面・スキル。
 .local/bin/song-sections
 .local/libexec/song-sections
+.claude/skills/song-sections
