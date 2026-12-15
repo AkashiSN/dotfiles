@@ -14,6 +14,41 @@ from .project import Project, ProjectError, file_sha1, write_json_atomic
 
 
 # --------------------------------------------------------------------------------------
+# 24bit の書き出し
+# --------------------------------------------------------------------------------------
+# 版の音（previews/ の FLAC と cuts/ の WAV）は、ここで一度だけ 24bit の整数に丸めてから書く。libsndfile に
+# 浮動小数のまま渡すと FLAC と WAV で丸め方が違い、同じ音でも経路によってバイト列（と名前のハッシュ）が変わる。
+PCM24_SCALE = 2 ** 23
+
+
+def to_pcm24(out):
+    """(ch, n) の浮動小数を (n, ch) の int32（24bit の値。-2^23〜2^23-1、偶数への丸め）にする."""
+    import numpy as np
+
+    q = np.rint(np.asarray(out, dtype=np.float64) * PCM24_SCALE)
+    return np.clip(q, -PCM24_SCALE, PCM24_SCALE - 1).astype(np.int32).T
+
+
+def _write_int24(q, dst: Path, sr: int) -> None:
+    """24bit の値の int32 を、そのまま 24bit の WAV / FLAC に書く（上位 24bit に詰めて渡すので丸めが入らない）."""
+    import soundfile as sf
+
+    sf.write(str(dst), q << 8, sr, subtype="PCM_24", format="FLAC" if dst.suffix.lower() == ".flac" else "WAV")
+
+
+def write_pcm24(out, dst: Path, sr: int) -> None:
+    _write_int24(to_pcm24(out), Path(dst), sr)
+
+
+def flac_to_wav(src: Path, dst: Path) -> None:
+    """24bit の FLAC を、整数のまま同じ値の 24bit WAV にする."""
+    import soundfile as sf
+
+    x, sr = sf.read(str(src), dtype="int32", always_2d=True)
+    _write_int24(x >> 8, Path(dst), sr)
+
+
+# --------------------------------------------------------------------------------------
 # cut
 # --------------------------------------------------------------------------------------
 def _parse_ranges(specs):
@@ -461,9 +496,14 @@ class Cutter:
         return out, joins, keep
 
     def write(self, out, dst: Path):
+        """WAV / FLAC は write_pcm24 で書く（どちらも同じ 24bit の値になる）。ほかの形式は soundfile の既定で."""
         import soundfile as sf
 
-        sf.write(str(dst), out.T, self.sr, subtype="PCM_24" if dst.suffix.lower() in (".wav", ".flac") else None)
+        dst = Path(dst)
+        if dst.suffix.lower() in (".wav", ".flac"):
+            write_pcm24(out, dst, self.sr)
+        else:
+            sf.write(str(dst), out.T, self.sr)
 
 
 def default_name(stem, remove, mute=(), search=True, trim=True, xfade_ms=20.0):

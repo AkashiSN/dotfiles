@@ -18,7 +18,7 @@ from urllib.parse import quote, unquote
 
 from . import analysis
 from .analysis import _peaks_of
-from .cutter import Cutter, cut_data, default_name, save_cut
+from .cutter import Cutter, cut_data, default_name, flac_to_wav, save_cut
 from .markers import (INTERVALS, MarkerState, apply_resolve, export, load_state, merged, save_state, state_hash,
                       to_frames)
 from .project import Project, ProjectError, file_sha1
@@ -195,16 +195,13 @@ class App:
         return p
 
     def save_preview(self, pid: str) -> dict:
-        import soundfile as sf
-
         p = self.preview(pid)
         src = self.project.previews_dir / f"{pid}.flac"
         if not src.is_file():
             raise ProjectError(f"版 {pid} の音声がありません: previews/{pid}.flac")
         with tempfile.TemporaryDirectory() as td:
             wav = Path(td) / "cut.wav"
-            x, sr = sf.read(str(src), always_2d=True)
-            sf.write(str(wav), x, sr, subtype="PCM_24")
+            flac_to_wav(src, wav)  # 整数のまま移す（浮動小数を通すと丸めで CLI の cut とバイト列が変わる）
             dst, written = save_cut(self.project, wav, p["settings"], p["keep"], p["head_cut"], p["joins"])
         print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"), file=sys.stderr)
         return dict(path=str(dst), written=written, tab=tab_url(dst.stem))
