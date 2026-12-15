@@ -175,19 +175,56 @@ def test_stop_kills_after_timeout(queues, tmp_path):
 
 def test_reap_leftovers(tmp_path):
     workers = tmp_path / "workers"
-    workers.mkdir()
-    proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
-    (workers / str(proc.pid)).touch()
-    (workers / "999999").touch()
+    pidfile = tmp_path / "pid"
+    argv = [sys.executable, FAKE, "hang", str(pidfile)]
+    worker = subprocess.Popen(argv, start_new_session=True)
+    gone = subprocess.Popen(["true"])
+    gone.wait()
     try:
+        assert _until(pidfile.exists)
+        grandchild = int(pidfile.read_text())
+        jobs.write_record(workers, worker.pid, argv)
+        jobs.write_record(workers, gone.pid, argv)
         assert reap_leftovers(workers) == 1
-        proc.wait(timeout=5)
+        worker.wait(timeout=5)
+        assert _until(lambda: _gone(grandchild))
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        if worker.poll() is None:
+            os.killpg(worker.pid, 9)
+            worker.wait()
     assert list(workers.iterdir()) == []
     assert reap_leftovers(tmp_path / "none") == 0
+
+
+def test_reap_leftovers_skips_unrelated_groups(tmp_path):
+    workers = tmp_path / "workers"
+    decoys = [subprocess.Popen(["sleep", "60"], start_new_session=True) for _ in range(2)]
+    try:
+        argv = [sys.executable, FAKE, "hang", "x"]
+        # 別の起動のときの記録
+        workers.mkdir()
+        (workers / str(decoys[0].pid)).write_text(json.dumps({"boot": "other", "argv": ["sleep", "60"]}))
+        # グループはあるが、作業プロセスのコマンド行ではない
+        jobs.write_record(workers, decoys[1].pid, argv)
+        (workers / "12345").write_text("壊れた記録")
+        assert reap_leftovers(workers) == 0
+        assert list(workers.iterdir()) == []
+        time.sleep(0.1)
+        assert [d.poll() for d in decoys] == [None, None]
+    finally:
+        for d in decoys:
+            d.kill()
+            d.wait()
+
+
+def test_worker_leftovers_are_killed_on_exit(queues, tmp_path):
+    pidfile = tmp_path / "pid"
+    q = queues(lambda kind, root, model: [sys.executable, FAKE, "orphan", str(pidfile)])
+    job = q.submit("analyze", tmp_path / "a.beatcut")
+    q.wait(job)
+    assert job.status == "done"
+    assert _until(lambda: _gone(int(pidfile.read_text())))
+    assert list((tmp_path / "workers").iterdir()) == []
 
 
 def test_root_with_newline_and_japanese(queues, tmp_path):

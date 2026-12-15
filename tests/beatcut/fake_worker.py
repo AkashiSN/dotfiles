@@ -4,6 +4,7 @@ stages <log> <root> [引数...]  ログに開始と終了を書き、その間�
 fail                          標準エラーへ 30 行書いて、終了コード 3 で終わる
 gate <gate> <stage>           段階を 1 つ出し、<gate> のファイルができるまで待って終わる
 hang <pidfile>                孫の sleep 60 を起こし、その PID を <pidfile> に書いて待つ
+orphan <pidfile>              孫の sleep 60 を起こし、その PID を <pidfile> に書いて、待たずに終わる
 stubborn <pidfile>            SIGTERM を無視し、自分の PID を <pidfile> に書いて待つ
 """
 import json
@@ -45,6 +46,11 @@ elif mode == "stubborn":
         f.write(str(os.getpid()))
     os.replace(args[0] + ".tmp", args[0])
     time.sleep(60)
+elif mode == "orphan":
+    child = subprocess.Popen(["sleep", "60"])
+    with open(args[0] + ".tmp", "w") as f:
+        f.write(str(child.pid))
+    os.replace(args[0] + ".tmp", args[0])
 elif mode == "hang":
     child = subprocess.Popen(["sleep", "60"])
     with open(args[0] + ".tmp", "w") as f:

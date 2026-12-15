@@ -1,12 +1,14 @@
 """解析と分離を作業プロセスで 1 つずつ回す待ち行列.
 
-作業プロセスはそれぞれ新しいプロセスグループで起動し、その pgid を <workers_dir>/<pgid> に記録する
-（サーバーが落ちても、次の起動で reap_leftovers が止められるように）。終わって回収したら記録を消す。
+作業プロセスはそれぞれ新しいプロセスグループで起動し、<workers_dir>/<pgid> に起動の識別とコマンド行を
+JSON で記録する（サーバーが落ちても、次の起動で reap_leftovers が止められるように）。終わったらグループに
+残った子も止め、回収して記録を消す。
 段階は作業プロセスの標準出力の {"stage": キー} の行から拾い、標準エラーは最後の 20 行を持つ。
 """
 from __future__ import annotations
 
 import collections
+import functools
 import json
 import os
 import signal
@@ -18,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from .analysis import STAGES
+from .project import write_json_atomic
 from .registry import state_dir
 
 KINDS = ("analyze", "stems")
@@ -66,15 +69,68 @@ def _signal_group(pgid: int, sig: int) -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _boot_id() -> str | None:
+    """起動ごとに変わる値（起動した時刻）。取れなければ None。"""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
+                                 timeout=5).stdout
+            return out.split("}")[0].strip(" {") or None
+        with open("/proc/stat", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return line.split()[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _marker(argv: list[str]) -> str:
+    """作業プロセスのコマンド行に必ず含まれる文字列（起動したスクリプトのパス）。"""
+    return argv[1] if len(argv) > 1 else argv[0]
+
+
+def write_record(workers_dir: Path, pgid: int, argv: list[str]) -> None:
+    write_json_atomic(Path(workers_dir) / str(pgid), {"boot": _boot_id(), "argv": argv})
+
+
+def _group_commands() -> dict[int, list[str]]:
+    out = subprocess.run(["ps", "-A", "-ww", "-o", "pgid=,command="], capture_output=True, text=True,
+                         errors="replace", timeout=10).stdout
+    groups: dict[int, list[str]] = {}
+    for line in out.splitlines():
+        head, _, command = line.strip().partition(" ")
+        if head.isdigit():
+            groups.setdefault(int(head), []).append(command)
+    return groups
+
+
 def reap_leftovers(workers_dir: Path | None = None) -> int:
-    """記録に残ったプロセスグループへ SIGKILL を送り、記録を消す。送れた数を返す。"""
+    """記録に残った作業プロセスのグループへ SIGKILL を送り、記録を消す。送れた数を返す。
+
+    同じ起動のうちの記録で、そのグループに作業プロセスのコマンド行が今も居るときだけ送る
+    （PID が使い回された無関係のグループは止めない）。
+    """
     workers_dir = Path(workers_dir) if workers_dir else workers_default()
     if not workers_dir.is_dir():
         return 0
+    boot = _boot_id()
+    groups = None
     n = 0
     for f in workers_dir.iterdir():
-        if f.name.isdigit() and _signal_group(int(f.name), signal.SIGKILL):
-            n += 1
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            argv = [str(a) for a in rec["argv"]]
+            same_boot = boot is not None and rec.get("boot") == boot
+        except (OSError, ValueError, KeyError, TypeError):
+            same_boot = False
+        if same_boot and f.name.isdigit() and argv:
+            if groups is None:
+                groups = _group_commands()
+            marker = _marker(argv)
+            if any(marker in c for c in groups.get(int(f.name), ())) and _signal_group(int(f.name), signal.SIGKILL):
+                n += 1
         f.unlink(missing_ok=True)
     return n
 
@@ -179,31 +235,44 @@ class JobQueue:
         self.workers_dir.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True, text=True, encoding="utf-8", errors="replace")
-        (self.workers_dir / str(proc.pid)).touch()
+        write_record(self.workers_dir, proc.pid, cmd)
         self._proc = proc
         return proc
 
     def _watch(self, job: Job, proc: subprocess.Popen) -> None:
         tail: collections.deque[str] = collections.deque(maxlen=ERROR_LINES)
-        reader = threading.Thread(target=lambda: tail.extend(line.rstrip("\n") for line in proc.stderr),
-                                  daemon=True)
-        reader.start()
-        for line in proc.stdout:
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(msg, dict) and msg.get("stage") in STAGES:
-                with self._cond:
-                    job.stage = msg["stage"]
+
+        def read_stages():
+            for line in proc.stdout:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("stage") in STAGES:
+                    with self._cond:
+                        job.stage = msg["stage"]
+
+        readers = [threading.Thread(target=read_stages, daemon=True),
+                   threading.Thread(target=lambda: tail.extend(line.rstrip("\n") for line in proc.stderr),
+                                    daemon=True)]
+        for r in readers:
+            r.start()
         rc = proc.wait()
-        reader.join()
+        with self._cond:
+            stopping = self._stopping
+        if not stopping:
+            # 親が先に落ちても、グループに残った子（demucs など）を残さない
+            _signal_group(proc.pid, signal.SIGKILL)
+            (self.workers_dir / str(proc.pid)).unlink(missing_ok=True)
+        for r in readers:
+            r.join()
         with self._cond:
             self._proc = None
             self._current = None
-            if self._stopping:
+            if rc == 0:
+                self._finish(job, "done", None)
+            elif stopping:
                 self._finish(job, "failed", STOPPED)
             else:
-                (self.workers_dir / str(proc.pid)).unlink(missing_ok=True)
-                self._finish(job, "done" if rc == 0 else "failed", "\n".join(tail) if rc else None)
+                self._finish(job, "failed", "\n".join(tail))
             self._cond.notify_all()
