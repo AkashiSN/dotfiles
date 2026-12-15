@@ -340,3 +340,15 @@ def test_stems_ready_never_separates(tmp_path, monkeypatch):
     analysis.stem_path(p, "htdemucs_6s", "piano").unlink()
     with pytest.raises(ProjectError, match="欠けています"):
         analysis.stems_ready(p, "htdemucs_6s")
+
+
+def test_stems_ready_partial_listing_is_project_error(tmp_path):
+    p = fixture.make_project(tmp_path)
+    _fake_separate([])(p, "htdemucs_6s")  # ファイルは全部ある
+    a = p.analysis_dir / "analysis.json"
+    d = json.loads(a.read_text())
+    piano = analysis.stem_path(p, "htdemucs_6s", "piano")
+    d["files"].append(dict(path=piano.relative_to(p.root).as_posix(), size=piano.stat().st_size))
+    a.write_text(json.dumps(d))
+    with pytest.raises(ProjectError, match="欠けています"):
+        analysis.stems_ready(p, "htdemucs_6s")

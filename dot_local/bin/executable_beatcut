@@ -41,7 +41,9 @@ beats    映像の切り替え点（拍のマーカーと、画面で選んだ�
 """
 
 import argparse
+import contextlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -75,17 +77,39 @@ def open_(args):
     serve(p, tab, args.port, not args.no_open)
 
 
+@contextlib.contextmanager
+def _json_stdout():
+    """標準出力を JSON の行だけにする。子プロセス（Demucs など）や読み込んだライブラリの出力は標準エラーへ回す.
+
+    fd 1 を標準エラーへ向け、元の標準出力は自分だけが持つハンドルで返す。抜けるときに fd 1 を戻す。
+    """
+    sys.stdout.flush()
+    saved = os.dup(1)
+    out = os.fdopen(os.dup(saved), "w", buffering=1)
+    os.dup2(2, 1)
+    try:
+        yield out
+    finally:
+        sys.stdout.flush()
+        os.dup2(saved, 1)
+        os.close(saved)
+        out.close()
+
+
 def analyze(args):
+    if args.progress:
+        with _json_stdout() as out:
+            return _analyze(args, lambda key: print(json.dumps({"stage": key}), file=out, flush=True))
+    return _analyze(args, None)
+
+
+def _analyze(args, on_stage):
     """曲のプロジェクト（<曲名>.beatcut/）を開き（無ければ作り）、解析を analysis/ に置く。そろっていれば計算し直さない.
 
     保存した版を渡したときは、元の曲の解析を版の時刻へ移したものを一覧する。
     --progress は段階に入るたびに標準出力へ {"stage": キー} を 1 行ずつ書き、一覧は出さない（サーバーの作業プロセス用）。
     --stems MODEL は解析済みのプロジェクトに、その分離音だけを足す。
     """
-    def emit(key):
-        print(json.dumps({"stage": key}), flush=True)
-
-    on_stage = emit if args.progress else None
     if args.stems:
         try:
             p, _, _ = resolve_input(args.song)

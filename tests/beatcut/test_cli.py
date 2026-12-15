@@ -240,32 +240,65 @@ def test_beats_without_view_state_uses_fixed_defaults(m, proj, song):
     assert name.endswith("_23.976fps.csv")
 
 
-def test_analyze_progress_prints_json_lines(m, proj, song, capsys):
+def test_analyze_progress_prints_json_lines(m, proj, song, capfd):
     m.main(["analyze", str(song), "--progress"])
-    out = capsys.readouterr().out
+    out = capfd.readouterr().out
     assert all(isinstance(json.loads(line), dict) for line in out.splitlines())  # 一覧は出さない
 
 
-def test_analyze_progress_emits_stages(m, proj, song, capsys):
-    (proj.analysis_dir / "analysis.json").unlink()
+def test_analyze_progress_emits_stages(m, proj, song, capfd, monkeypatch):
     from beatcut import analysis
-    orig = analysis._compute_analysis_json
+
+    (proj.analysis_dir / "analysis.json").unlink()
+    d = dict(bpm=120.0, beats=[0.0], beat_positions=[1], attacks=[0.0], downbeats=[0.0, 2.0],
+             bars=[dict(bar=0, start=0.0, end=2.0, vox=0.0)], sections=[], phrases=[], hits=[], duration=20.0)
 
     def fake(p, on_stage=None):
         on_stage("structure")
         on_stage("hits")
-        return json.loads((proj.analysis_dir / "saved.json").read_text())
+        return d
 
-    d = dict(bpm=120.0, beats=[0.0], beat_positions=[1], attacks=[0.0], downbeats=[0.0, 2.0],
-             bars=[dict(bar=0, start=0.0, end=2.0, vox=0.0)], sections=[], phrases=[], hits=[], duration=20.0)
-    (proj.analysis_dir / "saved.json").write_text(json.dumps(d))
-    analysis._compute_analysis_json = fake
-    try:
-        m.main(["analyze", str(song), "--progress"])
-    finally:
-        analysis._compute_analysis_json = orig
-    keys = [json.loads(line)["stage"] for line in capsys.readouterr().out.splitlines()]
+    monkeypatch.setattr(analysis, "_compute_analysis_json", fake)
+    m.main(["analyze", str(song), "--progress"])
+    keys = [json.loads(line)["stage"] for line in capfd.readouterr().out.splitlines()]
     assert keys == list(analysis.STAGES)
+
+
+def test_analyze_progress_stdout_is_json_only_despite_noisy_children(proj, song, tmp_path):
+    import subprocess
+    import sys
+
+    (proj.analysis_dir / "analysis.json").unlink()
+    driver = tmp_path / "driver.py"
+    driver.write_text(f"""
+import importlib.machinery, importlib.util, subprocess, sys
+sys.path.insert(0, {str(ENTRY.parent.parent / "libexec" / "beatcut")!r})
+from beatcut import analysis
+def sep(project, model):
+    print("noise from python")
+    subprocess.run([sys.executable, "-c", "print('noise from child')"], check=True)
+    import numpy as np, soundfile as sf
+    for n in analysis.MODEL_STEMS[model]:
+        out = analysis.stem_path(project, model, n)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out), np.zeros((100, 2)), 44100, subtype="PCM_16")
+analysis._separate = sep
+analysis._compute_analysis_json = lambda p, on_stage=None: (on_stage("structure"), on_stage("hits"), {{
+    "bpm": 120.0, "beats": [0.0], "beat_positions": [1], "attacks": [0.0], "downbeats": [0.0, 2.0],
+    "bars": [dict(bar=0, start=0.0, end=2.0, vox=0.0)], "sections": [], "phrases": [], "hits": [], "duration": 20.0}})[2]
+loader = importlib.machinery.SourceFileLoader("e", {str(ENTRY)!r})
+spec = importlib.util.spec_from_loader("e", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+m.main(["analyze", {str(song)!r}, "--progress"])
+""")
+    from beatcut import analysis
+    analysis.stem_path(proj, "htdemucs", "bass").unlink()  # 分離が走る状態
+    r = subprocess.run([sys.executable, str(driver)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    assert lines and all("stage" in json.loads(line) for line in lines)
+    assert "noise from child" in r.stderr and "noise from python" in r.stderr
 
 
 def test_analyze_stems_requires_frozen_analysis(m, proj, song):
@@ -275,7 +308,7 @@ def test_analyze_stems_requires_frozen_analysis(m, proj, song):
     assert "解析" in str(e.value)
 
 
-def test_analyze_stems_makes_extra_stems(m, proj, song, capsys, monkeypatch):
+def test_analyze_stems_makes_extra_stems(m, proj, song, capfd, monkeypatch):
     import numpy as np
     import soundfile as sf
     from beatcut import analysis
@@ -288,6 +321,6 @@ def test_analyze_stems_makes_extra_stems(m, proj, song, capsys, monkeypatch):
 
     monkeypatch.setattr(analysis, "_separate", sep)
     m.main(["analyze", str(song), "--stems", "htdemucs_6s", "--progress"])
-    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    lines = [json.loads(line) for line in capfd.readouterr().out.splitlines()]
     assert lines == [{"stage": "stems"}]
     assert analysis.stems_ready(proj, "htdemucs_6s")
