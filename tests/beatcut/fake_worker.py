@@ -1,6 +1,7 @@
 """テスト用の偽の作業プロセス。最初の引数で振る舞いを選ぶ.
 
 stages <log> <root> [引数...]  ログに開始と終了を書き、その間に段階を 2 つ出して終わる
+sixstems <root>               <root>/analysis/stems/htdemucs_6s に htdemucs の分離音を写し、guitar と piano を無音で足して終わる
 fail                          標準エラーへ 30 行書いて、終了コード 3 で終わる
 gate <gate> <stage>           段階を 1 つ出し、<gate> のファイルができるまで待って終わる
 hang <pidfile>                孫の sleep 60 を起こし、その PID を <pidfile> に書いて待つ
@@ -32,6 +33,20 @@ if mode == "stages":
         time.sleep(0.05)
     with open(log, "a", encoding="utf-8") as f:
         f.write(json.dumps({"end": root}, ensure_ascii=False) + "\n")
+elif mode == "sixstems":
+    import shutil
+
+    import soundfile as sf
+
+    src = os.path.join(args[0], "analysis", "stems", "htdemucs")
+    dst = os.path.join(args[0], "analysis", "stems", "htdemucs_6s")
+    os.makedirs(dst, exist_ok=True)
+    for name in os.listdir(src):
+        shutil.copy(os.path.join(src, name), os.path.join(dst, name))
+    for name in ("guitar", "piano"):
+        data, sr = sf.read(os.path.join(src, "other.flac"))
+        sf.write(os.path.join(dst, f"{name}.flac"), data * 0, sr, subtype="PCM_16")
+    stage("stems")
 elif mode == "fail":
     for i in range(30):
         print(f"行 {i}", file=sys.stderr)

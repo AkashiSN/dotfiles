@@ -564,6 +564,8 @@ class CountingQueue(JobQueue):
     def _command(self, kind, root, model):
         if self.mode["cmd"] == "gate":
             return [sys.executable, FAKE, "gate", str(self.gate), "structure"]
+        if self.mode["cmd"] == "sixstems":
+            return [sys.executable, FAKE, "sixstems", str(root)]
         return [sys.executable, FAKE, "fail"]
 
     def submit(self, kind, root, model=None):
@@ -867,3 +869,56 @@ def test_pick_unavailable_400(proj):
             assert "ダイアログを出せません" in post(s, "/api/pick", {"kind": "song"}, code=400)["error"]
         finally:
             stop(s)
+
+
+# プレビューの追加の分離 ------------------------------------------------------------------
+GUITAR = dict(CUT, mute=["guitar:8-10"])
+
+
+def test_cut_with_guitar_mute_waits_for_stems_job(proj, tmp_path):
+    q = CountingQueue(tmp_path, "sixstems")
+    s, pid = start_with(proj, q)
+    try:
+        r = post(s, f"/p/{pid}/api/cut", GUITAR)
+        assert "id" in r
+        assert [k for k, _ in q.submits] == ["stems"]
+        assert q.state(proj.root.resolve())["kind"] == "stems"
+        assert q.state(proj.root.resolve())["status"] == "done"
+        assert post(s, f"/p/{pid}/api/cut", GUITAR) == {"same": r["id"]}
+        assert [k for k, _ in q.submits] == ["stems"]  # 分離音がそろったので入れ直さない
+    finally:
+        stop(s)
+        q.stop(timeout=1.0)
+
+
+def test_cut_stems_job_failure_reports(proj, queue):
+    s, pid = start_with(proj, queue)
+    try:
+        r = post(s, f"/p/{pid}/api/cut", GUITAR, code=400)
+        assert r["error"] == "分離に失敗しました: 行 29"
+    finally:
+        stop(s)
+
+
+def test_cut_needing_stems_without_queue_reports(proj):
+    s, b = start(proj)
+    try:
+        r = post(s, b + "api/cut", GUITAR, code=400)
+        assert "このサーバーでは分離できません" in r["error"]
+    finally:
+        stop(s)
+
+
+def test_cut_with_htdemucs_mute_does_not_enqueue(proj, queue):
+    s, pid = start_with(proj, queue)
+    try:
+        post(s, f"/p/{pid}/api/cut", dict(CUT, mute=["drums:8-10"]))
+        assert queue.submits == []
+    finally:
+        stop(s)
+
+
+def test_server_does_not_import_torch(srv):
+    s, b = srv
+    post(s, b + "api/cut", CUT)
+    assert "torch" not in sys.modules

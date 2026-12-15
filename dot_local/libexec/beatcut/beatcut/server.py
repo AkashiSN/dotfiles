@@ -139,8 +139,9 @@ def _state(body) -> MarkerState:
 class App:
     """サーバーが持つもの: プロジェクト、タブごとの解析と画面の波形、つなぎ直し用の Cutter."""
 
-    def __init__(self, project: Project, resolve=None, base: str = "/"):
+    def __init__(self, project: Project, resolve=None, base: str = "/", jobs_of=None):
         self.project = project
+        self.jobs_of = jobs_of or (lambda: None)  # 待ち行列（JobQueue）を返す。None なら追加の分離はできない
         self.resolve = resolve  # None なら打つときに起動中の Resolve へ繋ぐ
         self.base = base  # このプロジェクトの URL の頭（/p/<id>/）
         self._data: dict[str, dict] = {}
@@ -282,6 +283,7 @@ class App:
         """設定どおりにつなぎ、前の版と音が違えば previews/<id>.flac に置いて previews に記録する."""
         if not settings["remove"] and not settings["trim"]:
             raise ValueError("削除する範囲がありません")
+        self._ensure_extra_stems(settings["mute"])
         with self.cut_lock:
             c = self.cutter()
             out, joins, keep = c.render(settings["remove"], settings["mute"], settings["search"], settings["xfade_ms"],
@@ -305,6 +307,24 @@ class App:
                          head_cut=float(c.head_cut), joins=joins, card=card)
             self.project.update(lambda s: s.setdefault("previews", []).append(entry))
         return self.card(entry)
+
+    def _ensure_extra_stems(self, mute: list[str]) -> None:
+        """mute が htdemucs_6s の楽器を含み、その分離音が無ければ、作業プロセスに作らせて終わるまで待つ.
+
+        重い分離をサーバーのプロセスでしない。cut_lock の外で待つので、ほかのつなぎ直しを止めない。
+        """
+        if not any(m.split(":")[0] in analysis.STEMS6 for m in mute):
+            return
+        if analysis.stems_ready(self.project, "htdemucs_6s"):
+            return
+        jobs = self.jobs_of()
+        if jobs is None:
+            raise ValueError("このサーバーでは分離できません")
+        job = jobs.submit("stems", self.project.root.resolve(), "htdemucs_6s")
+        jobs.wait(job)
+        if job.status != "done":
+            lines = [x for x in (job.error or "").splitlines() if x.strip()]
+            raise ValueError(f"分離に失敗しました: {lines[-1] if lines else '原因不明'}")
 
     @staticmethod
     def _write_flac(c: Cutter, out, dst: Path) -> None:
@@ -370,7 +390,7 @@ class Hub:
                 project = project or Project.open(root)
             except ProjectError as e:
                 raise ProjectGone(f"プロジェクトが見つかりません（{e}）") from None
-            self._apps[root] = App(project, self.resolve, base=f"/p/{quote(pid)}/")
+            self._apps[root] = App(project, self.resolve, base=f"/p/{quote(pid)}/", jobs_of=lambda: self.jobs)
         return self._apps[root]
 
     def app(self, pid: str) -> App:
