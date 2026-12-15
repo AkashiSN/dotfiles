@@ -97,6 +97,8 @@ def open_(args):
         sys.exit(str(e))
     try:
         serve(args.port, project=p, tab=tab, open_browser=not args.no_open)
+    except jobs.StateDirError as e:
+        sys.exit(str(e))
     except OSError as e:
         if e.errno == errno.EADDRINUSE and args.port != 0 and client.probe(args.port)[0] == "beatcut":
             return _hand_off(args)
@@ -125,6 +127,8 @@ def _cannot_listen(port, e):
 def _serve(port, **kw):
     try:
         serve(port, **kw)
+    except jobs.StateDirError as e:
+        sys.exit(str(e))
     except OSError as e:
         _cannot_listen(port, e)
 

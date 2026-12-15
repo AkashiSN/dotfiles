@@ -551,3 +551,13 @@ def test_open_reports_a_port_taken_by_something_else_meanwhile(m, song, proj, mo
     with pytest.raises(SystemExit) as e:
         m.main(["open", str(song), "-p", "8790", "--no-open"])
     assert "待ち受けられませんでした" in str(e.value.code)
+
+
+def test_serve_reports_unusable_state_dir(m, state, capsys):
+    # 状態のディレクトリに作業の記録を置けないときは、ポートのせいにせず、状態のディレクトリの問題として出す
+    state.write_text("ディレクトリではない")
+    with pytest.raises(SystemExit) as e:
+        m.main(["serve", "-p", "0", "--no-open"])
+    msg = str(e.value.code)
+    assert "待ち受けられませんでした" not in msg
+    assert "状態のディレクトリ" in msg and str(state) in msg

@@ -3,16 +3,19 @@
 作業プロセスはそれぞれ新しいプロセスグループで起動し、<workers_dir>/<pgid> に起動の識別・コマンド行・
 持ち主（待ち行列の OwnerLock の名前）を JSON で記録する（サーバーが落ちても、次の起動で reap_leftovers が
 止められるように）。終わったらグループに残った子も止め、回収して記録を消す。
-段階は作業プロセスの標準出力の {"stage": キー} の行から拾う。標準エラーの行はサーバーの標準エラーへそのまま流し、
-最後の 20 行を持つ。
+段階は作業プロセスの標準出力の {"stage": キー} の行から拾う。標準エラーは読み続けて最後の 20 行を持ち、
+行ごとにサーバーの標準エラーへ流す（流すのは別のスレッドで、詰まったら行を捨てる。読むのは止めない）。
+\r で上書きする進み具合は、行の中の最後の表示だけを 1 行として扱う。
 """
 from __future__ import annotations
 
 import collections
 import fcntl
 import functools
+import io
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -28,6 +31,7 @@ from .registry import state_dir
 
 KINDS = ("analyze", "stems")
 ERROR_LINES = 20
+FORWARD_LINES = 1000  # サーバーの標準エラーへ流すのを待てる行の数
 STOPPED = "中断しました"
 
 # beatcut の CLI のパス。CLI が起動時に入れる
@@ -94,6 +98,10 @@ def _marker(argv: list[str]) -> str:
     return argv[1] if len(argv) > 1 else argv[0]
 
 
+class StateDirError(Exception):
+    """状態のディレクトリに作業の記録を置けない（作れない・書けない）。"""
+
+
 class OwnerLock:
     """待ち行列（サーバー）が動いている印。<workers_dir>/server-<pid>-<乱数>.lock を LOCK_EX で持ち続ける.
 
@@ -103,11 +111,14 @@ class OwnerLock:
 
     def __init__(self, workers_dir: Path):
         workers_dir = Path(workers_dir)
-        workers_dir.mkdir(parents=True, exist_ok=True)
         self.name = f"server-{os.getpid()}-{uuid.uuid4().hex[:8]}.lock"
         self.path = workers_dir / self.name
         tmp = workers_dir / (self.name + ".tmp")
-        fd = os.open(tmp, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            workers_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(tmp, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as e:
+            raise StateDirError(f"状態のディレクトリ（{workers_dir}）に作業の記録を置けませんでした（{e}）") from e
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             os.replace(tmp, self.path)
@@ -206,6 +217,65 @@ def reap_leftovers(workers_dir: Path | None = None) -> int:
                 n += 1
         f.unlink(missing_ok=True)
     return n
+
+
+class _Forwarder:
+    """作業プロセスの標準エラーの行を、サーバーの標準エラー（fd 2）へ流すプロセスに 1 つのスレッド.
+
+    put は待たない。待ちの行が FORWARD_LINES を超えたら捨てて数え、次に入れられたときに「（N 行を省きました）」を
+    先に流す。書くのは fd 2 へ直に（sys.stderr のバッファを通さない）。読む人がいなくて書き込みで止まっても、
+    デーモンのスレッドなので待ち行列の停止とプロセスの終了を止めない。
+    """
+
+    def __init__(self):
+        self._lines: queue.Queue[str] = queue.Queue(maxsize=FORWARD_LINES)
+        self._lock = threading.Lock()
+        self._dropped = 0
+        self._thread: threading.Thread | None = None
+
+    def put(self, line: str) -> None:
+        with self._lock:
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="beatcut-stderr", daemon=True)
+                self._thread.start()
+            try:
+                if self._dropped:
+                    self._lines.put_nowait(f"（{self._dropped} 行を省きました）")
+                    self._dropped = 0
+                self._lines.put_nowait(line)
+            except queue.Full:
+                self._dropped += 1
+
+    def _run(self) -> None:
+        while True:
+            data = (self._lines.get() + "\n").encode("utf-8", errors="replace")
+            try:
+                while data:
+                    data = data[os.write(2, data):]
+            except OSError:
+                pass
+
+
+_forwarder = _Forwarder()
+
+
+def _last_shown(line: bytes) -> bytes:
+    """\r で上書きした行の、最後に見えている表示."""
+    parts = [p for p in line.split(b"\r") if p]
+    return parts[-1] if parts else b""
+
+
+def _stderr_lines(stream):
+    """作業プロセスの標準エラーを行ごとに返す。\r で上書きした表示は最後のものだけにする."""
+    buf = b""
+    while chunk := stream.read1(65536):
+        *lines, buf = (buf + chunk).split(b"\n")
+        for line in lines:
+            yield _last_shown(line).decode("utf-8", errors="replace")
+        # 改行の無い進み具合が溜まり続けないよう、上書きされた表示は捨てる
+        buf = buf[buf.rstrip(b"\r").rfind(b"\r") + 1:]
+    if buf:
+        yield _last_shown(buf).decode("utf-8", errors="replace")
 
 
 class JobQueue:
@@ -309,7 +379,7 @@ class JobQueue:
         cmd = self.command(job.kind, job.root, job.model)
         self.workers_dir.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=True, text=True, encoding="utf-8", errors="replace")
+                                start_new_session=True)
         write_record(self.workers_dir, proc.pid, cmd, self._owner.name)
         self._proc = proc
         return proc
@@ -318,7 +388,7 @@ class JobQueue:
         tail: collections.deque[str] = collections.deque(maxlen=ERROR_LINES)
 
         def read_stages():
-            for line in proc.stdout:
+            for line in io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="replace"):
                 try:
                     msg = json.loads(line)
                 except ValueError:
@@ -328,13 +398,9 @@ class JobQueue:
                         job.stage = msg["stage"]
 
         def read_errors():
-            for line in proc.stderr:
-                tail.append(line.rstrip("\n"))
-                try:
-                    sys.stderr.write(line)
-                    sys.stderr.flush()
-                except (OSError, ValueError):
-                    pass
+            for line in _stderr_lines(proc.stderr):
+                tail.append(line)
+                _forwarder.put(line)
 
         readers = [threading.Thread(target=read_stages, daemon=True),
                    threading.Thread(target=read_errors, daemon=True)]

@@ -3,6 +3,8 @@
 stages <log> <root> [引数...]  ログに開始と終了を書き、その間に段階を 2 つ出して終わる
 sixstems <root>               <root>/analysis/stems/htdemucs_6s に htdemucs の分離音を写し、guitar と piano を無音で足して終わる
 fail                          標準エラーへ 30 行書いて、終了コード 3 で終わる
+flood                         標準エラーへ約 1 MB 書いて終わる
+progress                      標準エラーへ \r で上書きする進み具合を 1 行書いて、終了コード 3 で終わる
 gate <gate> <stage>           段階を 1 つ出し、<gate> のファイルができるまで待って終わる
 hang <pidfile>                孫の sleep 60 を起こし、その PID を <pidfile> に書いて待つ
 orphan <pidfile>              孫の sleep 60 を起こし、その PID を <pidfile> に書いて、待たずに終わる
@@ -50,6 +52,16 @@ elif mode == "sixstems":
 elif mode == "fail":
     for i in range(30):
         print(f"行 {i}", file=sys.stderr)
+    sys.exit(3)
+elif mode == "flood":
+    for i in range(25000):
+        sys.stderr.write("x" * 40 + "\n")
+elif mode == "progress":
+    for pct in (0, 50, 100):
+        sys.stderr.write(f"\r読み込み {pct}%")
+        sys.stderr.flush()
+        time.sleep(0.05)
+    sys.stderr.write("\n")
     sys.exit(3)
 elif mode == "gate":
     stage(args[1])

@@ -120,13 +120,69 @@ def test_failure_keeps_stderr_tail(queues, tmp_path):
     assert st["error"] == "\n".join(f"行 {i}" for i in range(10, 30))
 
 
-def test_worker_stderr_reaches_server_stderr(queues, tmp_path, capsys):
+def _forwarded(capfd, pred, timeout=5.0):
+    """サーバーの標準エラー（fd 2）へ流れたものを、pred を満たすまで集める（流すのは別のスレッド）."""
+    got = ""
+
+    def more():
+        nonlocal got
+        got += capfd.readouterr().err
+        return pred(got)
+
+    _until(more, timeout)
+    return got
+
+
+def test_worker_stderr_reaches_server_stderr(queues, tmp_path, capfd):
     # 作業プロセスの標準エラーは全部サーバーの標準エラー（アプリではログのファイル）へ流す
     q = queues(lambda kind, root, model: [sys.executable, FAKE, "fail"])
     job = q.submit("analyze", tmp_path / "a.beatcut")
     q.wait(job)
-    err = capsys.readouterr().err
+    err = _forwarded(capfd, lambda s: "行 29\n" in s)
     assert all(f"行 {i}\n" in err for i in range(30))
+
+
+def test_progress_overwrites_within_a_line(queues, tmp_path, capfd):
+    # \r で上書きする進み具合（tqdm）は、最後の表示だけを 1 行として流し、最後の 20 行にも残す
+    q = queues(lambda kind, root, model: [sys.executable, FAKE, "progress"])
+    job = q.submit("analyze", tmp_path / "a.beatcut")
+    q.wait(job)
+    assert job.error == "読み込み 100%"
+    err = _forwarded(capfd, lambda s: "100%" in s)
+    assert [line for line in err.splitlines() if "読み込み" in line] == ["読み込み 100%"]
+
+
+UNREAD_STDERR = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from beatcut.jobs import JobQueue
+q = JobQueue(command=lambda kind, root, model: [sys.executable, sys.argv[2], "flood"],
+             workers_dir=Path(sys.argv[3]))
+job = q.submit("analyze", Path(sys.argv[3]) / "a.beatcut")
+job._done.wait(5)
+Path(sys.argv[4]).write_text(job.status)
+q.stop(timeout=1.0)
+"""
+
+
+def test_unread_server_stderr_does_not_stall_jobs(tmp_path):
+    # サーバーの標準エラーを誰も読まず（パイプが詰まっても）、作業は終わり、サーバーも止まる
+    libexec = str(Path(jobs.__file__).resolve().parents[1])
+    result = tmp_path / "result"
+    proc = subprocess.Popen([sys.executable, "-c", UNREAD_STDERR, libexec, FAKE, str(tmp_path / "workers"),
+                             str(result)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE)
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        reap_leftovers(tmp_path / "workers")
+        pytest.fail("サーバーが止まりませんでした")
+    finally:
+        proc.stderr.close()
+    assert result.read_text() == "done"
 
 
 def test_stage_is_reported(queues, tmp_path):
