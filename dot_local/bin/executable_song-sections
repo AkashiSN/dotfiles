@@ -29,10 +29,15 @@ cut      小節の範囲を指定して削除し、つないだ音声を書き�
            - つなぎ目の前後だけ分離音源を合成し、それ以外は元の音をそのまま使う
            - 前後の無音を削る。--mute で指定した小節の楽器を消せる
          書き出しの名前には設定を全部入れる（名前から同じ物を作り直せる）。
+beats    映像の切り替え点（拍・小節の頭・画面で選んだ音ハメの点）を Resolve のマーカーにする。
+
+cut や画面の「保存」で書き出したファイル（切った版）を渡すと、解析し直さず、元の曲の解析（拍・音ハメの候補）を
+切った版の時刻へ移して使う（切り替え点・音ハメを選ぶ画面だけを開き、削除の編集はしない）。
 
 例:
   song-sections song.flac                                     # 解析 → 画面を開く
   song-sections cut song.flac --remove 8-16 --remove 48-56   # → analysis/song_削除8-16_48-56.wav
+  song-sections analysis/song_削除8-16_48-56.wav              # 切った版の切り替え点・音ハメを選ぶ
     （小節番号は analyze の HTML / JSON の bar。範囲は「始まり-終わり」で終わりは含まない）
 """
 
@@ -43,6 +48,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import sys
 import types
 from pathlib import Path
@@ -572,7 +578,10 @@ def _resolve_markers(song: Path, data, every, align, lead, color="Mint", picks=N
 
 def beats_cmd(args):
     song = Path(args.song).resolve()
-    data = analysis_data(song)
+    data = song_data(song)
+    if args.every == "hits" and data.get("cut_from", {}).get("picks_from_song"):
+        print(f"この版ではまだ音ハメの点を選んでいないので、{data['cut_from']['song']} で選んだ点のうち残した所を使います",
+              file=sys.stderr)
     if args.resolve:
         try:
             r = _resolve_markers(song, data, args.every, args.align, args.lead, args.color)
@@ -607,7 +616,7 @@ def beats_cmd(args):
 
 def analyze(args):
     song = Path(args.song).resolve()
-    out = analysis_data(song)
+    out = song_data(song)
     od = Path(args.out).resolve() if args.out else _default_dir(song)
     od.mkdir(parents=True, exist_ok=True)
     stem = song.stem
@@ -617,8 +626,12 @@ def analyze(args):
         print(f"[{s['index']:2d}] bar {s['bar0']:3d}-{s['bar1']:3d}  {s['start']:7.2f}-{s['end']:7.2f}s  {s['label']}")
     print("phrases: " + " ".join(f"{p['bar0']}:{p['group']}" for p in out["phrases"]))
     print(f"→ {od / (stem + '.sections.html')}")
+    if "cut_from" in out:
+        cf = out["cut_from"]
+        print(f"  {cf['song']} を切った版（削除 {', '.join(cf['remove']) or 'なし'}）。拍と音ハメの候補は元の曲の解析を"
+              f"この版の時刻へ移したもの。小節番号はこの版の頭から数え直している")
     if args.cmd == "analyze":
-        print(f"  削除してつなぐ所を画面で試すなら: song-sections {args.song}")
+        print(f"  {'切り替え点を' if 'cut_from' in out else '削除してつなぐ所を'}画面で試すなら: song-sections {args.song}")
 
 
 def _peaks_of(x, n=1600):
@@ -668,7 +681,8 @@ def _spectrogram(song: Path, cache: Path):
 PAGE = Path(__file__).resolve().parent.parent / "libexec" / "song-sections" / "page.html"
 
 
-def _page(data, song: Path, src: str, server=False):
+def _payload(data, song: Path, src: str, server=False):
+    """画面に埋め込むデータ（解析結果に波形・スペクトログラムを足したもの）."""
     payload = dict(data)
     payload["peaks"] = _peaks(song)
     if data.get("hits"):  # 音ハメを選ぶ拡大波形用（5ms ごと）
@@ -677,8 +691,16 @@ def _page(data, song: Path, src: str, server=False):
     payload["src"] = src
     payload["server"] = server
     payload["name"] = song.stem
-    return PAGE.read_text(encoding="utf-8").replace("__TITLE__", html.escape(song.stem)).replace(
+    return payload
+
+
+def _render(payload):
+    return PAGE.read_text(encoding="utf-8").replace("__TITLE__", html.escape(payload["name"])).replace(
         "__DATA__", json.dumps(payload, ensure_ascii=False).replace("</", "<\\/"))
+
+
+def _page(data, song: Path, src: str, server=False):
+    return _render(_payload(data, song, src, server))
 
 
 def _write_html(path: Path, data, song: Path):
@@ -1058,6 +1080,7 @@ class Cutter:
                 out[:, :fi] *= np.linspace(0, 1, fi)
                 out[:, out.shape[1] - fo:] *= np.linspace(1, 0, fo)
         self.trimmed = (round(head_cut, 3), round(tail_cut, 3))
+        self.head_cut = head_cut  # 丸めない値（切った版と元の曲の時刻の対応に使う）
 
         # つなぎ目の前後 0.5 秒で、隣り合うサンプルの差がいちばん大きい所を、元の曲の同じ音の所と比べる。
         # 元の曲より大きく、しかも曲の中で普通に出てくる差（打撃音の立ち上がりなど）も超えていれば、
@@ -1114,6 +1137,8 @@ def cut(args):
         dst = dst / name
     dst.parent.mkdir(parents=True, exist_ok=True)
     c.write(out, dst)
+    _save_cut_map(dst, c.song, keep, c.head_cut, dict(remove=args.remove, mute=args.mute or [], search=args.search,
+                                                    trim=args.trim, xfade_ms=args.xfade_ms))
     h, t = c.trimmed
     print(f"{dst}  {_mmss(out.shape[1] / c.sr)}（元 {_mmss(c.dur)}）" + (f"  前の無音 {h:.2f} 秒・後ろの無音 {t:.2f} 秒を削除" if h or t else ""))
     for j in joins:
@@ -1141,12 +1166,203 @@ def _default_name(stem, remove, mute=(), search=True, trim=True, xfade_ms=20.0):
 
 
 def _default_dir(song: Path) -> Path:
-    """解析結果と書き出しの既定の置き場所: 曲と同じフォルダの analysis/."""
-    return song.parent / "analysis"
+    """解析結果と書き出しの既定の置き場所: 曲と同じフォルダの analysis/（曲が analysis/ の中なら、そのフォルダ）."""
+    return song.parent if song.parent.name == "analysis" else song.parent / "analysis"
+
+
+# --------------------------------------------------------------------------------------
+# 切った版（cut や画面の「保存」で書き出したファイル）の拍・音ハメ
+# --------------------------------------------------------------------------------------
+# 切った版は解析し直さず、元の曲の解析（拍・小節の頭・音ハメの候補・セクション）を切った版の時刻へ移す。
+# 元の曲で検出した拍がそのまま使え、つなぎ目の前後で検出がずれることもない。
+CUTMAP_VERSION = 1
+AUDIO_EXTS = (".flac", ".wav", ".mp3", ".m4a", ".aac", ".aiff", ".aif", ".ogg")
+_NUM = r"\d+(?:\.\d+)?"
+_RANGE = rf"{_NUM}-{_NUM}"
+# _default_name が付ける名前: 曲名_削除8-24_40-56[_guitar40-40.5抜き][_探索なし][_無音残し][_xfade40ms]
+_CUT_NAME = re.compile(rf"^(?P<base>.+)_(?:削除(?P<rm>{_RANGE}(?:_{_RANGE})*)|無音削除)"
+                       rf"(?P<opts>(?:_(?:[a-z]+{_RANGE}抜き|探索なし|無音残し|xfade{_NUM}ms))*)$")
+
+
+def _save_cut_map(dst: Path, song: Path, keep, head_cut, settings):
+    """切った版が元の曲のどこを使っているかを、切った版のキャッシュに残す.
+
+    keep は元の曲で残した区間（秒）の並びで、切った版ではこの順に続き、頭の無音 head_cut 秒が削られている。
+    """
+    info = dict(version=CUTMAP_VERSION, song=str(song), keep=[[float(a), float(b)] for a, b in keep],
+                head_cut=float(head_cut), **settings)
+    (_cache_dir(dst) / "cut.json").write_text(json.dumps(info, ensure_ascii=False))
+    return info
+
+
+def _parse_cut_name(stem):
+    """_default_name が付けた名前から（元の曲名, 設定）を読む。その形の名前でなければ None."""
+    m = _CUT_NAME.match(stem)
+    if not m:
+        return None
+    s = dict(remove=m["rm"].split("_") if m["rm"] else [], mute=[], search=True, trim=True, xfade_ms=20.0)
+    for tok in filter(None, m["opts"].split("_")):
+        if tok == "探索なし":
+            s["search"] = False
+        elif tok == "無音残し":
+            s["trim"] = False
+        elif tok.startswith("xfade"):
+            s["xfade_ms"] = float(tok[5:-2])
+        else:
+            mm = re.fullmatch(rf"([a-z]+)({_RANGE})抜き", tok)
+            s["mute"].append(f"{mm[1]}:{mm[2]}")
+    return (m["base"], s) if _default_name(m["base"], **s) == stem else None
+
+
+def _find_original(cut: Path, base: str):
+    """切った版の元の曲: 同じフォルダか、切った版が analysis/ の中ならその上のフォルダにある、名前が base の音声."""
+    dirs = [cut.parent] + ([cut.parent.parent] if cut.parent.name == "analysis" else [])
+    for d in dirs:
+        for ext in AUDIO_EXTS:
+            p = d / f"{base}{ext}"
+            if p.exists() and p.resolve() != cut:
+                return p.resolve()
+    return None
+
+
+def _cut_map(cut: Path):
+    """cut が切った版なら、元の曲のどこを使っているか（_save_cut_map の形）。切った版でなければ None.
+
+    書き出したときにキャッシュへ残した対応を使う。無ければ（別の Mac へ持ってきた、キャッシュを消した等）
+    名前の設定で元の曲から作り直し、中身が同じことを確かめてから対応を残す。
+    """
+    p = _cache_dir(cut) / "cut.json"
+    if p.exists():
+        info = json.loads(p.read_text())
+        if info.get("version") == CUTMAP_VERSION and Path(info["song"]).exists():
+            return info
+    parsed = _parse_cut_name(cut.stem)
+    if not parsed:
+        return None
+    base, s = parsed
+    song = _find_original(cut, base)
+    if song is None:
+        print(f"{cut.name} は {base} を切った版の名前ですが、元の曲が見つからないので、このファイルだけで解析します",
+              file=sys.stderr)
+        return None
+    import numpy as np
+    import soundfile as sf
+
+    print(f"{cut.name} を {song.name} から作り直し、元の曲のどこを使っているか調べています…", file=sys.stderr)
+    c = Cutter(song)
+    try:
+        out, _, keep = c.render(s["remove"], s["mute"], s["search"], s["xfade_ms"], s["trim"])
+    except ValueError as e:
+        print(f"{cut.name} を名前の設定で作り直せないので、このファイルだけで解析します（{e}）", file=sys.stderr)
+        return None
+    x, sr = sf.read(str(cut), always_2d=True)
+    if sr != c.sr or x.shape != out.T.shape or np.abs(x - out.T).max() > 1e-3:
+        print(f"{cut.name} は、名前の設定で {song.name} から作り直した音と中身が違うので、このファイルだけで解析します",
+              file=sys.stderr)
+        return None
+    return _save_cut_map(cut, song, keep, c.head_cut, s)
+
+
+def _cut_data(cut: Path, info):
+    """元の曲の解析を、切った版の時刻へ移す（analysis_data と同じ形）.
+
+    小節番号は切った版の頭から数え直す。つなぎ目は cut_from.joins（切った版の秒）。音ハメの点は、切った版で
+    まだ選んでいなければ、元の曲で選んだ点のうち残した所を移して最初の案にする（保存はしない）。
+    """
+    import numpy as np
+    import soundfile as sf
+
+    song = Path(info["song"])
+    src = analysis_data(song)
+    dur = sf.info(str(cut)).duration
+    segs, o = [], -info["head_cut"]
+    for a, b in info["keep"]:
+        segs.append((a, b, o))
+        o += b - a
+
+    def seg_of(t):
+        """元の曲の t を含む残した区間（頭, 切った版でのその頭の時刻）。削った所か、切った版の外なら None."""
+        for a, b, o in segs:
+            if a - 1e-6 <= t < b - 1e-6:
+                return (a, o) if -1e-6 <= o + t - a < dur else None
+        return None
+
+    def m(t):
+        s = seg_of(t)
+        return None if s is None else round(max(s[1] + t - s[0], 0.0), 4)
+
+    beats, bpos, att = [], [], []
+    for t, p, at in zip(src["beats"], src["beat_positions"], src["attacks"]):
+        s = seg_of(t)
+        if s:
+            beats.append(round(s[1] + t - s[0], 4))
+            bpos.append(p)
+            # 立ち上がりが残した区間の頭より前なら（つなぎ目の直後の拍）、そこは前の区間の音なので頭に寄せる
+            att.append(round(max(s[1] + max(at, s[0]) - s[0], 0.0), 4))
+    hits = [dict(h, t=u) for h in src["hits"] if (u := m(h["t"])) is not None]
+    db, dbi = [], []  # 切った版の小節の頭と、元の曲の小節番号
+    for i, t in enumerate(src["downbeats"]):
+        u = m(t)
+        if u is not None and (not db or u > db[-1] + 0.05):
+            db.append(u)
+            dbi.append(i)
+    if not db or db[-1] < dur - 0.5:
+        db.append(dur)
+        dbi.append(None)
+    nb = len(db) - 1
+    ob = src["bars"]
+    bars = [dict(bar=j, start=db[j], end=db[j + 1],
+                 vox=ob[dbi[j]]["vox"] if dbi[j] is not None and dbi[j] < len(ob) else 0.0) for j in range(nb)]
+    newbar = {i: j for j, i in enumerate(dbi[:nb]) if i is not None}
+    dba = np.asarray(db)
+
+    sections = []
+    sdb, last = src["downbeats"], len(src["sections"]) - 1
+    for s in src["sections"]:
+        if s["bar1"] > s["bar0"]:  # 画面と同じく小節の頭で区切る
+            s0 = 0.0 if s["index"] == 0 else sdb[s["bar0"]]
+            s1 = max(sdb[s["bar1"]], s["end"]) if s["index"] == last else sdb[s["bar1"]]
+        else:
+            s0, s1 = s["start"], s["end"]
+        for a, b, o in segs:
+            u0, u1 = max(o + max(s0, a) - a, 0.0), min(o + min(s1, b) - a, dur)
+            if u1 - u0 < 0.3:
+                continue
+            sections.append(dict(index=len(sections), label=s["label"], start=round(u0, 3), end=round(u1, 3),
+                                 bar0=int(np.argmin(np.abs(dba - u0))), bar1=int(np.argmin(np.abs(dba - u1))),
+                                 pickup=0))
+    phrases = []
+    for p in src["phrases"]:
+        run = []
+        for j in (newbar[i] for i in range(p["bar0"], p["bar1"]) if i in newbar):
+            if run and j != run[-1] + 1:
+                phrases.append(dict(bar0=run[0], bar1=run[-1] + 1, group=p["group"]))
+                run = []
+            run.append(j)
+        if run:
+            phrases.append(dict(bar0=run[0], bar1=run[-1] + 1, group=p["group"]))
+
+    own = _picks_path(cut).exists()
+    picks = _load_picks(cut) if own else sorted({u for u in map(m, src["picks"]) if u is not None})
+    cut_from = dict(song=song.name, remove=info.get("remove", []), mute=info.get("mute", []),
+                    joins=[round(o, 3) for _, _, o in segs[1:] if 0 < o < dur], picks_from_song=bool(not own and picks))
+    return dict(song=str(cut), duration=dur, bpm=src["bpm"], beats=beats, beat_positions=bpos, attacks=att, hits=hits,
+                picks=picks, downbeats=db, bars=bars, sections=sections, phrases=phrases, cache=str(_cache_dir(cut)),
+                cut_from=cut_from)
+
+
+def song_data(song: Path):
+    """曲の解析。切った版なら元の曲の解析を移したもの（cut_from が付く）、そうでなければ analysis_data."""
+    info = _cut_map(song)
+    return _cut_data(song, info) if info else analysis_data(song)
 
 
 def serve(args):
-    """解析の画面に削除範囲の編集とプレビューを付けて、ローカルの HTTP サーバーで開く."""
+    """解析の画面に削除範囲の編集とプレビューを付けて、ローカルの HTTP サーバーで開く.
+
+    / は渡した曲の画面。画面で保存した版は /v/<版>/ に、その版の切り替え点・音ハメを選ぶ画面を開く（初めて開いた
+    ときに作る）。渡した曲が切った版なら、切り替え点・音ハメの画面だけを開く（削除の編集はしない）。
+    """
     import shutil
     import tempfile
     import threading
@@ -1156,12 +1372,29 @@ def serve(args):
     song = Path(args.song).resolve()
     outdir = Path(args.out).resolve() if args.out else _default_dir(song)
     print("解析結果を読み込んでいます…", file=sys.stderr)
-    data = analysis_data(song)
-    cutter = Cutter(song)
-    page = _page(data, song, "/audio/original", server=True).encode()
+    data = song_data(song)
+    cutter = None if "cut_from" in data else Cutter(song)
+    # 画面ごとの曲・解析・HTML。"" が渡した曲、ほかは保存した版（キーはプレビューの番号）
+    # 画面の HTML は開くたびに、そのときの音ハメの点を入れて作る（保存した点が読み込み直しで戻らないように）
+    views = {"": dict(song=song, data=data, payload=_payload(data, song, "audio/original", server=True))}
     tmp = Path(tempfile.mkdtemp(prefix="song-sections-"))
     previews = {}
     lock = threading.Lock()
+    vlock = threading.Lock()
+
+    def view_of(key):
+        if key in views:
+            return views[key]
+        pv = previews.get(key)
+        if not pv or "saved" not in pv:
+            return None
+        with vlock:
+            if key not in views:
+                dst = pv["saved"]
+                print(f"{dst.name} の切り替え点の画面を作っています…", file=sys.stderr)
+                d = song_data(dst)
+                views[key] = dict(song=dst, data=d, payload=_payload(d, dst, "audio/original", server=True))
+        return views[key]
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -1227,16 +1460,38 @@ def serve(args):
                 self._send(403, b"forbidden", "text/plain")
             return ok
 
+        def _route(self):
+            """要求のパスを（画面, 画面の中のパス）に分ける。/v/<版>/… は保存した版の画面、ほかは渡した曲の画面."""
+            path = self.path.split("?")[0]
+            if not path.startswith("/v/"):
+                return views[""], path
+            _, _, key, *rest = path.split("/", 3)
+            return view_of(key), "/" + (rest[0] if rest else "")
+
         def do_GET(self):
             if not self._allowed():
                 return
-            if self.path in ("/", "/index.html"):
-                self._send(200, page, "text/html; charset=utf-8")
-            elif self.path == "/audio/original":
-                ext = song.suffix.lower().lstrip(".")
-                self._file(song, {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}.get(ext, "audio/" + ext))
-            elif self.path.startswith("/preview/"):
-                pid = self.path.split("/")[-1].split(".")[0]
+            path = self.path.split("?")[0]
+            if re.fullmatch(r"/v/[^/]+", path):  # 画面の中の相対パスが解決できるよう、/ で終わる形へ
+                self.send_response(301)
+                self.send_header("Location", path + "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                v, path = self._route()
+            except Exception as e:  # 保存した版の画面を作れなかった
+                self._send(500, f"この版の画面を作れません: {e}".encode(), "text/plain; charset=utf-8")
+                return
+            if v is None:
+                self._send(404, b"not found", "text/plain")
+            elif path in ("/", "/index.html"):
+                self._send(200, _render(dict(v["payload"], picks=v["data"]["picks"])).encode(), "text/html; charset=utf-8")
+            elif path == "/audio/original":
+                ext = v["song"].suffix.lower().lstrip(".")
+                self._file(v["song"], {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}.get(ext, "audio/" + ext))
+            elif path.startswith("/preview/") and v is views[""]:
+                pid = path.split("/")[-1].split(".")[0]
                 if pid in previews:
                     self._file(previews[pid]["path"], "audio/wav")
                 else:
@@ -1248,48 +1503,65 @@ def serve(args):
             if not self._allowed(post=True):
                 return
             try:
+                v, path = self._route()
+                if v is None:
+                    self._send(404, b"not found", "text/plain")
+                    return
+                vsong, vdata = v["song"], v["data"]
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
                 if not isinstance(body, dict):
                     raise ValueError("要求の形が違います")
-                if self.path == "/api/cut":
+                if path in ("/api/cut", "/api/save") and (v is not views[""] or cutter is None):
+                    raise ValueError("切った版はこの画面では切れません。元の曲の画面で切ってください")
+                if path == "/api/cut":
                     remove = [r for r in body.get("remove", []) if r]
                     mute = [m for m in body.get("mute", []) if m]
-                    if not remove and not body.get("trim", True):
+                    settings = dict(remove=remove, mute=mute, search=bool(body.get("search", True)),
+                                    trim=bool(body.get("trim", True)), xfade_ms=float(body.get("xfade_ms", 20)))
+                    if not remove and not settings["trim"]:
                         raise ValueError("削除する範囲がありません")
                     with lock:
-                        out, joins, keep = cutter.render(remove, mute, bool(body.get("search", True)),
-                                                         float(body.get("xfade_ms", 20)), bool(body.get("trim", True)))
-                        trimmed = cutter.trimmed
+                        out, joins, keep = cutter.render(remove, mute, settings["search"], settings["xfade_ms"],
+                                                         settings["trim"])
+                        trimmed, head_cut = cutter.trimmed, cutter.head_cut
                         pid = str(len(previews) + 1)
-                        path = tmp / f"{pid}.wav"
-                        cutter.write(out, path)
-                    name = _default_name(song.stem, remove, mute, bool(body.get("search", True)),
-                                         bool(body.get("trim", True)), float(body.get("xfade_ms", 20)))
-                    previews[pid] = dict(path=path, name=name)
+                        wav = tmp / f"{pid}.wav"
+                        cutter.write(out, wav)
+                    name = _default_name(song.stem, **settings)
+                    previews[pid] = dict(path=wav, name=name, keep=keep, head_cut=head_cut, settings=settings)
                     self._json(dict(id=pid, url=f"/preview/{pid}.wav", duration=out.shape[1] / cutter.sr,
                                     joins=joins, kept=keep, peaks=_peaks_of(out.mean(0)[::5]), trimmed=trimmed,
                                     name=name))
-                elif self.path == "/api/resolve":
+                elif path == "/api/resolve":
                     try:
                         picks = None
                         if body.get("every") == "hits":
-                            picks = data["picks"] = _save_picks(song, body.get("picks") or [])
-                        r = _resolve_markers(song, data, body.get("every", "bar"), body.get("align", "attack"),
+                            picks = vdata["picks"] = _save_picks(vsong, body.get("picks") or [])
+                            if "cut_from" in vdata:
+                                vdata["cut_from"]["picks_from_song"] = False
+                        r = _resolve_markers(vsong, vdata, body.get("every", "bar"), body.get("align", "attack"),
                                              float(body.get("lead", 1)), picks=picks)
                     except RuntimeError as e:
                         raise ValueError(str(e))
                     self._json(r)
-                elif self.path == "/api/picks":
-                    data["picks"] = _save_picks(song, body.get("picks") or [])
-                    self._json(dict(path=str(_picks_path(song)), n=len(data["picks"])))
-                elif self.path == "/api/save":
-                    pv = previews[str(body["id"])]
+                elif path == "/api/picks":
+                    vdata["picks"] = _save_picks(vsong, body.get("picks") or [])
+                    if "cut_from" in vdata:
+                        vdata["cut_from"]["picks_from_song"] = False
+                    self._json(dict(path=str(_picks_path(vsong)), n=len(vdata["picks"])))
+                elif path == "/api/save":
+                    pid = str(body["id"])
+                    pv = previews[pid]
                     name = pv["name"] + ".wav"
                     outdir.mkdir(parents=True, exist_ok=True)
                     dst = outdir / name
                     shutil.copyfile(pv["path"], dst)
+                    # 切り替え点・音ハメを選ぶ画面（/v/<版>/）のために、元の曲のどこを使っているかを残す
+                    _save_cut_map(dst, song, pv["keep"], pv["head_cut"], pv["settings"])
+                    pv["saved"] = dst
+                    views.pop(pid, None)
                     print(f"保存: {dst}", file=sys.stderr)
-                    self._json(dict(path=str(dst)))
+                    self._json(dict(path=str(dst), beats=f"/v/{pid}/"))
                 else:
                     self._send(404, b"not found", "text/plain")
             except (ValueError, KeyError) as e:
