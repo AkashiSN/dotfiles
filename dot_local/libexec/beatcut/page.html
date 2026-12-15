@@ -51,10 +51,18 @@ a{color:var(--acc)}a.go{font-size:14px;font-weight:600;white-space:nowrap;margin
 #picker{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
 #ocv{height:46px;cursor:pointer;border-radius:6px;background:rgba(127,127,127,.06)}
 #zcv{height:270px;cursor:crosshair;border-radius:6px;background:rgba(127,127,127,.06);margin-top:6px}
+.ptop{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin:0 0 6px}.ptop b{font-size:17px}.mut{color:var(--mut);font-size:12px}
+#saveSt{margin-left:auto}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);flex-wrap:wrap;margin:0 0 14px}
+.tab{padding:6px 12px;border:1px solid var(--line);border-bottom:none;border-radius:8px 8px 0 0;font-size:13px;color:var(--mut);text-decoration:none;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tab:hover{color:var(--fg)}.tab.on{color:var(--fg);background:var(--card);font-weight:600}
+.tab small{display:block;font-size:11px;color:var(--mut);font-weight:400}
+.badge{display:inline-block;font-size:11px;font-weight:400;border-radius:999px;padding:0 7px;margin-left:6px;background:rgba(127,127,127,.15);color:var(--mut)}.badge.ok{background:rgba(194,65,12,.15);color:var(--acc)}
 #picker kbd{font:11px ui-monospace,monospace;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;background:var(--card)}
 </style>
 <main>
-<h1>__TITLE__</h1>
+<div class="ptop" id="ptop"><b id="pname">__TITLE__</b><span class="mut" id="psong"></span><span class="mut" id="saveSt">変更は自動で保存</span></div>
+<nav class="tabs" id="tabs"></nav>
 <p class="sub" id="sub"></p>
 <div class="ctl"><button id="pp">▶ 再生</button><span id="now">0:00.0 / bar 0</span>
 <span style="margin-left:12px">表示</span><button id="zout" title="縮小">−</button><button id="zin" title="拡大">＋</button><button id="zfit">全体</button><span class="hint" id="zl">×1</span>
@@ -76,7 +84,7 @@ a{color:var(--acc)}a.go{font-size:14px;font-weight:600;white-space:nowrap;margin
 <div class="panel" id="beatp">
 <b>映像の切り替え点</b> <span class="hint">（Resolve で映像を音楽に合わせて切り替える位置。再生しながら右の四角で合っているか確かめ、マーカーとして書き出す）</span>
 <div class="cols" style="margin-top:8px"><div>
-<div class="row">間隔 <select id="bEvery"><option value="beat">拍ごと</option><option value="bar" selected>小節の頭</option><option value="2bar">2 小節ごと</option><option value="4bar">4 小節ごと</option><option value="hits" id="bHitsOpt">音ハメ（自分で選ぶ）</option></select>
+<div class="row">間隔 <select id="bEvery"><option value="none">なし</option><option value="beat">拍ごと</option><option value="bar" selected>小節の頭</option><option value="2bar">2 小節ごと</option><option value="4bar">4 小節ごと</option><option value="hits" id="bHitsOpt">音ハメ（自分で選ぶ）</option></select>
 合わせる所 <select id="bAlign"><option value="attack" selected>音の立ち上がり</option><option value="beat">検出した拍</option></select></div>
 <div class="row">前倒し <input type="number" id="bLead" value="1" step="1" min="-6" max="12"> フレーム
 fps <select id="bFps"><option value="23.976" selected>23.976</option><option value="24">24</option><option value="25">25</option><option value="29.97">29.97</option><option value="30">30</option><option value="50">50</option><option value="59.94">59.94</option><option value="60">60</option></select></div>
@@ -131,12 +139,47 @@ fps <select id="bFps"><option value="23.976" selected>23.976</option><option val
 <script>
 const D=__DATA__;
 const $=id=>document.getElementById(id);
+// ---------- 自動保存（ページ全体で 1 本の列） ----------
+// put(宛先, 中身, 応答を受ける関数): 300ms 待ってから列に入れる。列は同じ宛先の未送信分を最新だけ残し、1 件ずつ順に送る。
+// 直前に送ったのと同じ中身は送らない。flush(): beforeFlush で登録した関数で今の状態を put させてから、待っている分も列の分も、
+// 待たずに sendBeacon で送り切る（タブ移動・リロード・閉じる前。scroll のようにイベントが後から来るものもここで拾う）
+const saveQueue=(()=>{
+const WAIT=300,timers=new Map(),waiting=new Map(),pend=new Map(),last=new Map(),hooks=[];let busy=false;
+const abs=u=>new URL(u,location.href).href;
+const show=(t,err)=>{const el=$('saveSt');el.textContent=t;el.classList.toggle('err',!!err)};
+function enqueue(url,item){pend.delete(url);pend.set(url,item);pump()}
+async function pump(){if(busy)return;busy=true;
+while(pend.size){const[url,{body,cb}]=pend.entries().next().value;pend.delete(url);show('保存しています…');
+try{const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body});const j=await r.json().catch(()=>({}));
+if(!r.ok||j.error){last.delete(url);show('保存できません: '+(j.error||r.status),true)}else{show('変更は自動で保存');if(cb)cb(j)}}catch(e){last.delete(url);show('サーバーに繋がらず保存できません',true)}}
+busy=false}
+function put(url,obj,cb){url=abs(url);const body=JSON.stringify(obj);if(last.get(url)===body)return;last.set(url,body);
+waiting.set(url,{body,cb});clearTimeout(timers.get(url));show('保存を待っています…');
+timers.set(url,setTimeout(()=>{timers.delete(url);const it=waiting.get(url);waiting.delete(url);enqueue(url,it)},WAIT))}
+function known(url,obj){last.set(abs(url),JSON.stringify(obj))}
+function beforeFlush(fn){hooks.push(fn)}
+function flush(){hooks.forEach(fn=>fn());timers.forEach(t=>clearTimeout(t));timers.clear();waiting.forEach((it,u)=>{pend.delete(u);pend.set(u,it)});waiting.clear();
+pend.forEach(({body},u)=>{let ok=false;try{ok=navigator.sendBeacon(u,new Blob([body],{type:'application/json'}))}catch(e){}
+if(!ok)fetch(u,{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},body}).catch(()=>{})});pend.clear()}
+return{put,known,flush,beforeFlush}})();
+addEventListener('pagehide',saveQueue.flush);addEventListener('beforeunload',saveQueue.flush);
+// このサーバーの中へのリンク（タブ・保存した版）を押したら、移る前に送り切る
+document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href]');if(a&&a.origin===location.origin&&!a.download)saveQueue.flush()},true);
+// ---------- プロジェクトのタブ ----------
+function renderTabs(){const P=D.project;if(!P){$('ptop').hidden=$('tabs').hidden=true;return}
+const stem=P.tabs[0].label;$('pname').textContent=P.name;$('psong').textContent=`元の曲 ${P.song.split('/').pop()} ・ ${fmt(P.tabs[0].duration)}`;
+const el=$('tabs');el.innerHTML='';P.tabs.forEach(t=>{const a=document.createElement('a');a.className='tab'+(t.key===D.key?' on':'');a.href=t.url;a.title=t.label;
+a.append(!t.key?'元の曲':t.label.startsWith(stem+'_')?t.label.slice(stem.length+1):t.label);
+if(t.applied||t.markers){const b=document.createElement('span');b.className='badge'+(t.applied?' ok':'');b.textContent=t.applied?'Resolve 済':'未反映';b.title=t.applied?'今のマーカーを Resolve に打ってある':'今のマーカーはまだ Resolve に打っていない';a.append(b)}
+const sm=document.createElement('small');sm.textContent=`${fmt(t.duration)} ・ マーカー ${t.markers} 本`;a.append(sm);el.append(a)})}
+async function reloadProject(){try{D.project=await fetch('/api/project').then(x=>x.json());renderTabs()}catch(e){}}
 const au=$('au');au.src=D.src;
 const T=D.duration, pct=t=>(100*t/T)+'%';
 const COL={intro:'#d6d3d1',outro:'#d6d3d1',verse:'#93c5fd',chorus:'#fca5a5',bridge:'#c4b5fd',solo:'#86efac',inst:'#86efac',break:'#fde68a',start:'#e7e5e4',end:'#e7e5e4'};
 const PAL=['#93c5fd','#fca5a5','#fde68a','#86efac','#c4b5fd','#f9a8d4','#67e8f9','#fdba74','#a5b4fc','#bef264'];
 const fmt=t=>Math.floor(t/60)+':'+(t%60).toFixed(1).padStart(4,'0');
 const DB=D.downbeats;
+renderTabs();
 const PV=[];  // 作ったプレビュー（tick から参照するので先に用意する）
 let CUTS=[],CUTT=[];  // 映像の切り替え点（曲のフレーム / 秒。tick から参照する）
 function pos(b){const i=Math.floor(b);if(i>=DB.length-1)return DB[DB.length-1];return DB[i]+(b-i)*(DB[i+1]-DB[i])}
@@ -144,7 +187,7 @@ function barAt(t,half){let i=DB.findIndex(x=>x>t);if(i<0)i=DB.length;i-=1;if(i<0
 function barExact(t){let i=DB.findIndex(x=>x>t);if(i<0)i=DB.length;i-=1;if(i<0)return 0;return i+(t-DB[i])/((DB[i+1]||T)-DB[i])}
 $('sub').textContent=`${Math.round(D.bpm)} BPM ・ ${D.bars.length} 小節 ・ ${fmt(T)}`+(D.cut_from?` ・ ${D.cut_from.song} を切った版（削除 ${D.cut_from.remove.join(', ')||'なし'}${D.cut_from.mute.length?' ・ 楽器を消す '+D.cut_from.mute.join(', '):''}）。拍と音ハメの候補は元の曲の解析をこの版の時刻へ移したもの。小節番号はこの版の頭から数え直している。赤い線がつなぎ目`:'');
 const TOG=[];  // クリックで「残す / 消す」を切り替える帯（serve で開いたとき）
-const EDIT=D.server&&!D.cut_from;  // 削除の編集ができる（切った版の画面では切り替え点だけを選ぶ）
+const EDIT=D.server&&D.key==='';  // 削除の編集ができるのは元の曲のタブだけ（保存した版のタブではマーカーだけを選ぶ）
 function block(el,t0,t1,txt,col,cb,bars){const d=document.createElement('div');d.style.left=pct(t0);d.style.width=`calc(${pct(t1-t0)} - 2px)`;d.style.background=col;d.title=txt+` (${fmt(t0)}–${fmt(t1)})`;
 if(EDIT&&bars){const pl=document.createElement('span');pl.className='pl';pl.textContent='▶';pl.title='ここから再生';pl.onclick=e=>{e.stopPropagation();cb()};d.append(pl,txt);d.title+=`・bar ${bars[0]}–${bars[1]}。クリックで残す / 消すを切り替え`;d.onclick=()=>toggle(bars[0],bars[1]);TOG.push({d,b0:bars[0],b1:bars[1]})}
 else{d.textContent=txt;d.onclick=cb}el.appendChild(d)}
@@ -165,7 +208,14 @@ const cv=$('cv');
 const draw=()=>drawWave(cv,D.peaks,T,D.bars.filter(b=>b.bar%barStep()==0).map(b=>b.start));
 draw();addEventListener('resize',()=>{draw();redrawPreviews()});
 const sc=$('scroller');
-function setZoom(z,anchorT,anchorX){z=Math.max(1,Math.min(24,z));const w0=$('wrap').clientWidth;if(anchorT===undefined){anchorT=T*(sc.scrollLeft+sc.clientWidth/2)/w0;anchorX=sc.clientWidth/2}Z=z;$('wrap').style.width=(Z*100)+'%';$('zl').textContent='×'+(Math.round(Z*10)/10);barLabels();draw();sc.scrollLeft=anchorT/T*$('wrap').clientWidth-anchorX}
+// 表示の状態（拡大率と左端の時刻）はタブごとにプロジェクトへ保存する
+const viewNow=()=>({zoom:Math.round(Z*1000)/1000,left:Math.round(T*sc.scrollLeft/$('wrap').clientWidth*1000)/1000});
+let viewReady=false;  // 保存してあった表示へ戻し終えるまでは保存しない
+const saveView=()=>{if(viewReady)saveQueue.put('api/view',viewNow())};
+function setZoom(z,anchorT,anchorX){z=Math.max(1,Math.min(24,z));const w0=$('wrap').clientWidth;if(anchorT===undefined){anchorT=T*(sc.scrollLeft+sc.clientWidth/2)/w0;anchorX=sc.clientWidth/2}Z=z;$('wrap').style.width=(Z*100)+'%';$('zl').textContent='×'+(Math.round(Z*10)/10);barLabels();draw();sc.scrollLeft=anchorT/T*$('wrap').clientWidth-anchorX;saveView()}
+sc.addEventListener('scroll',saveView);saveQueue.beforeFlush(saveView);
+if(D.view&&D.view.zoom>1){setZoom(D.view.zoom);sc.scrollLeft=(D.view.left||0)/T*$('wrap').clientWidth}
+saveQueue.known('api/view',viewNow());viewReady=true;
 $('zin').onclick=()=>setZoom(Z*1.6);$('zout').onclick=()=>setZoom(Z/1.6);$('zfit').onclick=()=>setZoom(1);
 sc.addEventListener('wheel',e=>{if(!(e.metaKey||e.ctrlKey))return;e.preventDefault();const r=sc.getBoundingClientRect();const x=e.clientX-r.left;const t=T*(sc.scrollLeft+x)/$('wrap').clientWidth;setZoom(Z*Math.exp(-e.deltaY*0.004),t,x)},{passive:false});
 const vol=$('vol');vol.value=localStorage.getItem('beatcut-vol')||0.8;
@@ -204,10 +254,10 @@ $('bGap').addEventListener('input',()=>{$('bGapV').textContent=$('bGap').value;v
 try{const ac=new (window.AudioContext||window.webkitAudioContext)();const l=(ac.outputLatency||ac.baseLatency||0)*1000;if(l)$('bLat').value=Math.round(l);ac.close()}catch(e){}
 function flashTick(){if(!CUTT.length)return;const t=au.currentTime-(+$('bLat').value||0)/1000;let lo=0,hi=CUTT.length;while(lo<hi){const m=(lo+hi)>>1;if(CUTT[m]<=t)lo=m+1;else hi=m}const f=$('flash');const k=lo;const on=k%2===1;f.style.background=on?'#b45309':'#1e3a8a';f.textContent=on?'B':'A'}
 // ---------- 音ハメを選ぶ（拡大波形・全体マップ・タップ） ----------
-const PK_KEY='beatcut-picks:'+D.name;
-let PICKS=(D.server?(D.picks||[]):JSON.parse(localStorage.getItem(PK_KEY)||'null')||D.picks||[]).slice().sort((a,b)=>a-b);
+const MK=D.markers||{};
+let PICKS=(MK.picks||[]).slice().sort((a,b)=>a-b);
 if(D.cut_from?.picks_from_song)$('pSaved').textContent=`（${D.cut_from.song} で選んだ点のうち、残した所を移した案。まだ保存していない）`;
-const UNDO=[];let visCache=null,focusT=null,hoverT=null,lastPan=0,saveTimer=null;
+const UNDO=[];let visCache=null,focusT=null,hoverT=null,lastPan=0;
 const BARLEN=(()=>{const d=DB.slice(1).map((x,i)=>x-DB[i]).sort((a,b)=>a-b);return d[Math.floor(d.length/2)]||2})();
 const PF=D.peaks_fine||D.peaks;
 let VT0=0;  // 拡大している所の頭（秒）
@@ -222,8 +272,10 @@ function visHits(){const a=allHits();if(visCache)return visCache;const mg=+$('bG
 const isPicked=t=>PICKS.some(p=>Math.abs(p-t)<0.002);
 function setPicks(np,fromUndo){if(!fromUndo){UNDO.push(PICKS.slice());if(UNDO.length>200)UNDO.shift()}PICKS=[...new Set(np.map(t=>Math.round(t*1e4)/1e4))].sort((a,b)=>a-b);refreshCuts();savePicks()}
 function togglePick(t){setPicks(isPicked(t)?PICKS.filter(p=>Math.abs(p-t)>=0.002):[...PICKS,t])}
-function savePicks(){$('pSaved').textContent='';clearTimeout(saveTimer);saveTimer=setTimeout(async()=>{if(!D.server){localStorage.setItem(PK_KEY,JSON.stringify(PICKS));$('pSaved').textContent='（このブラウザに保存）';return}
-try{const r=await fetch('api/picks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({picks:PICKS})}).then(x=>x.json());$('pSaved').textContent=r.error?'保存できません: '+r.error:'（保存しました）'}catch(e){$('pSaved').textContent='（サーバーに繋がらず保存できません）'}},600)}
+// マーカーの状態（拍のマーカーの間隔・合わせる所・前倒し、外した拍のマーカー、手で選んだマーカー）をタブごとに保存する
+function markerState(){const iv=$('bEvery').value;return{interval:iv==='hits'?(MK.interval||'bar'):iv,align:$('bAlign').value,lead:+$('bLead').value||0,excluded:MK.excluded||[],picks:PICKS}}
+function savePicks(){$('pSaved').textContent='';saveMarkers()}
+function saveMarkers(){saveQueue.put('api/markers',markerState(),()=>{$('pSaved').textContent='（保存しました）'})}
 function heardT(){return au.currentTime-(+$('bLat').value||0)/1000}
 // T: 押した瞬間に近い候補を選ぶ。人は少し早くも遅くも押すので前後 0.15 秒から、近さと目立ち方で選ぶ
 function tap(){const t=heardT();let best=null,bs=-1e9;visHits().forEach(h=>{const d=Math.abs(h.t-t);if(d<=0.15){const sc=h.score-d*4;if(sc>bs){bs=sc;best=h}}});const pt=best?best.t:Math.round(t*1e4)/1e4;focusT=pt;if(!isPicked(pt))setPicks([...PICKS,pt]);$('pHover').textContent='選んだ: '+fmt(pt)+' ・ bar '+barExact(pt).toFixed(2)+(best?'':'（近くに候補が無いので押した所に置いた）')}
@@ -292,9 +344,12 @@ else if(k==='p'||k==='P'){if(focusT!=null){e.preventDefault();play(au,focusT-1.5
 else if(k==='z'||k==='Z'){e.preventDefault();if(UNDO.length)setPicks(UNDO.pop(),true)}});
 addEventListener('resize',drawPicker);
 document.querySelectorAll('#picker button,#pp').forEach(b=>b.addEventListener('click',()=>b.blur()));
+if(MK.interval)$('bEvery').value=MK.interval;if(MK.align)$('bAlign').value=MK.align;if(MK.lead!==undefined)$('bLead').value=MK.lead;
+['bEvery','bAlign','bLead'].forEach(id=>$(id).addEventListener('input',saveMarkers));
+saveQueue.known('api/markers',markerState());
 refreshCuts();
 if(!D.attacks)$('beatp').hidden=true;
-if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('api/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({every:$('bEvery').value,align:$('bAlign').value,lead:+$('bLead').value||0,picks:PICKS})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個のクリップマーカーを打ちました（${r.fps}fps。クリップを動かしても付いてくる。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
+if(D.server){$('bRes').hidden=false;$('bRes').onclick=async()=>{$('bRes').disabled=true;$('bMsg').textContent='Resolve に打っています…';try{const r=await fetch('api/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({state:markerState()})}).then(x=>x.json());$('bMsg').innerHTML=r.error?`<span class="err">${r.error}</span>`:`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個のクリップマーカーを打ちました（${r.fps}fps。クリップを動かしても付いてくる。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`}catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}$('bRes').disabled=false}}
 
 // ---------- 編集とプレビュー（beatcut serve で開いたときだけ） ----------
 const rmRows=[],muRows=[];
@@ -302,7 +357,10 @@ const INSTR=['guitar','piano','vocals','drums','bass','other'];
 function numInput(v,cb){const i=document.createElement('input');i.type='number';i.step='0.5';i.min='0';i.value=v;i.oninput=cb;return i}
 function addRm(a,b,noRefresh){const row=document.createElement('div');row.className='row';const A=numInput(a,ovs),B=numInput(b,ovs);const x=document.createElement('button');x.textContent='×';x.onclick=()=>{row.remove();rmRows.splice(rmRows.indexOf(o),1);ovs()};const lab=document.createElement('span');lab.className='hint';const o={A,B,lab};row.append('bar',A,'〜',B,x,lab);$('rm').appendChild(row);rmRows.push(o);if(!noRefresh)ovs()}
 function addMu(n,a,b){const row=document.createElement('div');row.className='row';const S=document.createElement('select');INSTR.forEach(k=>{const op=document.createElement('option');op.value=op.textContent=k;S.appendChild(op)});S.value=n;S.onchange=ovs;const A=numInput(a,ovs),B=numInput(b,ovs);const x=document.createElement('button');x.textContent='×';const o={S,A,B};x.onclick=()=>{row.remove();muRows.splice(muRows.indexOf(o),1);ovs()};row.append(S,'bar',A,'〜',B,x);$('mu').appendChild(row);muRows.push(o);ovs()}
-function spec(){return{remove:rmRows.filter(o=>o.A.value!==''&&o.B.value!=='').map(o=>`${+o.A.value}-${+o.B.value}`),mute:muRows.filter(o=>o.A.value!==''&&o.B.value!=='').map(o=>`${o.S.value}:${+o.A.value}-${+o.B.value}`),search:$('search').checked,trim:$('trim').checked}}
+function spec(){return{remove:rmRows.filter(o=>o.A.value!==''&&o.B.value!=='').map(o=>`${+o.A.value}-${+o.B.value}`),mute:muRows.filter(o=>o.A.value!==''&&o.B.value!=='').map(o=>`${o.S.value}:${+o.A.value}-${+o.B.value}`),search:$('search').checked,trim:$('trim').checked,xfade_ms:D.edit?.xfade_ms??20}}
+// 削除の編集を入力へ戻す（読み込み時は保存しない）
+let editReady=false;
+function loadEdit(sp){const ready=editReady;editReady=false;$('rm').innerHTML='';rmRows.length=0;$('mu').innerHTML='';muRows.length=0;(sp.remove||[]).forEach(x=>{const[a,b]=x.split('-');addRm(+a,+b,true)});(sp.mute||[]).forEach(x=>{const[n,rg]=x.split(':');const[a,b]=rg.split('-');addMu(n,+a,+b)});$('search').checked=sp.search!==false;$('trim').checked=sp.trim!==false;editReady=ready;ovs()}
 function intervals(){const iv=rmRows.map(o=>[+o.A.value,+o.B.value]).filter(([a,b])=>o_ok(a,b)).sort((x,y)=>x[0]-y[0]);const m=[];iv.forEach(([a,b])=>{if(m.length&&a<=m[m.length-1][1])m[m.length-1][1]=Math.max(m[m.length-1][1],b);else m.push([a,b])});return m}
 function o_ok(a,b){return Number.isFinite(a)&&Number.isFinite(b)&&b>a}
 function setIntervals(iv){$('rm').innerHTML='';rmRows.length=0;iv.forEach(([a,b])=>addRm(a,b,true));ovs()}
@@ -311,7 +369,8 @@ function toggle(a,b){let iv=intervals();if(covered(a,b)){const out=[];iv.forEach
 iv.sort((x,y)=>x[0]-y[0]);const m=[];iv.forEach(([x,y])=>{if(m.length&&x<=m[m.length-1][1])m[m.length-1][1]=Math.max(m[m.length-1][1],y);else m.push([x,y])});setIntervals(m)}
 function ovs(){const el=$('ovs');el.innerHTML='';
 const iv=intervals();TOG.forEach(t=>{const full=iv.some(([x,y])=>x<=t.b0&&t.b1<=y);const part=!full&&iv.some(([x,y])=>x<t.b1&&y>t.b0);t.d.classList.toggle('off',full);t.d.classList.toggle('part',part)});
-if(EDIT){const cutT=iv.reduce((s,[a,b])=>s+pos(b)-pos(a),0);$('remain').textContent=iv.length?`残り ${fmt(T-cutT)}（元 ${fmt(T)}、${fmt(cutT)} 削除）`:''}rmRows.forEach(o=>{const a=+o.A.value,b=+o.B.value;if(!(b>a)){o.lab.textContent='';return}const t0=pos(a),t1=pos(b);o.lab.textContent=`${fmt(t0)}〜${fmt(t1)}（${(t1-t0).toFixed(1)} 秒）`;const d=document.createElement('div');d.className='ov cut';d.style.left=pct(t0);d.style.width=pct(t1-t0);el.appendChild(d)});muRows.forEach(o=>{const a=+o.A.value,b=+o.B.value;if(!(b>a))return;const d=document.createElement('div');d.className='ov mute';d.style.left=pct(pos(a));d.style.width=pct(pos(b)-pos(a));d.title=o.S.value+' を消す';el.appendChild(d)})}
+if(EDIT){const cutT=iv.reduce((s,[a,b])=>s+pos(b)-pos(a),0);$('remain').textContent=iv.length?`残り ${fmt(T-cutT)}（元 ${fmt(T)}、${fmt(cutT)} 削除）`:''}rmRows.forEach(o=>{const a=+o.A.value,b=+o.B.value;if(!(b>a)){o.lab.textContent='';return}const t0=pos(a),t1=pos(b);o.lab.textContent=`${fmt(t0)}〜${fmt(t1)}（${(t1-t0).toFixed(1)} 秒）`;const d=document.createElement('div');d.className='ov cut';d.style.left=pct(t0);d.style.width=pct(t1-t0);el.appendChild(d)});muRows.forEach(o=>{const a=+o.A.value,b=+o.B.value;if(!(b>a))return;const d=document.createElement('div');d.className='ov mute';d.style.left=pct(pos(a));d.style.width=pct(pos(b)-pos(a));d.title=o.S.value+' を消す';el.appendChild(d)});
+if(EDIT&&editReady)saveQueue.put('/api/edit',spec())}
 let drag=null;
 cv.addEventListener('mousedown',e=>{const r=cv.getBoundingClientRect();drag={x:e.clientX,t:T*(e.clientX-r.left)/r.width,half:e.altKey}});
 addEventListener('mousemove',e=>{if(!drag||!EDIT)return;if(Math.abs(e.clientX-drag.x)<6)return;const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;let s=$('selov');if(!s){s=document.createElement('div');s.id='selov';s.className='ov sel';$('wrap').appendChild(s)}const a=pos(barAt(Math.min(t,drag.t),drag.half||e.altKey)),b=pos(barAt(Math.max(t,drag.t),drag.half||e.altKey));s.style.left=pct(a);s.style.width=pct(b-a)});
@@ -322,9 +381,9 @@ function playPv(r,t){const pa=$('pa');if(pa.dataset.id!==r.id){pa.src=r.url;pa.d
 function card(r,sp){const c=document.createElement('div');c.className='card';c.id='pv'+r.id;const nw=r.joins.filter(j=>j.warnings.length).length;
 c.innerHTML=`<h3>版 ${r.id}<span class="hint">${fmt(r.duration)}（元 ${fmt(T)}）・ 削除 ${sp.remove.join(', ')||'なし'}${sp.mute.length?' ・ 楽器を消す '+sp.mute.join(', '):''}${sp.search?'':' ・ 探索なし'}${r.trimmed&&(r.trimmed[0]||r.trimmed[1])?` ・ 無音を削除（前 ${r.trimmed[0].toFixed(2)} 秒・後ろ ${r.trimmed[1].toFixed(2)} 秒）`:''}</span><span class="${nw?'warn':'ok'}">${nw?'⚠ 警告 '+nw+' 件':'警告なし'}</span></h3>`;
 const ctl=document.createElement('div');ctl.className='ctl';const pb=document.createElement('button');pb.textContent='▶ 頭から';pb.onclick=()=>playPv(r,0);const st=document.createElement('button');st.textContent='❚❚ 停止';st.onclick=()=>$('pa').pause();ctl.append(pb,st);
-const back=document.createElement('button');back.textContent='この設定を編集に戻す';back.onclick=()=>{[...rmRows].forEach(()=>{});$('rm').innerHTML='';rmRows.length=0;$('mu').innerHTML='';muRows.length=0;sp.remove.forEach(x=>{const[a,b]=x.split('-');addRm(+a,+b)});sp.mute.forEach(x=>{const[n,rg]=x.split(':');const[a,b]=rg.split('-');addMu(n,+a,+b)});$('search').checked=sp.search;$('trim').checked=sp.trim!==false;$('edit').scrollIntoView({behavior:'smooth'})};ctl.append(back);
+const back=document.createElement('button');back.textContent='この設定を編集に戻す';back.onclick=()=>{loadEdit(sp);$('edit').scrollIntoView({behavior:'smooth'})};ctl.append(back);
 const sv=document.createElement('button');sv.className='pri';sv.textContent='保存';sv.title='設定と中身のハッシュが分かる名前で書き出す（名前から同じ物を作り直せる。同じ中身のファイルが既にあれば書かない）';const msg=document.createElement('span');msg.className='hint';msg.textContent=r.name+'_<ハッシュ>.wav';
-sv.onclick=async()=>{sv.disabled=true;const res=await fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:r.id})}).then(x=>x.json());sv.disabled=false;if(res.error){msg.textContent=res.error;return}msg.textContent=(res.written?'保存しました: ':'同じ中身のファイルがあるので書き出しませんでした: ')+res.path+' ';const a=document.createElement('a');a.className='go';a.href=res.beats;a.target='_blank';a.textContent='この版で切り替え点・音ハメを選ぶ ↗';a.title='保存したファイルの拍と音ハメの候補（元の曲の解析を移したもの）で選び、Resolve ではこのファイルのクリップに打つ';msg.append(a)};ctl.append(sv,msg);c.appendChild(ctl);
+sv.onclick=async()=>{sv.disabled=true;const res=await fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:r.id})}).then(x=>x.json());sv.disabled=false;if(res.error){msg.textContent=res.error;return}msg.textContent=(res.written?'保存しました: ':'同じ中身のファイルがあるので書き出しませんでした: ')+res.path+' ';const a=document.createElement('a');a.className='go';a.href=res.tab;a.textContent='この版のタブを開く →';a.title='保存したファイルの拍と音ハメの候補（元の曲の解析を移したもの）でマーカーを選び、Resolve ではこのファイルのクリップに打つ';msg.append(a);reloadProject()};ctl.append(sv,msg);c.appendChild(ctl);
 const w=document.createElement('div');w.className='wrap';const pcv=document.createElement('canvas');pcv.style.height='70px';w.appendChild(pcv);
 r.joins.forEach(j=>{const m=document.createElement('div');m.className='jm'+(j.warnings.length?' w':'');m.style.left=(100*j.t_out/r.duration)+'%';w.appendChild(m)});
 const head=document.createElement('div');head.className='head';head.style.display='none';w.appendChild(head);c.appendChild(w);
@@ -338,6 +397,9 @@ $('pvs').prepend(c);const p={r,cv:pcv,head};PV.push(p);requestAnimationFrame(()=
 if(EDIT){$('edit').hidden=false;$('wlabel').textContent='波形（クリックで再生・ドラッグで削除範囲を追加）';
 document.querySelectorAll('.lname').forEach(l=>{if(l.textContent.startsWith('セクション'))l.textContent='セクション（allin1 の推定。クリックで残す / 消す、▶ で再生）';if(l.textContent.startsWith('4 小節'))l.textContent='4 小節ごとのフレーズ（同じ文字 = 似たメロディと和音。クリックで残す / 消す）'});
 $('addrm').onclick=()=>addRm('','');$('addmu').onclick=()=>addMu('guitar','','');
+$('search').addEventListener('change',ovs);$('trim').addEventListener('change',ovs);
+loadEdit(D.edit||{});saveQueue.known('/api/edit',spec());editReady=true;
+(D.previews||[]).forEach(p=>card(p,p.settings));
 $('go').onclick=async()=>{const sp=spec();if(!sp.remove.length&&!sp.trim){$('status').innerHTML='<span class="err">削除する範囲を入れてください</span>';return}$('go').disabled=true;$('status').textContent='作っています…（初めて使う楽器の分離は数分かかる）';const t0=performance.now();
-try{const res=await fetch('/api/cut',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sp)}).then(x=>x.json());if(res.error){$('status').innerHTML=`<span class="err">${res.error}</span>`}else if(res.same){$('status').textContent=`版 ${res.same} と同じ音なので、新しい版は作りませんでした`;const o=$('pv'+res.same);if(o){o.scrollIntoView({behavior:'smooth',block:'center'});o.classList.remove('flash');void o.offsetWidth;o.classList.add('flash')}}else{$('status').textContent=`版 ${res.id} を作りました（${((performance.now()-t0)/1000).toFixed(1)} 秒）`;card(res,sp)}}catch(e){$('status').innerHTML=`<span class="err">サーバーに繋がりません（beatcut serve は動いていますか）</span>`}$('go').disabled=false}}
+try{const res=await fetch('/api/cut',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(sp)}).then(x=>x.json());if(res.error){$('status').innerHTML=`<span class="err">${res.error}</span>`}else if(res.same){$('status').textContent=`版 ${res.same} と同じ音なので、新しい版は作りませんでした`;const o=$('pv'+res.same);if(o){o.scrollIntoView({behavior:'smooth',block:'center'});o.classList.remove('flash');void o.offsetWidth;o.classList.add('flash')}}else{$('status').textContent=`版 ${res.id} を作りました（${((performance.now()-t0)/1000).toFixed(1)} 秒）`;card(res,res.settings||sp)}}catch(e){$('status').innerHTML=`<span class="err">サーバーに繋がりません（beatcut serve は動いていますか）</span>`}$('go').disabled=false}}
 </script>
