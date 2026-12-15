@@ -211,25 +211,36 @@ def ensure_stems(project: Project, model: str) -> None:
         shutil.rmtree(_work(project), ignore_errors=True)
 
 
+def _allin1_inputs(project: Project) -> Path:
+    """allin1 に渡す分離音（work/demix/htdemucs/track/*.wav）を、凍結した stems/htdemucs の FLAC から作る.
+
+    分離したばかりでも、途中から続けるときでも、allin1 は同じ作り方の入力を読む。
+    """
+    import shutil
+
+    import soundfile as sf
+
+    demix = _work(project) / "demix"
+    track = demix / "htdemucs" / "track"
+    shutil.rmtree(track, ignore_errors=True)
+    track.mkdir(parents=True)
+    for n in STEMS:
+        x, sr = sf.read(str(stem_path(project, "htdemucs", n)), always_2d=True)
+        if sr != 44100:
+            import librosa
+
+            x = librosa.resample(x.T, orig_sr=sr, target_sr=44100).T
+        sf.write(str(track / f"{n}.wav"), x, 44100, subtype="PCM_16")
+    return demix
+
+
 def _allin1(project: Project) -> dict:
     """allin1 で拍・小節の頭・セクションを推定する。Demucs の分離音は stems/htdemucs のものを渡す."""
     _install_natten_shim()
     import allin1
-    import soundfile as sf
 
     wav = _work_wav(project)
-    demix = _work(project) / "demix"
-    track = demix / "htdemucs" / "track"
-    track.mkdir(parents=True, exist_ok=True)
-    for n in STEMS:
-        w = track / f"{n}.wav"
-        if not w.exists():
-            x, sr = sf.read(str(stem_path(project, "htdemucs", n)), always_2d=True)
-            if sr != 44100:
-                import librosa
-
-                x = librosa.resample(x.T, orig_sr=sr, target_sr=44100).T
-            sf.write(str(w), x, 44100, subtype="PCM_16")
+    demix = _allin1_inputs(project)
     print("allin1 で構成を解析しています…", file=sys.stderr)
     # 解析モデルは MPS の一部演算に未対応なので CPU で動かす（1 曲 1 分ほど）
     r = allin1.analyze(str(wav), device="cpu", demix_dir=str(demix), spec_dir=str(_work(project) / "spec"),

@@ -1,5 +1,6 @@
 import json
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -138,3 +139,56 @@ def test_ensure_stems_only_separates_missing_model(tmp_path, monkeypatch):
     analysis.ensure_stems(p, "htdemucs")
     analysis.ensure_stems(p, "htdemucs_6s")
     assert calls == ["htdemucs_6s"]
+
+
+def _fake_allin1(monkeypatch, seen):
+    """allin1 の代わりに、渡された分離音の中身を記録する."""
+    import hashlib
+    import sys
+    import types
+
+    def analyze(wav, demix_dir, **k):
+        d = {}
+        for f in sorted((Path(demix_dir) / "htdemucs" / "track").glob("*.wav")):
+            d[f.name] = hashlib.sha1(f.read_bytes()).hexdigest()
+        seen.append(d)
+        return types.SimpleNamespace(bpm=120, beats=[0.0], downbeats=[0.0], beat_positions=[1], segments=[])
+
+    monkeypatch.setitem(sys.modules, "allin1", types.SimpleNamespace(analyze=analyze))
+    monkeypatch.setattr(analysis, "_install_natten_shim", lambda: None)
+
+    def work_wav(project):
+        w = project.analysis_dir / "work" / "track.wav"
+        w.parent.mkdir(parents=True, exist_ok=True)
+        w.write_bytes(b"wav")
+        return w
+
+    monkeypatch.setattr(analysis, "_work_wav", work_wav)
+    monkeypatch.setattr(analysis, "_compute_analysis_json", lambda p: (analysis._allin1(p), _minimal(p))[1])
+
+
+def test_allin1_reads_same_inputs_fresh_and_resumed(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    sr = 48000  # 曲のサンプルレートが 44.1kHz でなく、分離音を再サンプルして置く場合
+    rng = np.random.default_rng(1)
+    stems = {n: 0.1 * rng.standard_normal((sr, 2)) for n in analysis.STEMS}
+
+    def sep(project, model):
+        track = project.analysis_dir / "work" / "demix" / model / "track"
+        track.mkdir(parents=True, exist_ok=True)
+        for n in analysis.MODEL_STEMS[model]:
+            x = stems.get(n, np.zeros((sr, 2)))
+            sf.write(str(track / f"{n}.wav"), x[: 44100], 44100, subtype="FLOAT")  # Demucs 自身の出力
+            out = analysis.stem_path(project, model, n)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(out), x, sr, format="FLAC", subtype="PCM_24")
+
+    seen = []
+    _fake_allin1(monkeypatch, seen)
+    monkeypatch.setattr(analysis, "_separate", sep)
+    (p.analysis_dir / "analysis.json").unlink()
+    shutil.rmtree(p.stems_dir / "htdemucs")
+    analysis.run_into(p)  # 分離から
+    (p.analysis_dir / "analysis.json").unlink()
+    analysis.run_into(p)  # 凍結した分離音から続ける
+    assert len(seen) == 2 and len(seen[0]) == 4 and seen[0] == seen[1]

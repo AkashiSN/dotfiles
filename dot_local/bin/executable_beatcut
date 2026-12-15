@@ -50,7 +50,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "beatcut"))
 
 from beatcut.analysis import _default_dir, _picks_path, load, run_into  # noqa: E402
-from beatcut.cutter import Cutter, _mmss, _save_cut_map, default_name, place_by_hash, song_data  # noqa: E402
+from beatcut.cutter import Cutter, _cut_map, _mmss, _save_cut_map, default_name, place_by_hash, song_data  # noqa: E402
 from beatcut.markers import _cut_points, _markers_edl, _parse_tc, _resolve_markers, _tc  # noqa: E402
 from beatcut.project import Project, ProjectError  # noqa: E402
 from beatcut.server import serve  # noqa: E402
@@ -95,17 +95,26 @@ def beats_cmd(args):
 
 
 def analyze(args):
-    """曲のプロジェクト（<曲名>.beatcut/）を開き（無ければ作り）、解析を analysis/ に置く。そろっていれば計算し直さない."""
-    try:
-        p, _ = Project.for_input(Path(args.song))
-        run_into(p)
-        out = load(p)
-    except ProjectError as e:
-        sys.exit(str(e))
+    """曲のプロジェクト（<曲名>.beatcut/）を開き（無ければ作り）、解析を analysis/ に置く。そろっていれば計算し直さない.
+
+    切った版は解析せず、プロジェクトも作らない（元の曲の解析を切った版の時刻へ移したものを使う）。
+    """
+    song = Path(args.song).resolve()
+    if _cut_map(song):
+        out = song_data(song)
+        where = f"{out['cut_from']['song']} の解析を移したもの"
+    else:
+        try:
+            p, _ = Project.for_input(song)
+            run_into(p)
+            out = load(p)
+        except ProjectError as e:
+            sys.exit(str(e))
+        where = str(p.analysis_dir)
     for s in out["sections"]:
         print(f"[{s['index']:2d}] bar {s['bar0']:3d}-{s['bar1']:3d}  {s['start']:7.2f}-{s['end']:7.2f}s  {s['label']}")
     print("phrases: " + " ".join(f"{ph['bar0']}:{ph['group']}" for ph in out["phrases"]))
-    print(f"→ {p.analysis_dir}")
+    print(f"→ {where}")
 
 
 def _join_line(j):
