@@ -1,0 +1,68 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>beatcut</title>
+<style>
+:root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#ededed;--mut:#9a9a9a;--line:#2c2c2c;--acc:#fb923c;--card:#1f1f1f}}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"Hiragino Sans",sans-serif}
+main{max-width:760px;margin:0 auto;padding:28px 24px 60px}
+h1{font-size:20px;margin:0 0 14px}h2{font-size:16px;margin:24px 0 8px}
+button{font:inherit;color:var(--fg);padding:4px 12px;border-radius:6px;border:1px solid var(--line);background:transparent;cursor:pointer}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}button:disabled{opacity:.5;cursor:default}
+.ctl{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:8px 0}
+li .what{flex:1;min-width:0}
+li .name{font-weight:600;color:var(--acc);background:none;border:none;padding:0;text-align:left;cursor:pointer}
+li .path{font-size:12px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+li.missing{opacity:.5}li.missing .name{color:var(--fg);cursor:default}
+li .when{font-size:12px;color:var(--mut);white-space:nowrap}
+.mut{color:var(--mut)}.err{color:#dc2626}
+</style>
+<main>
+<h1>beatcut</h1>
+<div class="ctl">
+<button class="pri" id="pickSong" hidden>曲を開く</button>
+<button id="pickProject" hidden>プロジェクトを開く</button>
+</div>
+<h2>最近のプロジェクト</h2>
+<p class="err" id="msg"></p>
+<ul id="list"></ul>
+<p class="mut" id="empty" hidden>まだプロジェクトを開いていません（beatcut &lt;曲&gt; で開くと、ここに並びます）。</p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const post=(path,body)=>fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(x=>x.json());
+const when=t=>new Date(t*1000).toLocaleString('ja-JP',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+const offline='サーバーに繋がりません（beatcut は動いていますか）';
+
+async function openProject(id){
+  $('msg').textContent='';
+  try{const r=await post('/api/open',{id});if(r.error){$('msg').textContent=r.error;return}location.href=r.url}
+  catch(e){$('msg').textContent=offline}
+}
+async function hide(id){
+  try{const r=await post('/api/recent/hide',{id});if(r.error){$('msg').textContent=r.error;return}load()}
+  catch(e){$('msg').textContent=offline}
+}
+function row(p){
+  const li=document.createElement('li');if(!p.exists)li.className='missing';
+  const what=document.createElement('div');what.className='what';
+  const name=p.exists?document.createElement('button'):document.createElement('span');
+  name.className='name';name.textContent=p.name;
+  if(p.exists){name.title='開く';name.onclick=()=>openProject(p.id)}
+  const path=document.createElement('div');path.className='path';path.textContent=p.root;path.title=p.root;
+  what.append(name,path);
+  const when_=document.createElement('span');when_.className='when';
+  when_.textContent=p.exists?when(p.last_opened):'見つかりません';
+  const h=document.createElement('button');h.textContent='一覧から外す';h.title='項目は消さず、一覧に出さないだけ';
+  h.onclick=()=>hide(p.id);
+  li.append(what,when_,h);return li;
+}
+async function load(){
+  try{const r=await fetch('/api/recent').then(x=>x.json());
+    $('list').replaceChildren(...r.projects.map(row));$('empty').hidden=r.projects.length>0}
+  catch(e){$('msg').textContent=offline}
+}
+load();
+</script>

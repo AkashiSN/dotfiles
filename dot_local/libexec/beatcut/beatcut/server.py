@@ -13,6 +13,7 @@ import re
 import sys
 import tempfile
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote
@@ -22,13 +23,74 @@ from .analysis import _peaks_of
 from .cutter import Cutter, cut_data, default_name, flac_to_wav, save_cut
 from .markers import (INTERVALS, MarkerState, apply_resolve, export, fps_of, load_state, merged, save_state,
                       state_hash, to_frames)
-from .project import Project, ProjectError, file_sha1
+from .project import Project, ProjectError, file_sha1, resolve_input
 from .registry import Registry
 
 # 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/beatcut/page.html に置く。
 # __TITLE__ と __DATA__ をタブの名前と埋め込むデータに置き換えて使う
 PAGE = Path(__file__).resolve().parent.parent / "page.html"
+# 開始画面（最近のプロジェクトの一覧）。データは /api/recent から読む
+START = Path(__file__).resolve().parent.parent / "start.html"
 AUDIO_TYPES = {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}
+API_VERSION = 1
+
+# 解析が済んでいないプロジェクトの画面。__TITLE__ と __DATA__（{"id", "name", "analysis"}）を置き換えて使う。
+# 解析を待っている・解析中なら /api/status を 2 秒ごとに見て、終わったら開き直す
+STATUS_PAGE = """<!doctype html><html lang="ja"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__ の解析</title>
+<style>
+:root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#ededed;--mut:#9a9a9a;--line:#2c2c2c;--acc:#fb923c;--card:#1f1f1f}}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"Hiragino Sans",sans-serif}
+main{max-width:760px;margin:0 auto;padding:28px 24px 60px}h1{font-size:20px;margin:14px 0 8px}a{color:var(--acc)}
+pre{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px}
+button{font:inherit;padding:4px 12px;border-radius:6px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}.mut{color:var(--mut)}
+</style>
+<main>
+<a href="/">← プロジェクト一覧へ</a>
+<h1 id="name"></h1>
+<p id="msg"></p>
+<pre id="err" hidden></pre>
+<p><button id="go" hidden></button> <span class="mut" id="note"></span></p>
+</main>
+<script>
+const D=__DATA__;
+const STAGES={stems:'楽器の分離',vocals:'歌の分離',features:'特徴量',structure:'構成の解析',hits:'音ハメの候補',view:'画面用のデータ'};
+const $=id=>document.getElementById(id);
+$('name').textContent=D.name;
+function show(a){
+  const wait='終わるとこの画面を開き直します。';
+  const msg={queued:'解析の順番を待っています。'+wait,
+    running:(a.stage?'解析しています（'+(STAGES[a.stage]||a.stage)+'）。':'解析を始めています。')+wait,
+    failed:'解析に失敗しました。もう一度解析すると、できあがった分離音はそのまま使い、特徴量と画面用のデータは作り直します。',
+    missing:'解析されていません。',
+    frozen_error:'解析の成果物に不備があります。この画面からは作り直しません（作り直すと拍やつなぎ目が変わるため）。下の直し方に従ってください。'};
+  $('msg').textContent=msg[a.status]||a.status;
+  $('err').hidden=!a.error;$('err').textContent=a.error||'';
+  const retry={failed:'もう一度解析する',missing:'解析する'}[a.status];
+  $('go').hidden=!retry;$('go').textContent=retry||'';
+}
+$('go').onclick=async()=>{
+  $('go').disabled=true;
+  try{const r=await fetch('/api/analyze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:D.id})}).then(x=>x.json());
+    if(r.error){$('note').textContent=r.error;$('go').disabled=false}else location.reload()}
+  catch(e){$('note').textContent='サーバーに繋がりません（beatcut は動いていますか）';$('go').disabled=false}
+};
+show(D.analysis);
+if(D.analysis.status==='queued'||D.analysis.status==='running'){
+  setInterval(async()=>{
+    try{const st=await fetch('/api/status').then(x=>x.json());
+      const j=(st.jobs||[]).find(j=>j.id===D.id&&j.kind==='analyze');
+      if(!j||j.status==='done'||j.status==='failed'){location.reload();return}
+      $('note').textContent='';show({status:j.status,stage:j.stage,error:null})}
+    catch(e){$('note').textContent='サーバーに繋がりません（beatcut は動いていますか）'}
+  },2000);
+}
+</script>
+"""
 
 
 def tab_url(base: str, key: str) -> str:
@@ -36,9 +98,20 @@ def tab_url(base: str, key: str) -> str:
     return base + ("o/" if not key else f"v/{quote(key)}/")
 
 
+def _fill(template: str, title: str, data: dict) -> str:
+    return template.replace("__TITLE__", html.escape(title)).replace(
+        "__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
+
+
 def _render(payload: dict) -> str:
-    return PAGE.read_text(encoding="utf-8").replace("__TITLE__", html.escape(payload["name"])).replace(
-        "__DATA__", json.dumps(payload, ensure_ascii=False).replace("</", "<\\/"))
+    return _fill(PAGE.read_text(encoding="utf-8"), payload["name"], payload)
+
+
+def _gone_page(msg: str) -> str:
+    return ('<!doctype html><html lang="ja"><meta charset="utf-8"><title>プロジェクトが見つかりません</title>'
+            f'<main style="font:14px/1.6 sans-serif;max-width:760px;margin:28px auto;padding:0 24px">'
+            f'<p>{html.escape(msg)}</p><p>一覧から外すか、プロジェクトを開き直してください。</p>'
+            '<p><a href="/">← プロジェクト一覧へ</a></p></main>')
 
 
 def _settings(body: dict) -> dict:
@@ -265,43 +338,132 @@ class App:
         return dict(path=str(dst), written=written, tab=self.tab_url(dst.stem))
 
 
+class ProjectGone(Exception):
+    """登録簿にある id のプロジェクトが、記録したルートに無い（移した・消した・プロジェクトでなくなった）."""
+
+
 class Hub:
     """サーバーが開いているプロジェクト。登録簿の id からプロジェクトを解き、ルートごとに App を 1 つだけ持つ.
 
     App は作り直さない（自動保存の順番の番号や、つなぎ直しの鍵を、そのプロジェクトの間でいつも同じものにする）。
+    解析の状態はメモリに持たず、聞かれるたびに analysis.json と待ち行列（jobs）から決める。
     """
 
-    def __init__(self, registry: Registry, resolve=None):
+    def __init__(self, registry: Registry, resolve=None, *, jobs=None):
         self.registry = registry
         self.resolve = resolve  # App へ渡す Resolve の代わりのオブジェクト
+        self.jobs = jobs  # 解析と分離の待ち行列（JobQueue）。None なら解析を入れられない
         self._lock = threading.Lock()
         self._apps: dict[Path, App] = {}  # プロジェクトのルート → App
         self._roots: dict[str, Path] = {}  # id → プロジェクトのルート
         self.last: str | None = None  # 最後に開いたプロジェクトの id
 
     def _app(self, pid: str, root: Path, project: Project | None = None) -> App:
-        """ルートの App。無ければ作る（呼ぶ側がロックを持つ）."""
+        """ルートの App。無ければ作る（呼ぶ側がロックを持つ）。ルートにプロジェクトが無ければ ProjectGone."""
         root = root.resolve()
         self._roots[pid] = root
+        if project is None and not (root / "project.json").is_file():
+            raise ProjectGone(f"プロジェクトが見つかりません（移したか消した）: {root}")
         if root not in self._apps:
-            self._apps[root] = App(project or Project.open(root), self.resolve, base=f"/p/{quote(pid)}/")
+            try:
+                project = project or Project.open(root)
+            except ProjectError as e:
+                raise ProjectGone(f"プロジェクトが見つかりません（{e}）") from None
+            self._apps[root] = App(project, self.resolve, base=f"/p/{quote(pid)}/")
         return self._apps[root]
 
     def app(self, pid: str) -> App:
-        """id のプロジェクトの App。メモリに無い id は登録簿を読み直して解く。知らない id なら KeyError."""
+        """id のプロジェクトの App。メモリに無い id は登録簿を読み直して解く.
+
+        知らない id なら KeyError、ルートにプロジェクトが無ければ ProjectGone。
+        """
+        return self._app_root(pid)[0]
+
+    def _app_root(self, pid: str) -> tuple[App, Path]:
+        """id のプロジェクトの App とルート（resolve 済み。待ち行列にはいつもこのルートを渡す）."""
         with self._lock:
             root = self._roots.get(pid) or self.registry.resolve(pid)
             if root is None:
                 raise KeyError(f"プロジェクト {pid} はありません")
-            return self._app(pid, root)
+            app = self._app(pid, root)
+            return app, self._roots[pid]
 
-    def open(self, project: Project, tab: str) -> str:
-        """プロジェクトを登録簿へ記録し、開くタブの URL（パス）を返す."""
+    def _register(self, project: Project) -> tuple[str, App]:
         pid = self.registry.record(project.root)
         with self._lock:
             app = self._app(pid, project.root, project)
             self.last = pid
-        return app.tab_url(tab)
+        return pid, app
+
+    def open(self, project: Project, tab: str) -> str:
+        """プロジェクトを登録簿へ記録し、開くタブの URL（パス）を返す."""
+        return self._register(project)[1].tab_url(tab)
+
+    # 開く・解析 ------------------------------------------------------------------------
+    def analysis_state(self, pid: str) -> dict:
+        """解析の状態 {"status", "stage", "error"}.
+
+        status は ready（analysis.json があって読める）/ frozen_error（あるのに読めない。作り直さない）/
+        queued・running・failed（待ち行列の解析の作業）/ missing（どれでもない）。
+        """
+        app, root = self._app_root(pid)
+        if (app.project.analysis_dir / "analysis.json").exists():
+            try:
+                analysis.load(app.project)
+            except ProjectError as e:
+                return dict(status="frozen_error", stage=None, error=str(e))
+            return dict(status="ready", stage=None, error=None)
+        job = self.jobs.state(root) if self.jobs is not None else None
+        if job and job["kind"] == "analyze" and job["status"] in ("queued", "running", "failed"):
+            return dict(status=job["status"], stage=job["stage"], error=job["error"])
+        return dict(status="missing", stage=None, error=None)
+
+    def analyze(self, pid: str) -> dict:
+        """解析が無い・失敗したときだけ待ち行列へ入れ、解析の状態を返す。凍結の不備なら ProjectError."""
+        st = self.analysis_state(pid)
+        if st["status"] == "frozen_error":
+            raise ProjectError(st["error"])
+        if st["status"] in ("missing", "failed"):
+            if self.jobs is None:
+                raise ProjectError("このサーバーでは解析できません（beatcut analyze で解析してから開く）")
+            self.jobs.submit("analyze", self._app_root(pid)[1])
+            st = self.analysis_state(pid)
+        return st
+
+    def _opened(self, pid: str, app: App, tab: str) -> dict:
+        st = self.analysis_state(pid)
+        if st["status"] in ("missing", "failed") and self.jobs is not None:
+            st = self.analyze(pid)
+        return dict(id=pid, url=app.tab_url(tab), analysis=st)
+
+    def open_input(self, path: Path) -> dict:
+        """曲・プロジェクト・保存した版のパスを開く（resolve_input と同じ扱い）。要れば解析を待ち行列へ入れる."""
+        project, tab, _ = resolve_input(path)
+        pid, app = self._register(project)
+        return self._opened(pid, app, tab)
+
+    def open_id(self, pid: str, tab: str | None = None) -> dict:
+        """登録簿にある id のプロジェクトを開く。tab を省くと最後に見ていたタブ、開けないタブなら元の曲."""
+        app = self.app(pid)
+        if tab is None:
+            tab = app.project.snapshot().get("last_tab", "")
+        if not app.opens(tab):
+            tab = ""
+        pid, app = self._register(app.project)
+        return self._opened(pid, app, tab)
+
+    def job_states(self) -> list[dict]:
+        """待ち行列にある（あった）作業の状態。プロジェクトの id を添える."""
+        if self.jobs is None:
+            return []
+        with self._lock:
+            roots = list(self._roots.items())
+        out = []
+        for pid, root in roots:
+            st = self.jobs.state(root)
+            if st is not None:
+                out.append(dict(st, id=pid))
+        return out
 
 
 def _byte_range(header: str, size: int) -> tuple[int, int] | None:
@@ -434,21 +596,28 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                 raise ValueError("自動保存の番号の形が違います")
             return (str(page), seq) if page is not None else (None, None)
 
+        def _html(self, code, page: str):
+            self._send(code, page.encode(), "text/html; charset=utf-8")
+
         def do_GET(self):
             if not self._allowed():
                 return
             path = self.path.split("?")[0]
             try:
                 if path == "/":
-                    if hub.last:
-                        self._redirect(302, f"/p/{quote(hub.last)}/")
-                    else:
-                        self._text(200, "開いているプロジェクトはありません（beatcut <曲> で開く）")
+                    self._html(200, START.read_text(encoding="utf-8"))
+                elif path == "/api/status":
+                    self._json(dict(service="beatcut", api=API_VERSION, instance=self.server.instance,
+                                    jobs=hub.job_states(), picking=False))
+                elif path == "/api/recent":
+                    self._json(dict(projects=hub.registry.recent()))
                 elif (r := self._project(path)) is not None:
                     if r:
                         self._get_project(*r)
                 else:
                     self._text(404, "not found")
+            except ProjectGone as e:
+                self._html(404, _gone_page(str(e)))
             except (ProjectError, KeyError) as e:
                 self._text(404 if isinstance(e, KeyError) else 500, f"開けません: {e}")
             except (OSError, RuntimeError, ValueError) as e:
@@ -456,21 +625,23 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                 self._fail(lambda: self._text(500, msg))
 
         def _project(self, path):
-            """/p/<id>… を（App, プロジェクトの中のパス）に分ける.
+            """/p/<id>… を（id, App, プロジェクトの中のパス）に分ける.
 
-            プロジェクトの外なら None。知らない id なら 404 を返して () を返す。
+            プロジェクトの外なら None。知らない id なら 404 を返して () を返す。ルートにプロジェクトが
+            無ければ ProjectGone。
             """
             m = re.fullmatch(r"/p/([^/]+)(/.*)?", path)
             if not m:
                 return None
+            pid = unquote(m.group(1))
             try:
-                app = hub.app(unquote(m.group(1)))
+                app = hub.app(pid)
             except KeyError:
                 self._text(404, "not found")
                 return ()
-            return app, m.group(2)
+            return pid, app, m.group(2)
 
-        def _get_project(self, app: App, path):
+        def _get_project(self, pid, app: App, path):
             if path is None:
                 self._redirect(301, app.base)
             elif path == "/":
@@ -485,16 +656,21 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                     return
                 self._file(f, "audio/flac")
             elif t := self._tab(path):
-                self._get_tab(app, *t)
+                self._get_tab(pid, app, *t)
             else:
                 self._text(404, "not found")
 
-        def _get_tab(self, app: App, key, sub):
+        def _get_tab(self, pid, app: App, key, sub):
             if not app.has(key):
                 self._text(404, "not found")
             elif sub is None:  # 画面の中の相対パスが解決できるよう、/ で終わる形へ
                 self._redirect(301, self.path.split("?")[0] + "/")
             elif sub in ("/", "/index.html"):
+                st = hub.analysis_state(pid)
+                if st["status"] != "ready":  # 解析の状態の画面（GET では待ち行列へ入れない）
+                    name = app.project.root.name
+                    self._html(200, _fill(STATUS_PAGE, name, dict(id=pid, name=name, analysis=st)))
+                    return
                 page = _render(app.payload(key))
                 app.project.update(lambda s: s.__setitem__("last_tab", key))
                 self._send(200, page.encode(), "text/html; charset=utf-8")
@@ -513,16 +689,38 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                 return
             path = self.path.split("?")[0]
             try:
+                if path in ("/api/open", "/api/analyze", "/api/recent/hide"):
+                    self._post_api(path, self._body())
+                    return
                 r = self._project(path)
                 if r is None:
                     self._text(404, "not found")
                 elif r:
-                    self._post_project(*r, self._body())
+                    self._post_project(*r[1:], self._body())
+            except ProjectGone as e:
+                self._json(dict(error=str(e)), 404)
             except (ValueError, KeyError, TypeError, ProjectError) as e:
                 self._json(dict(error=str(e)), 400)
             except (OSError, RuntimeError) as e:
                 err = dict(error=f"サーバーで失敗しました: {e}")
                 self._fail(lambda: self._json(err, 500))
+
+        def _post_api(self, path, body):
+            pid = str(body.get("id", ""))
+            if path == "/api/recent/hide":
+                hub.registry.hide(pid)
+                self._json(dict(ok=True))
+                return
+            try:
+                hub.app(pid)
+            except KeyError as e:
+                self._json(dict(error=e.args[0]), 404)
+                return
+            if path == "/api/open":
+                tab = body.get("tab")
+                self._json(hub.open_id(pid, None if tab is None else str(tab)))
+            else:
+                self._json(dict(analysis=hub.analyze(pid)))
 
         def _post_project(self, app: App, path, body):
             if path == "/api/edit":
@@ -564,8 +762,15 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
             else:
                 self._text(404, "not found")
 
+    if jobs is None:
+        jobs = hub.jobs
+    elif hub.jobs is None:
+        hub.jobs = jobs
+    elif hub.jobs is not jobs:
+        raise ValueError("hub と make_server に別の待ち行列が渡されました")
     srv = ThreadingHTTPServer(("127.0.0.1", port), H)
     srv.hub, srv.jobs, srv.picker = hub, jobs, picker
+    srv.instance = uuid.uuid4().hex  # このサーバーの名乗り（起動ごとに変わる）
     return srv
 
 

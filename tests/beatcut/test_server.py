@@ -1,13 +1,17 @@
 import json
 import re
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
-from urllib.parse import quote
+from pathlib import Path
+from urllib.parse import quote, unquote
 
 import pytest
 
 import fixture
+from beatcut.jobs import JobQueue
 from beatcut.markers import load_state
 from beatcut.project import Project
 from beatcut.registry import Registry
@@ -106,9 +110,8 @@ def _cut_and_save(s, b):
     return post(s, b + "api/save", {"id": r["id"]})
 
 
-def test_root_redirects_to_last_tab(srv):
+def test_project_root_redirects_to_last_tab(srv):
     s, b = srv
-    assert location(s, "/") == b
     assert location(s, b) == b + "o/"
     saved = _cut_and_save(s, b)
     assert saved["tab"].startswith(b + "v/")
@@ -499,7 +502,7 @@ def test_two_projects_autosave_do_not_mix(base, tmp_path):
         assert load_state(Project.open(roots[1]), "").picks == [2.0]
         assert get_json(s, b1 + "api/project")["edit"]["remove"] == ["1-2"]
         assert get_json(s, b2 + "api/project")["edit"]["remove"] == ["3-4"]
-        assert location(s, "/") == b2  # 最後に開いたプロジェクト
+        assert s.hub.last == b2.split("/")[2]  # 最後に開いたプロジェクト
     finally:
         stop(s)
 
@@ -542,3 +545,258 @@ def test_unknown_id_404(srv):
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(req)
         assert e.value.code == 404
+
+
+# 開始画面と、開く・解析の API ------------------------------------------------------------
+FAKE = str(Path(__file__).resolve().parent / "fake_worker.py")
+
+
+class CountingQueue(JobQueue):
+    """入れた作業を数える待ち行列。作業プロセスは偽物（mode["cmd"] で振る舞いを選ぶ）."""
+
+    def __init__(self, tmp_path, mode="fail"):
+        self.mode = {"cmd": mode}
+        self.submits = []
+        self.gate = tmp_path / "gate"
+        super().__init__(command=self._command, workers_dir=tmp_path / "workers")
+
+    def _command(self, kind, root, model):
+        if self.mode["cmd"] == "gate":
+            return [sys.executable, FAKE, "gate", str(self.gate), "structure"]
+        return [sys.executable, FAKE, "fail"]
+
+    def submit(self, kind, root, model=None):
+        self.submits.append((kind, root))
+        return super().submit(kind, root, model)
+
+
+class Recorder:
+    """呼ばれたら記録するだけの偽物（ピッカーと待ち行列）."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self.calls.append(name)
+
+    def __call__(self, *a, **k):
+        self.calls.append("call")
+
+
+def _until(pred, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return pred()
+
+
+@pytest.fixture
+def queue(tmp_path):
+    q = CountingQueue(tmp_path)
+    yield q
+    q.stop(timeout=1.0)
+
+
+def start_with(project, jobs):
+    """待ち行列つきのサーバー。（サーバー, プロジェクトの id）を返す."""
+    hub = Hub(Registry(), jobs=jobs)
+    s = make_server(0, hub, jobs=jobs)
+    pid = hub.open(project, "").split("/")[2]
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s, pid
+
+
+def get_code(s, path):
+    try:
+        with urllib.request.urlopen(_url(s, path)) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def status_data(html):
+    return json.loads(re.search(r"const D=(.*?);\n", html).group(1))
+
+
+def test_open_by_id_with_tab(proj, queue):
+    s, pid = start_with(proj, queue)
+    try:
+        b = f"/p/{pid}/"
+        saved = _cut_and_save(s, b)
+        stem = unquote(saved["tab"].removeprefix(b + "v/").strip("/"))
+        r = post(s, "/api/open", {"id": pid, "tab": stem})
+        assert r["id"] == pid and r["url"] == saved["tab"]
+        assert r["analysis"] == {"status": "ready", "stage": None, "error": None}
+        get(s, saved["tab"])  # 最後に見たタブになる
+        assert post(s, "/api/open", {"id": pid})["url"] == saved["tab"]
+        assert post(s, "/api/open", {"id": pid, "tab": "nope"})["url"] == b + "o/"
+        assert post(s, "/api/open", {"id": "nope"}, code=404)["error"]
+        assert queue.submits == []
+    finally:
+        stop(s)
+
+
+def test_open_moved_project_404_server_alive(base, tmp_path, queue):
+    import shutil
+
+    roots = [tmp_path / n / base.root.name for n in ("a", "b")]
+    for r in roots:
+        shutil.copytree(base.root, r)
+    s, pid_a = start_with(Project.open(roots[0]), queue)  # App を作り済みのもの
+    try:
+        pid_b = Registry().record(roots[1])  # まだ App の無いもの
+        shutil.move(str(roots[0]), str(tmp_path / "moved_a"))
+        shutil.rmtree(roots[1])
+        for pid in (pid_a, pid_b):
+            for path in (f"/p/{pid}/", f"/p/{pid}/o/", f"/p/{pid}/api/project"):
+                code, body = get_code(s, path)
+                assert code == 404 and "見つかりません" in body, (path, code, body)
+            assert "見つかりません" in post(s, "/api/open", {"id": pid}, code=404)["error"]
+            assert "見つかりません" in post(s, "/api/analyze", {"id": pid}, code=404)["error"]
+            assert "見つかりません" in post(s, f"/p/{pid}/api/edit", CUT, code=404)["error"]
+        assert get_code(s, "/")[0] == 200
+        assert get_json(s, "/api/status")["service"] == "beatcut"
+        assert queue.submits == []
+    finally:
+        stop(s)
+
+
+def test_recent_marks_missing(base, tmp_path, queue):
+    import shutil
+
+    roots = [tmp_path / n / base.root.name for n in ("a", "b")]
+    for r in roots:
+        shutil.copytree(base.root, r)
+    s, pid_a = start_with(Project.open(roots[0]), queue)
+    try:
+        pid_b = s.hub.open(Project.open(roots[1]), "").split("/")[2]
+        shutil.rmtree(roots[0])
+        recent = get_json(s, "/api/recent")["projects"]
+        assert [(p["id"], p["exists"]) for p in recent] == [(pid_b, True), (pid_a, False)]
+        assert post(s, "/api/recent/hide", {"id": pid_a}) == {"ok": True}
+        assert [p["id"] for p in get_json(s, "/api/recent")["projects"]] == [pid_b]
+    finally:
+        stop(s)
+
+
+def test_get_never_enqueues(proj, queue):
+    (proj.analysis_dir / "analysis.json").unlink()
+    s, pid = start_with(proj, queue)
+    try:
+        b = f"/p/{pid}/"
+        assert location(s, b) == b + "o/"
+        code, html = get_code(s, b + "o/")
+        assert code == 200 and status_data(html)["analysis"]["status"] == "missing"
+        for path in ("/", "/api/status", "/api/recent"):
+            get(s, path)
+        assert queue.state(proj.root.resolve()) is None and queue.submits == []
+        r = post(s, "/api/open", {"id": pid})  # 開くと入れる
+        assert r["analysis"]["status"] in ("queued", "running", "failed")
+        assert queue.submits == [("analyze", proj.root.resolve())]
+    finally:
+        stop(s)
+
+
+def test_analyze_retry_only_when_failed_or_missing(proj, queue):
+    s, pid = start_with(proj, queue)
+    try:
+        assert post(s, "/api/analyze", {"id": pid})["analysis"]["status"] == "ready"
+        assert queue.submits == []
+        (proj.analysis_dir / "analysis.json").unlink()
+        assert post(s, "/api/analyze", {"id": pid})["analysis"]["status"] in ("queued", "running", "failed")
+        assert len(queue.submits) == 1
+        assert _until(lambda: s.hub.analysis_state(pid)["status"] == "failed")
+        st = s.hub.analysis_state(pid)
+        assert "行 29" in st["error"]
+        html = get(s, f"/p/{pid}/o/")
+        assert status_data(html)["analysis"]["status"] == "failed"
+        jobs = get_json(s, "/api/status")["jobs"]
+        assert [(j["id"], j["kind"], j["status"]) for j in jobs] == [(pid, "analyze", "failed")]
+        queue.mode["cmd"] = "gate"
+        post(s, "/api/analyze", {"id": pid})
+        assert len(queue.submits) == 2
+        assert _until(lambda: s.hub.analysis_state(pid) == {"status": "running", "stage": "structure", "error": None})
+        assert post(s, "/api/analyze", {"id": pid})["analysis"]["status"] == "running"
+        assert post(s, "/api/open", {"id": pid})["analysis"]["status"] == "running"
+        assert len(queue.submits) == 2
+        queue.gate.touch()
+        assert _until(lambda: s.hub.analysis_state(pid)["status"] == "missing")  # 偽物は解析を書かない
+    finally:
+        stop(s)
+
+
+def test_frozen_error_shows_message_no_retry(proj, queue):
+    rel = json.loads((proj.analysis_dir / "analysis.json").read_text(encoding="utf-8"))["files"][0]["path"]
+    (proj.root / rel).unlink()
+    s, pid = start_with(proj, queue)
+    try:
+        st = s.hub.analysis_state(pid)
+        assert st["status"] == "frozen_error" and rel in st["error"] and "analysis.json を消して" in st["error"]
+        code, html = get_code(s, f"/p/{pid}/o/")
+        assert code == 200 and status_data(html)["analysis"] == st
+        assert post(s, "/api/analyze", {"id": pid}, code=400)["error"] == st["error"]
+        assert post(s, "/api/open", {"id": pid})["analysis"] == st
+        assert queue.submits == []
+    finally:
+        stop(s)
+
+
+def test_status_identity(proj, queue):
+    s, _ = start_with(proj, queue)
+    try:
+        st = get_json(s, "/api/status")
+        assert st["service"] == "beatcut" and st["api"] == 1 and st["picking"] is False
+        assert re.fullmatch(r"[0-9a-f]{32}", st["instance"])
+        assert get_json(s, "/api/status")["instance"] == st["instance"]
+        assert st["jobs"] == []
+    finally:
+        stop(s)
+
+
+def test_rejects_foreign_requests(proj):
+    jobs, picker = Recorder(), Recorder()
+    hub = Hub(Registry(), jobs=jobs)
+    s = make_server(0, hub, jobs=jobs, picker=picker)
+    pid = hub.open(proj, "").split("/")[2]
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    port = s.server_address[1]
+    ok_origin = f"http://127.0.0.1:{port}"
+    body = json.dumps({"id": pid, "kind": "song"}).encode()
+    try:
+        cases = [
+            ("GET", "/", {"Host": "evil.example"}),
+            ("GET", "/api/status", {"Host": "evil.example"}),
+            ("GET", f"/p/{pid}/o/", {"Host": f"evil.example:{port}"}),
+        ]
+        for path in ("/api/pick", "/api/open", "/api/analyze", "/api/recent/hide", f"/p/{pid}/v/x/api/markers",
+                     f"/p/{pid}/o/api/markers"):
+            cases += [
+                ("POST", path, {"Content-Type": "application/json", "Host": "evil.example"}),
+                ("POST", path, {"Content-Type": "application/json", "Origin": "null"}),
+                ("POST", path, {"Content-Type": "application/json", "Origin": "http://evil.example"}),
+                ("POST", path, {"Content-Type": "text/plain", "Origin": ok_origin}),
+            ]
+        for method, path, headers in cases:
+            req = urllib.request.Request(_url(s, path), data=body if method == "POST" else None, method=method,
+                                         headers=headers)
+            with pytest.raises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req)
+            assert e.value.code == 403, (method, path, headers)
+        req = urllib.request.Request(_url(s, "/api/open"), method="OPTIONS", headers={"Origin": "http://evil.example"})
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        assert e.value.code in (403, 405, 501)
+        assert jobs.calls == [] and picker.calls == []
+        assert Registry().recent()[0]["id"] == pid  # 一覧から外れていない
+    finally:
+        stop(s)
+
+
+def test_start_page_escapes(srv):
+    s, _ = srv
+    code, html = get_code(s, "/")
+    assert code == 200 and "/api/recent" in html and "textContent" in html
+    assert "innerHTML" not in html and "insertAdjacentHTML" not in html and "document.write" not in html
+    assert "プロジェクト一覧へ" in PAGE.read_text(encoding="utf-8")
