@@ -7,15 +7,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
+import io
 import json
+import os
 import re
+import signal
 import sys
 import tempfile
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import TextIO
 from urllib.parse import quote, unquote
 
 from . import analysis
@@ -23,7 +28,8 @@ from .analysis import _peaks_of
 from .cutter import Cutter, cut_data, default_name, flac_to_wav, save_cut
 from .markers import (INTERVALS, MarkerState, apply_resolve, export, fps_of, load_state, merged, save_state,
                       state_hash, to_frames)
-from .picker import KINDS, NoPicker, PickerBusy
+from .jobs import JobQueue, reap_leftovers
+from .picker import KINDS, NoPicker, PickerBusy, default_picker
 from .project import Project, ProjectError, file_sha1, resolve_input
 from .registry import Registry
 
@@ -817,20 +823,98 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
     return srv
 
 
-def serve(project: Project, tab: str, port: int = 8765, open_browser: bool = True) -> None:
-    """プロジェクトの画面をローカルのサーバーで開く。tab は開くタブ（Project.for_input が決めたもの）."""
+class _StopSignals:
+    """SIGTERM / SIGINT を受けたことを received に覚える。抜けるときにハンドラを元へ戻す.
+
+    ハンドラは印を立てるだけで、ロックも例外も使わない（どこで割り込んでも止まらない）。シグナルを受けられるのは
+    メインスレッドだけなので、ほかのスレッドで入ったときは何もしない。
+    """
+
+    def __init__(self):
+        self.received = False
+        self._saved = {}
+
+    def _handle(self, signum, frame):
+        self.received = True
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                self._saved[sig] = signal.signal(sig, self._handle)
+        return self
+
+    def __exit__(self, *exc):
+        for sig, handler in self._saved.items():
+            signal.signal(sig, handler)
+
+
+def serve_until_stopped(srv: ThreadingHTTPServer, stop: threading.Event,
+                        signals: _StopSignals | None = None) -> None:
+    """stop が立つか SIGTERM / SIGINT を受けるまで待ち受け、受け付けを止め → 待ち行列を止め → HTTP を閉じる.
+
+    signals は呼ぶ側が先に入れたシグナルの受け口（無ければここで入れ、戻るときに外す）。
+    """
+    with contextlib.nullcontext(signals) if signals is not None else _StopSignals() as sigs:
+        t = threading.Thread(target=srv.serve_forever, name="beatcut-http", daemon=True)
+        t.start()
+        while not sigs.received and not stop.wait(0.2):
+            pass
+        srv.shutdown()
+        t.join()
+        if srv.jobs is not None:
+            srv.jobs.stop()
+        srv.server_close()
+
+
+def _protocol_stdout() -> TextIO:
+    """標準出力をアプリとのやり取りだけに使う。fd 1 を標準エラーへ向け、元の標準出力は返すハンドルだけが持つ."""
+    sys.stdout.flush()
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
+    os.dup2(2, 1)
+    return out
+
+
+def serve(port: int = 8765, *, project: Project | None = None, tab: str = "", open_browser: bool = True,
+          app_mode: bool = False) -> None:
+    """複数のプロジェクトを開くサーバーを 127.0.0.1:port で起動し、終わるまで戻らない.
+
+    起動時に、前のサーバーが残した作業プロセスを止める。project を渡すと登録簿へ記録し、ブラウザでそのタブを
+    開く（渡さなければ開始画面）。SIGTERM / SIGINT で終わる（serve_until_stopped）。
+    app_mode はアプリの子として動くとき。標準入出力をアプリとのやり取り（AppPicker）に使い、標準入力の EOF
+    （アプリが終わった）でも終わる。メッセージは標準エラーにだけ書き、ブラウザはアプリが開く。
+    待ち受けられなければ OSError。
+    """
+    with _StopSignals() as sigs:
+        _serve(port, project, tab, open_browser, app_mode, sigs)
+
+
+def _serve(port, project, tab, open_browser, app_mode, sigs):
     import webbrowser
 
-    hub = Hub(Registry())
-    path = hub.open(project, tab)
-    srv = make_server(port, hub)
-    url = f"http://127.0.0.1:{srv.server_address[1]}{path}"
-    print(f"→ {url}（Ctrl-C で終了。プロジェクト {project.root}）", file=sys.stderr)
+    stop = threading.Event()
+    if app_mode:
+        inp = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
+        picker = default_picker(True, inp, _protocol_stdout(), on_eof=stop.set)
+        open_browser = False
+    else:
+        picker = default_picker(False, sys.stdin, sys.stdout)
+    reaped = reap_leftovers()
+    if reaped:
+        print(f"beatcut: 前のサーバーが残した作業プロセスを {reaped} 個止めました", file=sys.stderr)
+    queue = JobQueue()
+    hub = Hub(Registry(), jobs=queue)
+    try:
+        srv = make_server(port, hub, picker=picker)
+    except BaseException:
+        queue.stop()
+        raise
+    origin = f"http://127.0.0.1:{srv.server_address[1]}"
+    how = "" if app_mode else "（Ctrl-C で終了）"
+    print(f"beatcut: {origin}/ で待ち受けています{how}", file=sys.stderr, flush=True)
+    url = f"{origin}/"
+    if project is not None:
+        url = origin + hub.open(project, tab)
+        print(f"→ {url}（プロジェクト {project.root}）", file=sys.stderr, flush=True)
     if open_browser:
         webbrowser.open(url)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        srv.server_close()
+    serve_until_stopped(srv, stop, sigs)

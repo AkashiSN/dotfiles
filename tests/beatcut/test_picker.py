@@ -82,6 +82,14 @@ def test_app_picker_eof_cancels(pipes):
     assert p.available
 
 
+def test_app_picker_eof_calls_on_eof(pipes):
+    eof = threading.Event()
+    AppPicker(pipes.to_app, pipes.picker_in, on_eof=eof.set)
+    assert not eof.wait(0.1)
+    pipes.to_picker.close()
+    assert eof.wait(5)
+
+
 def test_app_picker_busy(pipes):
     p = AppPicker(pipes.to_app, pipes.picker_in)
     t, out = pick_in_thread(p, "song")

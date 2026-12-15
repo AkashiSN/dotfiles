@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import TextIO
+from typing import Callable, TextIO
 
 KINDS = ("song", "project")
 
@@ -59,11 +59,13 @@ class AppPicker(Picker):
 
     読み取りは別のスレッド 1 本。形の崩れた行と、待っていない id の返事は捨てる。入力が EOF になると（アプリが
     終わった）待っている要求も以後の要求も None（取り消し）で終える。available は True のまま。
+    on_eof は入力が EOF になったときに読み取りのスレッドから 1 度だけ呼ぶ（サーバーはこれで終わり始める）。
     """
 
-    def __init__(self, out: TextIO, inp: TextIO):
+    def __init__(self, out: TextIO, inp: TextIO, on_eof: Callable[[], None] | None = None):
         super().__init__()
         self._out, self._inp = out, inp
+        self._on_eof = on_eof
         self._write_lock = threading.Lock()
         self._cond = threading.Condition()
         self._replies: dict[int, str | None] = {}
@@ -97,6 +99,8 @@ class AppPicker(Picker):
         with self._cond:
             self._closed = True
             self._cond.notify_all()
+        if self._on_eof is not None:
+            self._on_eof()
 
     def _pick(self, kind: str) -> Path | None:
         with self._cond:
@@ -143,9 +147,11 @@ class OsaPicker(Picker):
         return Path(out) if out else None
 
 
-def default_picker(app_mode: bool, stdin: TextIO, stdout: TextIO) -> Picker:
+def default_picker(app_mode: bool, stdin: TextIO, stdout: TextIO,
+                   on_eof: Callable[[], None] | None = None) -> Picker:
+    """on_eof は app_mode のときだけ使う（AppPicker を参照）."""
     if app_mode:
-        return AppPicker(stdout, stdin)
+        return AppPicker(stdout, stdin, on_eof)
     if sys.platform == "darwin":
         return OsaPicker()
     return NoPicker()

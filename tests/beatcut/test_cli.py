@@ -1,7 +1,15 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
+import re
 import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -142,7 +150,8 @@ def test_open_runs_analysis_and_serves(m, tmp_path, monkeypatch):
     shutil.copyfile(fixture.make_project(tmp_path / "w", seconds=20.0).root.parent / "曲.flac", song)
     calls = {}
     monkeypatch.setattr(m, "run_into", lambda p: calls.setdefault("run", p))
-    monkeypatch.setattr(m, "serve", lambda p, tab, port, open_browser: calls.update(serve=(p, tab, port, open_browser)))
+    monkeypatch.setattr(m, "serve", lambda port, project, tab, open_browser: calls.update(
+        serve=(project, tab, port, open_browser)))
     m.main([str(song), "--no-open", "-p", "0"])
     p, tab, port, ob = calls["serve"]
     assert calls["run"] is p and tab == "" and port == 0 and ob is False
@@ -153,7 +162,8 @@ def test_open_saved_version_selects_its_tab(m, proj, song, monkeypatch):
     m.main(["cut", str(song), "--remove", "8-12"])
     ver = proj.cuts_dir / _cuts(proj)[0]
     calls = {}
-    monkeypatch.setattr(m, "serve", lambda p, tab, port, open_browser: calls.update(tab=tab))
+    monkeypatch.setattr(m.client, "probe", lambda port: ("none", None))
+    monkeypatch.setattr(m, "serve", lambda port, project, tab, open_browser: calls.update(tab=tab))
     m.main([str(ver), "--no-open"])
     assert calls["tab"] == ver.stem
 
@@ -189,7 +199,8 @@ def test_unrecorded_version_is_refused(m, proj, monkeypatch, cmd):
 def test_stale_last_tab_opens_original(m, proj, monkeypatch):
     proj.update(lambda s: s.__setitem__("last_tab", "gone"))
     calls = {}
-    monkeypatch.setattr(m, "serve", lambda p, tab, port, open_browser: calls.update(tab=tab))
+    monkeypatch.setattr(m.client, "probe", lambda port: ("none", None))
+    monkeypatch.setattr(m, "serve", lambda port, project, tab, open_browser: calls.update(tab=tab))
     m.main([str(proj.root), "--no-open"])
     assert calls["tab"] == ""
     m.main(["analyze", str(proj.root)])
@@ -324,3 +335,127 @@ def test_analyze_stems_makes_extra_stems(m, proj, song, capfd, monkeypatch):
     lines = [json.loads(line) for line in capfd.readouterr().out.splitlines()]
     assert lines == [{"stage": "stems"}]
     assert analysis.stems_ready(proj, "htdemucs_6s")
+
+
+# サーバーの起動と、動いているサーバーへの引き渡し ---------------------------------------
+
+FAKE = str(Path(__file__).resolve().parent / "fake_worker.py")
+
+
+def _until(pred, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return pred()
+
+
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@pytest.fixture
+def state(tmp_path, monkeypatch):
+    d = tmp_path / "state"
+    monkeypatch.setenv("BEATCUT_STATE_DIR", str(d))
+    return d
+
+
+@pytest.fixture
+def running(state):
+    from beatcut.registry import Registry
+    from beatcut.server import Hub, make_server
+
+    srv = make_server(0, Hub(Registry()))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_open_hands_off_to_running_server(m, song, proj, running, monkeypatch, capsys):
+    monkeypatch.setattr(m, "serve", lambda *a, **k: pytest.fail("新しいサーバーを起こした"))
+    monkeypatch.setattr(m, "run_into", lambda *a, **k: pytest.fail("手元で解析した"))
+    port = running.server_address[1]
+    m.main(["open", str(song), "-p", str(port), "--no-open"])
+    url = capsys.readouterr().out.strip()
+    match = re.fullmatch(rf"http://127\.0\.0\.1:{port}/p/([^/]+)/o/", url)
+    assert match, url
+    assert running.hub.app(match.group(1)).project.root == proj.root.resolve()
+    assert running.hub.last == match.group(1)
+
+
+def test_open_refuses_a_port_used_by_something_else(m, song, state, monkeypatch):
+    import http.server
+
+    monkeypatch.setattr(m, "serve", lambda *a, **k: pytest.fail("新しいサーバーを起こした"))
+    other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(SystemExit) as e:
+            m.main(["open", str(song), "-p", str(other.server_address[1]), "--no-open"])
+    finally:
+        other.shutdown()
+        other.server_close()
+    assert "beatcut ではない" in str(e.value.code)
+
+
+def _spawn_serve(state, *args):
+    env = dict(os.environ, BEATCUT_STATE_DIR=str(state))
+    return subprocess.Popen([sys.executable, str(ENTRY), "serve", *args], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+
+
+def _listening_port(proc):
+    for line in proc.stderr:
+        if found := re.search(r"http://127\.0\.0\.1:(\d+)/", line):
+            return int(found.group(1))
+    pytest.fail("待ち受けの行が出ませんでした")
+
+
+def test_serve_app_mode_exits_on_stdin_eof(state):
+    from beatcut.client import probe
+
+    proc = _spawn_serve(state, "--app", "-p", "0")
+    try:
+        port = _listening_port(proc)
+        assert probe(port)[0] == "beatcut"
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+        assert proc.stdout.read() == ""  # 標準出力はアプリとのやり取りだけ
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_serve_sigterm_stops_workers(state, tmp_path):
+    from beatcut.jobs import JobQueue
+    from beatcut.registry import Registry
+    from beatcut.server import Hub, make_server, serve_until_stopped
+
+    pidfile = tmp_path / "pid"
+    workers = tmp_path / "workers"
+    q = JobQueue(command=lambda kind, root, model: [sys.executable, FAKE, "hang", str(pidfile)],
+                 workers_dir=workers)
+    srv = make_server(0, Hub(Registry(), jobs=q))
+    job = q.submit("analyze", tmp_path / "a.beatcut")
+
+    def kill_when_running():
+        if _until(pidfile.exists):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=kill_when_running, daemon=True).start()
+    serve_until_stopped(srv, threading.Event())
+    assert pidfile.exists()
+    grandchild = int(pidfile.read_text())
+    assert _until(lambda: _gone(grandchild))
+    assert job.status == "failed"
+    assert list(workers.iterdir()) == []
+    with pytest.raises(OSError):
+        socket.create_connection(srv.server_address, timeout=1).close()

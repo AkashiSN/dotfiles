@@ -20,6 +20,8 @@ beatcut 曲.flac                     # 曲の隣に 曲.beatcut/ を作り（曲
 beatcut 曲.beatcut                  # プロジェクトを開く（最後に見ていたタブ）
 beatcut 曲.beatcut/cuts/曲_削除8-24_40-56_1a2b3c4d.wav   # 保存した版のタブを開く
 beatcut 曲.flac -p 8770 --no-open   # ポートを変える（既定 8765。0 で空いている所）・ブラウザを開かない
+beatcut serve                       # プロジェクトを指定せずにサーバーを起動し、開始画面を開く（-p / --no-open は同じ）
+beatcut serve --app                 # メニューバーのアプリの子として起動する（標準入出力でアプリとやり取り。ブラウザは開かない）
 beatcut analyze 曲.flac             # 解析だけ（凍結済みなら読むだけ）して、セクションとフレーズを一覧する
 beatcut analyze 曲.flac --progress  # 一覧の代わりに、段階（stems / vocals / features / view / structure / hits）を {"stage": キー} の JSON 1 行ずつで出す
 beatcut analyze 曲.flac --stems htdemucs_6s  # 解析済みのプロジェクトに、その分離音だけを足す
@@ -105,6 +107,14 @@ beatcut beats 曲.beatcut/cuts/曲_削除….wav --resolve       # 起動中の 
 ## 画面
 
 `beatcut 曲` で `http://127.0.0.1:8765/` にローカルのサーバーを立て、ブラウザで開く（Ctrl-C で終了）。
+
+- そのポートで beatcut のサーバーが既に動いていれば、新しく起動しない。プロジェクトを登録簿へ記録し、そのサーバーに
+  開いてもらって（`POST /api/open`）、返った URL をブラウザで開いて終わる（`--no-open` なら URL を表示するだけ）。解析が
+  無ければそのサーバーが解析する。見分けは `/api/status` の名乗り（`service` と `api` の版）。古い beatcut のサーバーや、
+  beatcut ではないものがポートを使っているときは、理由を出して終了コード 1 で止まる。`-p 0` は見分けずに起動する。
+- サーバーは SIGTERM / SIGINT（Ctrl-C）で、受け付けを止める → 解析・分離の作業プロセスを止める（グループごと。数秒で
+  終わらなければ SIGKILL）→ 閉じる、の順に終わる。`--app` では標準入力が閉じた（アプリが終わった）ときも同じ手順で終わる。
+  落ちて作業プロセスが残ったときは、次に起動したサーバーが `~/.local/state/beatcut/workers/` の記録から止める。
 
 - 受け付けるのはこの画面からの要求だけ（Host と Origin がこのサーバーで、POST は Content-Type が `application/json`）。
   127.0.0.1 で待ち受けても、ブラウザで開いたほかのサイトからはフォームの送信などで要求が届くので、それを断る。
