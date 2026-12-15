@@ -477,8 +477,13 @@ omap.addEventListener('mouseleave',()=>$('hover').textContent='');
 (function otick(){if(!oa.paused)drawOrig();requestAnimationFrame(otick)})();
 drawOrig();addEventListener('resize',drawOrig);
 // つなぎ目のラベル（切った版の波形の上端。右端に近いものは線の左に出す）
-const jt=cv.offsetTop+3;(D.cut_from.cut_joins||[]).forEach(j=>{const d=document.createElement('div');d.className='jl'+(j.t_out>T*.75?' l':'');d.style.left=pct(j.t_out);d.style.top=jt+'px';
-d.textContent=`✂ bar ${barTxt(j.bar_from,j.bar_to)} を削除`;d.title=`元の曲 ${fmt(j.t_from)}–${fmt(j.t_to)}（${(j.t_to-j.t_from).toFixed(1)} 秒）`;$('joins').appendChild(d)})}
+(D.cut_from.cut_joins||[]).forEach(j=>{const d=document.createElement('div');d.className='jl'+(j.t_out>T*.75?' l':'');d.style.left=pct(j.t_out);
+d.textContent=`✂ bar ${barTxt(j.bar_from,j.bar_to)} を削除`;d.title=`元の曲 ${fmt(j.t_from)}–${fmt(j.t_to)}（${(j.t_to-j.t_from).toFixed(1)} 秒）`;$('joins').appendChild(d)});
+// 波形の上端に合わせる（上の説明の折り返しで波形の位置が変わるので、wrap の大きさが変わるたびに置き直す）
+const placeJl=()=>{const y=cv.offsetTop+3+'px';document.querySelectorAll('.jl').forEach(d=>d.style.top=y)};placeJl();
+if(window.ResizeObserver)new ResizeObserver(placeJl).observe($('wrap'));addEventListener('resize',placeJl)}
+// 明るい / 暗い表示が切り替わったら、色を描き込んだキャンバスを描き直す
+matchMedia('(prefers-color-scheme:dark)').addEventListener('change',()=>{draw();redrawPreviews();drawPicker();if(OF)drawOrig()});
 
 // ---------- 編集とプレビュー（beatcut serve で開いたときだけ） ----------
 const rmRows=[],muRows=[];
