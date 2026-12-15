@@ -19,7 +19,8 @@ from urllib.parse import quote, unquote
 from . import analysis
 from .analysis import _peaks_of
 from .cutter import Cutter, cut_data, default_name, save_cut
-from .markers import INTERVALS, MarkerState, apply_resolve, export, load_state, merged, save_state, state_hash
+from .markers import (INTERVALS, MarkerState, apply_resolve, export, load_state, merged, save_state, state_hash,
+                      to_frames)
 from .project import Project, ProjectError, file_sha1
 
 # 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/beatcut/page.html に置く。
@@ -109,10 +110,13 @@ class App:
             return load_state(self.project, key)
 
     def tab_summary(self, key: str) -> dict:
+        """タブの見出しの中身。マーカーの本数は、画面で選んでいる fps（表示の状態。既定 23.976）で打つフレームの数."""
         d = self.data(key)
         st = self.marker_state(key)
+        fps = _fps(self.project.snapshot().get("view", {}).get(key, {}).get("fps", 23.976))
+        n = len(to_frames([m["t"] for m in merged(d, st)], st.lead, fps))
         return dict(key=key, label=key or self.project.song.stem, url=tab_url(key), duration=d["duration"],
-                    markers=len(merged(d, st)), applied=st.applied is not None and st.applied == state_hash(d, st))
+                    markers=n, applied=st.applied is not None and st.applied == state_hash(d, st))
 
     def summary(self) -> dict:
         s = self.project.snapshot()

@@ -140,6 +140,26 @@ def test_edit_and_previews_survive_restart(tmp_path):
     stop(s2)
 
 
+def test_tab_marker_count_is_frames_at_view_fps(srv, proj):
+    """2.0 秒の小節の頭と 36ms 前の手で選んだ点は、23.976fps では同じフレーム、30fps では別のフレーム."""
+    from beatcut import analysis
+    from beatcut.markers import MarkerState, merged
+
+    st = {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [1.964]}
+    post(srv, "/o/api/markers", st)
+    n = len(merged(analysis.load(proj), MarkerState.from_dict(st)))
+    tab = lambda: get_json(srv, "/api/project")["tabs"][0]["markers"]  # noqa: E731
+    # 0 秒の小節の頭は前倒しで負のフレームになり打たない。23.976fps では 1.964 と 2.0 が同じフレーム
+    assert tab() == n - 2  # 表示の状態が無ければ 23.976fps
+    post(srv, "/o/api/view", {"fps": "30"})
+    assert tab() == n - 1
+    post(srv, "/o/api/view", {"fps": "23.976"})
+    assert tab() == n - 2
+    r = post(srv, "/o/api/export", {"state": st, "fps": "23.976", "start": "01:00:00:00", "offset": 0.0})
+    rows = (proj.root / r["csv"]).read_text(encoding="utf-8").splitlines()[1:]
+    assert len(rows) == n - 2
+
+
 def test_markers_get_reads_disk_latest(srv):
     post(srv, "/o/api/markers", {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [1.0]})
     post(srv, "/o/api/markers", {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [2.0]})

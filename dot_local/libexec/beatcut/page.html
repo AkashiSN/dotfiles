@@ -146,7 +146,7 @@ const $=id=>document.getElementById(id);
 // 直前に送ったのと同じ中身は送らない。flush(): beforeFlush で登録した関数で今の状態を put させてから、待っている分も列の分も、
 // 待たずに sendBeacon で送り切る（タブ移動・リロード・閉じる前。scroll のようにイベントが後から来るものもここで拾う）。
 // claim(宛先, 中身): その宛先の未送信分を捨てて中身を送り済みとみなし、送っている途中の分が終わるのを待つ（中身を別の要求で
-// 一緒に送るとき。列の古い分が後から届いて上書きしない）
+// 一緒に送るとき。列の古い分が後から届いて上書きしない）。release(宛先): その要求が失敗したとき、送り済みの印を外す
 const saveQueue=(()=>{
 const WAIT=300,timers=new Map(),waiting=new Map(),pend=new Map(),last=new Map(),hooks=[],idle=[];let busy=false;
 const abs=u=>new URL(u,location.href).href;
@@ -162,12 +162,13 @@ if(!busy&&!timers.size&&!pend.size)show('変更は自動で保存');return busy?
 function put(url,obj,cb){url=abs(url);const body=JSON.stringify(obj);if(last.get(url)===body)return;last.set(url,body);
 waiting.set(url,{body,cb});clearTimeout(timers.get(url));show('保存を待っています…');
 timers.set(url,setTimeout(()=>{timers.delete(url);const it=waiting.get(url);waiting.delete(url);enqueue(url,it)},WAIT))}
+function release(url){last.delete(abs(url))}
 function known(url,obj){last.set(abs(url),JSON.stringify(obj))}
 function beforeFlush(fn){hooks.push(fn)}
 function flush(){hooks.forEach(fn=>fn());timers.forEach(t=>clearTimeout(t));timers.clear();waiting.forEach((it,u)=>{pend.delete(u);pend.set(u,it)});waiting.clear();
 pend.forEach(({body},u)=>{let ok=false;try{ok=navigator.sendBeacon(u,new Blob([body],{type:'application/json'}))}catch(e){}
 if(!ok)fetch(u,{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},body}).catch(()=>{})});pend.clear()}
-return{put,known,claim,flush,beforeFlush}})();
+return{put,known,claim,release,flush,beforeFlush}})();
 addEventListener('pagehide',saveQueue.flush);addEventListener('beforeunload',saveQueue.flush);
 // このサーバーの中へのリンク（タブ・保存した版）を押したら、移る前に送り切る
 document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href]');if(a&&a.origin===location.origin&&!a.download)saveQueue.flush()},true);
@@ -266,28 +267,34 @@ function markerState(){return{interval:$('bEvery').value,align:$('bAlign').value
 let SYNC={sig:null,ok:false,applied:MK.applied??null};
 function noteSync(st,j){SYNC={sig:JSON.stringify(st),ok:!!j.applied&&j.applied===j.state_hash,applied:j.applied??null};syncShow()}
 // 「Resolve 済」は、サーバーの state_hash と applied が同じで、そのあと画面で何も変えていないとき。打ったことがなく 0 本なら何も出さない
-function syncShow(){const ok=SYNC.ok&&SYNC.sig===JSON.stringify(markerState());const el=$('bSync');el.hidden=!ok&&!MARKS.length&&!SYNC.applied;
+function syncShow(){const ok=SYNC.ok&&SYNC.sig===JSON.stringify(markerState());const el=$('bSync');el.hidden=!ok&&!CUTS.length&&!SYNC.applied;
 el.className='badge'+(ok?' ok':'');el.textContent=ok?'Resolve 済':'未反映';el.title=ok?'今のマーカーを Resolve に打ってある':'今のマーカーはまだ Resolve に打っていない';
-const tab=D.project?.tabs.find(t=>t.key===D.key);if(tab&&(tab.markers!==MARKS.length||tab.applied!==ok)){tab.markers=MARKS.length;tab.applied=ok;renderTabs()}}
+const tab=D.project?.tabs.find(t=>t.key===D.key);if(tab&&(tab.markers!==CUTS.length||tab.applied!==ok)){tab.markers=CUTS.length;tab.applied=ok;renderTabs()}}
 function saveMarkers(){const st=markerState();saveQueue.put('api/markers',st,j=>noteSync(st,j))}
 function refreshCuts(){if(!D.attacks)return;const fps=bFps(),lead=+$('bLead').value||0;BASE=baseMarkers();MARKS=mergeMarks(BASE);CUTS=toFrames(MARKS.map(m=>m.t),lead,fps);CUTT=CUTS.map(f=>f/fps);
 const el=$('cuts');el.innerHTML='';MARKS.forEach(m=>{const d=document.createElement('div');d.style.left=pct(m.t);d.style.width='1px';d.style.background=m.kind==='beat'?'var(--fg)':'var(--acc)';d.style.opacity=m.kind==='beat'?.55:1;d.style.border='0';d.style.borderRadius='0';d.style.padding='0';el.appendChild(d)});
-const nEx=BASE.filter(m=>isExcl(m.key)).length,A=BASE.length-nEx,C=PICKS.length,N=MARKS.length;
-$('bCount').innerHTML=`打つマーカー <b>${N} 本</b> ＝ 拍のマーカー ${A}（外した ${nEx}）＋ 手で選んだ ${C}`+(N<A+C?`<span class="hint">（1/30 秒以内に並んだ ${A+C-N} 本は 1 本にまとめる）</span>`:'');
+// 本数は、選んでいる fps で打つフレームの数（同じフレームに重なるものは 1 本、前倒しで曲の頭より前になるものは打たない）
+const nEx=BASE.filter(m=>isExcl(m.key)).length,A=BASE.length-nEx,C=PICKS.length,M=MARKS.length,N=CUTS.length;
+$('bCount').innerHTML=`打つマーカー <b>${N} 本</b> ＝ 拍のマーカー ${A}（外した ${nEx}）＋ 手で選んだ ${C}`+(M<A+C?`<span class="hint">（1/30 秒以内に並んだ ${A+C-M} 本は 1 本にまとめる）</span>`:'')+(N<M?`<span class="hint">（同じフレームに重なるか曲の頭より前になる ${M-N} 本は打たない）</span>`:'');
 syncShow();drawPicker()}
 // 「Resolve に打つ」「書き出す」は、その時点の状態を本文に入れて送る（保存の列の未送信分は捨て、送っている途中の分を待つ）
 async function sendState(path,extra){const st=markerState();await saveQueue.claim('api/markers',st);
 const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({state:st,...extra})}).then(x=>x.json());return[st,r]}
 function busyBtns(on){$('bRes').disabled=$('bExp').disabled=on}
+// サーバーに保存してある状態と state_hash / applied を読み直す
+async function resync(){try{const m=await fetch('api/markers').then(x=>x.json());if(m.error)throw 0;
+noteSync({interval:m.interval,align:m.align,lead:m.lead,excluded:m.excluded,picks:m.picks},m)}catch(e){SYNC.ok=false;syncShow()}}
+// 「Resolve に打つ」「書き出す」が失敗したら、送り済みの印を外して今の状態を保存し直し、サーバーの状態を読み直す
+async function sendFailed(msg){$('bMsg').innerHTML=`<span class="err">${msg}</span>`;saveQueue.release('api/markers');saveMarkers();await resync()}
 $('bRes').onclick=async()=>{busyBtns(true);$('bMsg').textContent='Resolve に打っています…';
-try{const[st,r]=await sendState('api/resolve',{});if(r.error)$('bMsg').innerHTML=`<span class="err">${r.error}</span>`;
+try{const[st,r]=await sendState('api/resolve',{});if(r.error)await sendFailed(r.error);
 else{noteSync(st,r);$('bMsg').innerHTML=`タイムライン「${r.timeline}」の ${r.clips} クリップに ${r.markers} 個のクリップマーカーを打ちました（${r.fps}fps。クリップを動かしても付いてくる。この曲の前のマーカー ${r.removed} 個は消した。ほかの曲のマーカーは残る）`+(r.failed?`<br><span class="err">${r.failed} 本打てませんでした（未反映のまま）</span>`:'')}}
-catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}busyBtns(false);reloadProject().then(syncShow)};
+catch(e){await sendFailed('サーバーに繋がらないか、Resolve に打てませんでした')}busyBtns(false);reloadProject().then(syncShow)};
 $('bExp').onclick=async()=>{busyBtns(true);$('bMsg').textContent='書き出しています…';
 try{const[st,r]=await sendState('api/export',{fps:$('bFps').value,start:$('bStart').value,offset:+$('bOff').value||0});
-if(r.error)$('bMsg').innerHTML=`<span class="err">${r.error}</span>`;else{$('bMsg').textContent=`プロジェクトの ${r.edl} と ${r.csv} に書き出しました（EDL は Resolve のメディアプールでタイムラインを右クリック →「タイムライン」→「読み込み」→「タイムラインマーカー（EDL から）」で読み込む）`;
-const m=await fetch('api/markers').then(x=>x.json());if(!m.error)noteSync(st,m)}}
-catch(e){$('bMsg').innerHTML='<span class="err">サーバーに繋がりません</span>'}busyBtns(false);reloadProject().then(syncShow)};
+if(r.error)await sendFailed(r.error);else{$('bMsg').textContent=`プロジェクトの ${r.edl} と ${r.csv} に書き出しました（EDL は Resolve のメディアプールでタイムラインを右クリック →「タイムライン」→「読み込み」→「タイムラインマーカー（EDL から）」で読み込む）`;
+await resync()}}
+catch(e){await sendFailed('サーバーに繋がらないか、書き出せませんでした')}busyBtns(false);reloadProject().then(syncShow)};
 $('bGap').addEventListener('input',()=>{$('bGapV').textContent=$('bGap').value;visCache=null;drawPicker()});
 ['bEvery','bAlign','bLead'].forEach(id=>$(id).addEventListener('input',()=>{refreshCuts();saveMarkers()}));$('bFps').addEventListener('input',refreshCuts);
 try{const ac=new (window.AudioContext||window.webkitAudioContext)();const l=(ac.outputLatency||ac.baseLatency||0)*1000;if(l)$('bLat').value=Math.round(l);ac.close()}catch(e){}
