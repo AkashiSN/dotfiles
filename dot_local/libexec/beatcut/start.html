@@ -1,6 +1,6 @@
 <!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<title>beatcut</title>
+<title>BeatCut</title>
 <style>
 :root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff}
 @media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#ededed;--mut:#9a9a9a;--line:#2c2c2c;--acc:#fb923c;--card:#1f1f1f}}
@@ -21,7 +21,7 @@ li .when{font-size:12px;color:var(--mut);white-space:nowrap}
 .mut{color:var(--mut)}.err{color:#dc2626}
 </style>
 <main>
-<h1>beatcut</h1>
+<h1>BeatCut</h1>
 <div class="ctl">
 <button class="pri" id="pickSong" hidden>曲を開く</button>
 <button id="pickProject" hidden>プロジェクトを開く</button>
@@ -35,7 +35,7 @@ li .when{font-size:12px;color:var(--mut);white-space:nowrap}
 const $=id=>document.getElementById(id);
 const post=(path,body)=>fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(x=>x.json());
 const when=t=>new Date(t*1000).toLocaleString('ja-JP',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
-const offline='サーバーに繋がりません（beatcut は動いていますか）';
+const offline='サーバーに繋がりません（BeatCut は動いていますか）';
 
 async function openProject(id){
   $('msg').textContent='';

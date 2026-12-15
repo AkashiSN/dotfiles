@@ -1,4 +1,4 @@
-// beatcut.app のアイコンの元画像（1024×1024 の PNG）を描く。
+// BeatCut.app のアイコンの元画像（1024×1024 の PNG）を描く。
 // 角丸の暗い背景の上に、SF Symbols の波形（waveform）を開始画面のアクセント色で描く。
 // 使い方: swiftc icon.swift -o icon && ./icon <出力.png>
 import AppKit

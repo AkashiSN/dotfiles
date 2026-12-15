@@ -1,6 +1,6 @@
 {{ if eq .chezmoi.os "darwin" -}}
 #!/bin/sh
-# beatcut のメニューバーのアプリ（~/Applications/beatcut.app）を Swift ソースから組み立てる。
+# BeatCut のメニューバーのアプリ（~/Applications/BeatCut.app）を Swift ソースから組み立てる。
 # run_onchange: 下のソースのハッシュか、このスクリプト（Info.plist を含む）が変わると作り直す。
 # source hash: {{ include "dot_local/libexec/beatcut/app/main.swift" | sha256sum }}
 # icon hash: {{ include "dot_local/libexec/beatcut/app/icon.swift" | sha256sum }}
@@ -13,12 +13,15 @@ step "beatcut のアプリをビルド中"
 
 SRC="${BEATCUT_APP_SRC:-$HOME/.local/libexec/beatcut/app/main.swift}"
 DEST="${BEATCUT_APP_DIR:-$HOME/Applications}"
-APP="$DEST/beatcut.app"
-TMP="$DEST/.beatcut.app.tmp"
+APP="$DEST/BeatCut.app"
+TMP="$DEST/.BeatCut.app.tmp"
+# 画面に出す名前は BeatCut（コマンドとファイルは小文字の beatcut）。大文字と小文字を区別するボリュームでも
+# 小文字の beatcut.app が並んで残らないよう、置くときに一緒に消す
+LOWER="$DEST/beatcut.app"
 
 # swiftc は Xcode Command Line Tools に入っている。無ければ飛ばす（beatcut は CLI からは使える）。
 if ! xcrun --find swiftc >/dev/null 2>&1; then
-	echo "swiftc が無いため beatcut.app のビルドを飛ばします（xcode-select --install 後に chezmoi apply を再実行）" >&2
+	echo "swiftc が無いため BeatCut.app のビルドを飛ばします（xcode-select --install 後に chezmoi apply を再実行）" >&2
 	exit 0
 fi
 
@@ -47,7 +50,7 @@ make_icon() {
 }
 if ! make_icon; then
 	rm -rf "$TMP/.icon" "$TMP/Contents/Resources/AppIcon.icns"
-	echo "beatcut.app のアイコンを作れませんでした（汎用のアイコンのまま置きます）" >&2
+	echo "BeatCut.app のアイコンを作れませんでした（汎用のアイコンのまま置きます）" >&2
 fi
 
 # LSUIElement: Dock にアイコンを出さず、メニューバーにだけ出す
@@ -58,6 +61,8 @@ cat >"$TMP/Contents/Info.plist" <<'EOF'
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>ja</string>
+	<key>CFBundleDisplayName</key>
+	<string>BeatCut</string>
 	<key>CFBundleExecutable</key>
 	<string>beatcut</string>
 	<key>CFBundleIconFile</key>
@@ -67,7 +72,7 @@ cat >"$TMP/Contents/Info.plist" <<'EOF'
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>beatcut</string>
+	<string>BeatCut</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -84,13 +89,13 @@ EOF
 
 # 実行ファイルだけでなく Info.plist も含めて ad-hoc で署名し直す
 codesign --force --sign - "$TMP" >/dev/null 2>&1 ||
-	echo "beatcut.app の ad-hoc 署名に失敗しました（署名なしのまま置きます）" >&2
+	echo "BeatCut.app の ad-hoc 署名に失敗しました（署名なしのまま置きます）" >&2
 
-rm -rf "$APP"
+rm -rf "$APP" "$LOWER"
 mv "$TMP" "$APP"
 trap - EXIT
 # Finder と Dock がアイコンの古いキャッシュを使わないよう、置き直したことを知らせる
 touch "$APP"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
-echo "beatcut: アプリを組み立てました ($APP)"
+echo "BeatCut: アプリを組み立てました ($APP)"
 {{- end }}
