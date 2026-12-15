@@ -1,0 +1,68 @@
+{{ if eq .chezmoi.os "darwin" -}}
+#!/bin/sh
+# beatcut のメニューバーのアプリ（~/Applications/beatcut.app）を Swift ソースから組み立てる。
+# run_onchange: 下のソースのハッシュか、このスクリプト（Info.plist を含む）が変わると作り直す。
+# source hash: {{ include "dot_local/libexec/beatcut/app/main.swift" | sha256sum }}
+# BEATCUT_APP_SRC / BEATCUT_APP_DIR でソースと置き場所を差し替えられる（手元で試すとき用）。
+set -eu
+
+{{ template "shell-log" }}
+step "beatcut のアプリをビルド中"
+
+SRC="${BEATCUT_APP_SRC:-$HOME/.local/libexec/beatcut/app/main.swift}"
+DEST="${BEATCUT_APP_DIR:-$HOME/Applications}"
+APP="$DEST/beatcut.app"
+TMP="$DEST/.beatcut.app.tmp"
+
+# swiftc は Xcode Command Line Tools に入っている。無ければ飛ばす（beatcut は CLI からは使える）。
+if ! xcrun --find swiftc >/dev/null 2>&1; then
+	echo "swiftc が無いため beatcut.app のビルドを飛ばします（xcode-select --install 後に chezmoi apply を再実行）" >&2
+	exit 0
+fi
+
+mkdir -p "$DEST"
+rm -rf "$TMP"
+mkdir -p "$TMP/Contents/MacOS"
+trap 'rm -rf "$TMP"' EXIT
+
+xcrun swiftc -O "$SRC" -o "$TMP/Contents/MacOS/beatcut"
+
+# LSUIElement: Dock にアイコンを出さず、メニューバーにだけ出す
+cat >"$TMP/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ja</string>
+	<key>CFBundleExecutable</key>
+	<string>beatcut</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.dotfiles.beatcut</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>beatcut</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>
+EOF
+
+# 実行ファイルだけでなく Info.plist も含めて ad-hoc で署名し直す
+codesign --force --sign - "$TMP" >/dev/null 2>&1 ||
+	echo "beatcut.app の ad-hoc 署名に失敗しました（署名なしのまま置きます）" >&2
+
+rm -rf "$APP"
+mv "$TMP" "$APP"
+trap - EXIT
+echo "beatcut: アプリを組み立てました ($APP)"
+{{- end }}

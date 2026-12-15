@@ -17,6 +17,8 @@ Library
 # sd-archive は diskutil / hdiutil / Disk Arbitration を使う macOS 専用ツール
 .local/bin/sd-archive
 .local/libexec/sd-archive
+# beatcut のメニューバーのアプリ（AppKit）のソース。ビルドは darwin だけ
+.local/libexec/beatcut/app
 {{- end }}
 
 {{- if ne .chezmoi.os "windows" }}
