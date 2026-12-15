@@ -1,0 +1,201 @@
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from beatcut import jobs
+from beatcut.jobs import JobQueue, reap_leftovers
+
+FAKE = str(Path(__file__).resolve().parent / "fake_worker.py")
+
+
+def _until(pred, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return pred()
+
+
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@pytest.fixture
+def queues(tmp_path):
+    made = []
+
+    def make(command):
+        q = JobQueue(command=command, workers_dir=tmp_path / "workers")
+        made.append(q)
+        return q
+
+    yield make
+    for q in made:
+        q.stop(timeout=1.0)
+
+
+def _stages(log):
+    def command(kind, root, model):
+        extra = ["--stems", model] if kind == "stems" else []
+        return [sys.executable, FAKE, "stages", str(log), str(root), *extra]
+    return command
+
+
+def _log(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_default_command(monkeypatch, tmp_path):
+    monkeypatch.setattr(jobs, "BEATCUT_BIN", None)
+    with pytest.raises(RuntimeError):
+        jobs.default_command("analyze", tmp_path, None)
+    monkeypatch.setattr(jobs, "BEATCUT_BIN", Path("/x/beatcut"))
+    assert jobs.default_command("analyze", tmp_path, None) == [
+        sys.executable, "/x/beatcut", "analyze", str(tmp_path), "--progress"]
+    assert jobs.default_command("stems", tmp_path, "htdemucs_6s")[-2:] == ["--stems", "htdemucs_6s"]
+
+
+def test_runs_one_at_a_time_in_order(queues, tmp_path):
+    log = tmp_path / "log.jsonl"
+    q = queues(_stages(log))
+    roots = [tmp_path / f"{i}.beatcut" for i in range(3)]
+    submitted = [q.submit("analyze", r) for r in roots]
+    for job in submitted:
+        q.wait(job)
+    assert [j.status for j in submitted] == ["done"] * 3
+    events = _log(log)
+    assert events == [e for r in roots for e in ({"start": str(r), "argv": [str(r)]}, {"end": str(r)})]
+    assert not q.busy()
+    assert list((tmp_path / "workers").iterdir()) == []
+
+
+def test_submit_dedupes(queues, tmp_path):
+    gate = tmp_path / "gate"
+
+    def command(kind, root, model):
+        return [sys.executable, FAKE, "gate", str(gate), "stems"]
+
+    q = queues(command)
+    a, b = tmp_path / "a.beatcut", tmp_path / "b.beatcut"
+    running = q.submit("analyze", a)
+    queued = q.submit("analyze", b)
+    assert q.submit("analyze", a) is running
+    assert q.submit("analyze", b) is queued
+    other = q.submit("stems", a, "htdemucs_6s")
+    assert other is not running
+    assert q.submit("stems", a, "htdemucs_6s") is other
+    assert q.busy()
+    gate.touch()
+    for job in (running, queued, other):
+        q.wait(job)
+    again = q.submit("analyze", a)
+    assert again is not running
+    q.wait(again)
+    assert again.status == "done"
+
+
+def test_failure_keeps_stderr_tail(queues, tmp_path):
+    q = queues(lambda kind, root, model: [sys.executable, FAKE, "fail"])
+    root = tmp_path / "a.beatcut"
+    job = q.submit("analyze", root)
+    q.wait(job)
+    st = q.state(root)
+    assert st["status"] == "failed"
+    assert st["kind"] == "analyze"
+    assert st["error"] == "\n".join(f"行 {i}" for i in range(10, 30))
+
+
+def test_stage_is_reported(queues, tmp_path):
+    gate = tmp_path / "gate"
+    q = queues(lambda kind, root, model: [sys.executable, FAKE, "gate", str(gate), "features"])
+    root = tmp_path / "a.beatcut"
+    assert q.state(root) is None
+    job = q.submit("analyze", root)
+    assert _until(lambda: q.state(root)["stage"] == "features")
+    assert q.state(root)["status"] == "running"
+    gate.touch()
+    q.wait(job)
+    assert q.state(root) == {"kind": "analyze", "status": "done", "stage": "features", "error": None}
+
+
+def test_stage_ignores_non_json_lines(queues, tmp_path):
+    log = tmp_path / "log.jsonl"
+    q = queues(_stages(log))
+    root = tmp_path / "a.beatcut"
+    job = q.submit("analyze", root)
+    q.wait(job)
+    assert q.state(root)["status"] == "done"
+    assert q.state(root)["stage"] == "vocals"
+
+
+def test_stop_kills_grandchildren(queues, tmp_path):
+    pidfile = tmp_path / "pid"
+    q = queues(lambda kind, root, model: [sys.executable, FAKE, "hang", str(pidfile)])
+    root = tmp_path / "a.beatcut"
+    job = q.submit("analyze", root)
+    waiting = q.submit("analyze", tmp_path / "b.beatcut")
+    assert _until(pidfile.exists)
+    grandchild = int(pidfile.read_text())
+    assert len(list((tmp_path / "workers").iterdir())) == 1
+    q.stop(timeout=2.0)
+    q.wait(job)
+    q.wait(waiting)
+    assert job.status == "failed"
+    assert waiting.status == "failed" and waiting.error
+    assert _until(lambda: _gone(grandchild))
+    assert list((tmp_path / "workers").iterdir()) == []
+    assert not q.busy()
+    with pytest.raises(RuntimeError):
+        q.submit("analyze", root)
+
+
+def test_stop_kills_after_timeout(queues, tmp_path):
+    pidfile = tmp_path / "pid"
+    q = queues(lambda kind, root, model: [sys.executable, FAKE, "stubborn", str(pidfile)])
+    job = q.submit("analyze", tmp_path / "a.beatcut")
+    assert _until(pidfile.exists)
+    worker = int(pidfile.read_text())
+    started = time.monotonic()
+    q.stop(timeout=0.3)
+    assert time.monotonic() - started < 3
+    assert job.status == "failed"
+    assert _gone(worker)
+    assert list((tmp_path / "workers").iterdir()) == []
+
+
+def test_reap_leftovers(tmp_path):
+    workers = tmp_path / "workers"
+    workers.mkdir()
+    proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    (workers / str(proc.pid)).touch()
+    (workers / "999999").touch()
+    try:
+        assert reap_leftovers(workers) == 1
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert list(workers.iterdir()) == []
+    assert reap_leftovers(tmp_path / "none") == 0
+
+
+def test_root_with_newline_and_japanese(queues, tmp_path):
+    log = tmp_path / "log.jsonl"
+    q = queues(_stages(log))
+    root = tmp_path / "曲 a\nb.beatcut"
+    job = q.submit("stems", root, "htdemucs_6s")
+    q.wait(job)
+    assert job.status == "done"
+    assert _log(log)[0] == {"start": str(root), "argv": [str(root), "--stems", "htdemucs_6s"]}
+    assert q.state(root)["kind"] == "stems"

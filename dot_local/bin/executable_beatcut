@@ -53,6 +53,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "beatcut"))
 
 from beatcut.analysis import MODEL_STEMS, ensure_stems, load, run_into, stems_ready  # noqa: E402
+from beatcut import jobs  # noqa: E402
 from beatcut.cutter import Cutter, _mmss, cut_data, normalize_remove, save_cut  # noqa: E402
 from beatcut.markers import apply_resolve, export, fps_of, load_state  # noqa: E402
 from beatcut.project import ProjectError, resolve_input  # noqa: E402
@@ -227,6 +228,8 @@ COMMANDS = ("open", "analyze", "cut", "beats")
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    # 作業プロセスはこの CLI を analyze --progress で起動する
+    jobs.BEATCUT_BIN = Path(__file__).resolve()
     # 「beatcut 曲」だけなら open（解析 → 画面を開く）
     if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
         argv.insert(0, "open")
