@@ -38,6 +38,8 @@ from .registry import Registry
 PAGE = Path(__file__).resolve().parent.parent / "page.html"
 # 開始画面（最近のプロジェクトの一覧）。データは /api/recent から読む
 START = Path(__file__).resolve().parent.parent / "start.html"
+# タブのアイコン（アプリのアイコンと同じ波形）。どの画面も /favicon.svg を指す
+FAVICON = Path(__file__).resolve().parent.parent / "favicon.svg"
 AUDIO_TYPES = {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}
 API_VERSION = 1  # アプリ（app/main.swift の probe）も同じ値を見る
 
@@ -45,6 +47,7 @@ API_VERSION = 1  # アプリ（app/main.swift の probe）も同じ値を見る
 # 解析を待っている・解析中なら /api/status を 2 秒ごとに見て、終わったら開き直す
 STATUS_PAGE = """<!doctype html><html lang="ja"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <title>__TITLE__ の解析</title>
 <style>
 :root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff}
@@ -116,7 +119,8 @@ def _render(payload: dict) -> str:
 
 
 def _gone_page(msg: str) -> str:
-    return ('<!doctype html><html lang="ja"><meta charset="utf-8"><title>プロジェクトが見つかりません</title>'
+    return ('<!doctype html><html lang="ja"><meta charset="utf-8">'
+            '<link rel="icon" href="/favicon.svg" type="image/svg+xml"><title>プロジェクトが見つかりません</title>'
             f'<main style="font:14px/1.6 sans-serif;max-width:760px;margin:28px auto;padding:0 24px">'
             f'<p>{html.escape(msg)}</p><p>一覧から外すか、プロジェクトを開き直してください。</p>'
             '<p><a href="/">← プロジェクト一覧へ</a></p></main>')
@@ -639,6 +643,8 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
             try:
                 if path == "/":
                     self._html(200, START.read_text(encoding="utf-8"))
+                elif path == "/favicon.svg":
+                    self._send(200, FAVICON.read_bytes(), "image/svg+xml")
                 elif path == "/api/status":
                     self._json(dict(service="beatcut", api=API_VERSION, instance=self.server.instance,
                                     jobs=hub.job_states(), picker=picker.available,

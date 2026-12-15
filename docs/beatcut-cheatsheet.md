@@ -118,6 +118,8 @@ macOS では `~/Applications/beatcut.app` をダブルクリックして使え�
   `#fb923c` で置いたもの）。1024px の PNG を `sips` で各サイズに縮め、`iconutil` で `Contents/Resources/AppIcon.icns` にする。
   作れなかったときは汎用のアイコンのままアプリを置く。色や形を変えるときは `icon.swift` を直して `chezmoi apply`
   （Finder の表示が古いままなら、アプリを一度ゴミ箱以外の場所へ動かして戻すか、Finder を再起動する）。
+- ブラウザのタブのアイコンは、同じ形の `dot_local/libexec/beatcut/favicon.svg`。サーバーが `/favicon.svg` で返し、開始画面・
+  プロジェクトの画面・解析の状態の画面がそれを指す。
 
 - 起動すると `beatcut serve --app`（ポートは 8765 固定）を子として動かし、サーバーが待ち受けたら既定のブラウザで開始画面を開く。
   起動の前に `uv` と `ffmpeg` がログインシェル（`zsh -l`）の PATH に見えるか確かめ、無ければ名前を挙げて止まる。初回は uv が

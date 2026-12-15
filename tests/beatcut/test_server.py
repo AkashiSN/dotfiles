@@ -17,6 +17,7 @@ from beatcut.markers import load_state
 from beatcut.picker import Picker
 from beatcut.project import Project
 from beatcut.registry import Registry
+from beatcut import server
 from beatcut.server import PAGE, Hub, make_server
 
 CUT = dict(remove=["8-12"], mute=[], search=True, trim=True, xfade_ms=20.0)
@@ -830,6 +831,17 @@ def test_start_page_escapes(srv):
     assert code == 200 and "/api/recent" in html and "textContent" in html
     assert "innerHTML" not in html and "insertAdjacentHTML" not in html and "document.write" not in html
     assert "プロジェクト一覧へ" in PAGE.read_text(encoding="utf-8")
+
+
+def test_favicon_is_served_and_linked(srv, tmp_path):
+    s, _ = srv
+    with urllib.request.urlopen(_url(s, "/favicon.svg")) as r:
+        assert r.status == 200 and r.headers["Content-Type"] == "image/svg+xml"
+        assert r.read().startswith(b"<svg")
+    link = '<link rel="icon" href="/favicon.svg" type="image/svg+xml">'
+    assert link in get(s, "/")  # 開始画面
+    assert link in PAGE.read_text(encoding="utf-8")  # プロジェクトの画面
+    assert link in server.STATUS_PAGE and link in server._gone_page("x")  # 解析の状態・見つからない画面
 
 
 class FakePicker(Picker):
