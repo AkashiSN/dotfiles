@@ -1,8 +1,9 @@
 """解析と分離を作業プロセスで 1 つずつ回す待ち行列.
 
 作業プロセスはそれぞれ新しいプロセスグループで起動し、<workers_dir>/<pgid> に起動の識別・コマンド行・
-持ち主（待ち行列の OwnerLock の名前）を JSON で記録する（サーバーが落ちても、次の起動で reap_leftovers が
-止められるように）。終わったらグループに残った子も止め、回収して記録を消す。
+持ち主（待ち行列の OwnerLock の名前）・プロジェクトのパスを JSON で記録する（サーバーが落ちても、次の起動で
+reap_leftovers が止められるように）。記録を書けなければそのグループを止めて回収し、作業を失敗にする。
+終わったらグループに残った子も止め、回収して記録を消す。
 段階は作業プロセスの標準出力の {"stage": キー} の行から拾う。標準エラーは読み続けて最後の 20 行を持ち、
 行ごとにサーバーの標準エラーへ流す（流すのは別のスレッドで、詰まったら行を捨てる。読むのは止めない）。
 \r で上書きする進み具合は、行の中の最後の表示だけを 1 行として扱う。
@@ -164,8 +165,10 @@ def _owner_running(workers_dir: Path, owner) -> bool:
     return False
 
 
-def write_record(workers_dir: Path, pgid: int, argv: list[str], owner: str | None = None) -> None:
-    write_json_atomic(Path(workers_dir) / str(pgid), {"boot": _boot_id(), "argv": argv, "owner": owner})
+def write_record(workers_dir: Path, pgid: int, argv: list[str], owner: str | None = None,
+                 root: Path | None = None) -> None:
+    write_json_atomic(Path(workers_dir) / str(pgid),
+                      {"boot": _boot_id(), "argv": argv, "owner": owner, "root": str(root) if root else None})
 
 
 def _group_commands() -> dict[int, list[str]]:
@@ -183,7 +186,8 @@ def reap_leftovers(workers_dir: Path | None = None) -> int:
     """持ち主の終わった記録の作業プロセスのグループへ SIGKILL を送り、記録を消す。送れた数を返す。
 
     持ち主（OwnerLock）がまだ動いている記録には触らない（別のサーバーが回している作業）。
-    同じ起動のうちの記録で、そのグループに作業プロセスのコマンド行が今も居るときだけ送る
+    同じ起動のうちの記録で、そのグループに作業プロセスのコマンド行か、プロジェクトのパスを含むコマンド行
+    （作業プロセスが落ちて残った demucs / audio-separator / ffmpeg など）が今も居るときだけ送る
     （PID が使い回された無関係のグループは止めない）。持ち主の終わったロックのファイルも消す。
     """
     workers_dir = Path(workers_dir) if workers_dir else workers_default()
@@ -206,14 +210,16 @@ def reap_leftovers(workers_dir: Path | None = None) -> int:
             if _owner_running(workers_dir, rec.get("owner")):
                 continue
             argv = [str(a) for a in rec["argv"]]
+            root = rec.get("root")
             same_boot = boot is not None and rec.get("boot") == boot
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             same_boot = False
         if same_boot and f.name.isdigit() and argv:
             if groups is None:
                 groups = _group_commands()
-            marker = _marker(argv)
-            if any(marker in c for c in groups.get(int(f.name), ())) and _signal_group(int(f.name), signal.SIGKILL):
+            markers = [_marker(argv)] + ([root] if isinstance(root, str) and root else [])
+            ours = any(m in c for c in groups.get(int(f.name), ()) for m in markers)
+            if ours and _signal_group(int(f.name), signal.SIGKILL):
                 n += 1
         f.unlink(missing_ok=True)
     return n
@@ -380,7 +386,16 @@ class JobQueue:
         self.workers_dir.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
-        write_record(self.workers_dir, proc.pid, cmd, self._owner.name)
+        try:
+            write_record(self.workers_dir, proc.pid, cmd, self._owner.name, job.root)
+        except BaseException:
+            # 記録の無い作業プロセスは次の起動で止められないので、ここで止めて回収する
+            _signal_group(proc.pid, signal.SIGKILL)
+            proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+            (self.workers_dir / str(proc.pid)).unlink(missing_ok=True)
+            raise
         self._proc = proc
         return proc
 

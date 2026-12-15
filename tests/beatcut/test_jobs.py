@@ -332,6 +332,60 @@ def test_reap_leftovers_skips_unrelated_groups(tmp_path):
             d.wait()
 
 
+def test_reap_leftovers_kills_grandchildren_left_alone(tmp_path):
+    """サーバーも作業プロセスも落ち、プロジェクトのファイルで動く孫だけが残ったグループも止める."""
+    workers = tmp_path / "workers"
+    root = tmp_path / "曲.beatcut"
+    pidfile = tmp_path / "pid"
+    # 孫の代わり: コマンド行にプロジェクトのパスを持ち、beatcut の CLI のパスは持たない
+    script = ("import subprocess, sys; c = subprocess.Popen(['sleep', '60']); "
+              "open(sys.argv[2], 'w').write(str(c.pid)); c.wait()")
+    child = subprocess.Popen([sys.executable, "-c", script, str(root / "analysis" / "work" / "track.wav"),
+                              str(pidfile)], start_new_session=True)
+    decoy = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+        assert _until(lambda: pidfile.exists() and pidfile.read_text())
+        sleeper = int(pidfile.read_text())
+        argv = [sys.executable, FAKE, "hang", "x"]
+        jobs.write_record(workers, child.pid, argv, "server-1-dead.lock", root)
+        jobs.write_record(workers, decoy.pid, argv, "server-1-dead.lock", root)
+        assert reap_leftovers(workers) == 1
+        child.wait(timeout=5)
+        assert _until(lambda: _gone(sleeper))
+        time.sleep(0.1)
+        assert decoy.poll() is None
+        assert list(workers.iterdir()) == []
+    finally:
+        for p in (child, decoy):
+            if p.poll() is None:
+                os.killpg(p.pid, 9)
+                p.wait()
+
+
+def test_record_failure_stops_the_started_worker(queues, tmp_path, monkeypatch):
+    """作業プロセスを起動したあと記録を書けなければ、そのグループを止めてから作業を失敗にする."""
+    pidfile = tmp_path / "pid"
+    started = []
+
+    def broken(workers_dir, pgid, argv, owner=None, root=None):
+        started.append(pgid)
+        assert _until(pidfile.exists)  # 孫が起きてから失敗する
+        raise OSError("書けません")
+
+    monkeypatch.setattr(jobs, "write_record", broken)
+    log = tmp_path / "log.jsonl"
+    q = queues(lambda kind, root, model: ([sys.executable, FAKE, "hang", str(pidfile)] if kind == "stems"
+                                         else _stages(log)(kind, root, model)))
+    first = q.submit("stems", tmp_path / "a.beatcut", "htdemucs_6s")
+    q.wait(first)
+    assert first.status == "failed" and "書けません" in first.error
+    assert _gone(started[0]) and _until(lambda: _gone(int(pidfile.read_text())))
+    monkeypatch.undo()
+    second = q.submit("analyze", tmp_path / "b.beatcut")
+    q.wait(second)
+    assert second.status == "done"
+
+
 def test_worker_leftovers_are_killed_on_exit(queues, tmp_path):
     pidfile = tmp_path / "pid"
     q = queues(lambda kind, root, model: [sys.executable, FAKE, "orphan", str(pidfile)])
