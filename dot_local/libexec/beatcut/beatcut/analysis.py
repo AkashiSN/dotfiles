@@ -14,6 +14,16 @@ from pathlib import Path
 from .project import Project, ProjectError, write_json_atomic
 
 ANALYSIS_FORMAT = 1
+# 解析を読めないときの直し方。消すと analyze が途中から作り直す（そろった分離音は残すが、解析と特徴量は計算し直す）
+REBUILD = ("analysis/analysis.json を消してから beatcut analyze で作り直してください"
+           "（作り直すと拍やつなぎ目が前と変わり、同じ設定で切っても音が変わることがあります）")
+# analysis.json に要るキー（画面・切る・マーカーが読む）
+ANALYSIS_KEYS = ("bpm", "beats", "beat_positions", "attacks", "downbeats", "bars", "sections", "phrases", "hits",
+                 "duration")
+
+
+def missing_part(rel: str) -> ProjectError:
+    return ProjectError(f"解析の一部が欠けています: {rel}。{REBUILD}")
 # 解析モデルの重みの置き場所（プロジェクトには入れない）
 MODELS = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "beatcut" / "models"
 
@@ -620,17 +630,27 @@ def run_into(project: Project) -> None:
 
 
 def load(project: Project) -> dict:
-    """凍結した解析を読む。無いか欠けていれば ProjectError（作り直さない）."""
+    """凍結した解析を読む。無いか欠けている・壊れていれば ProjectError（作り直さない）."""
     f = project.analysis_dir / "analysis.json"
     if not f.exists():
         raise ProjectError("解析がまだありません")
-    d = json.loads(f.read_text(encoding="utf-8"))
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        raise ProjectError(f"解析（analysis/analysis.json）が壊れています（{e}）。{REBUILD}") from None
+    if not isinstance(d, dict):
+        raise ProjectError(f"解析（analysis/analysis.json）が壊れています。{REBUILD}")
     if d.get("format") != ANALYSIS_FORMAT:
         raise ProjectError(f"対応していない解析の形式です（format={d.get('format')}）")
-    for e in d.get("files", []):
+    lack = [k for k in ANALYSIS_KEYS if k not in d]
+    files = d.get("files", [])
+    if lack or not isinstance(files, list) or not all(isinstance(e, dict) and "path" in e and "size" in e for e in files):
+        raise ProjectError(f"解析（analysis/analysis.json）が壊れています（足りない項目: {', '.join(lack) or 'files'}）。"
+                           f"{REBUILD}")
+    for e in files:
         p = project.root / e["path"]
         if not p.is_file() or p.stat().st_size != e["size"]:
-            raise ProjectError(f"解析の一部が欠けています: {e['path']}")
+            raise missing_part(e["path"])
     d.pop("picks", None)
     return d
 
@@ -638,5 +658,8 @@ def load(project: Project) -> dict:
 def load_view(project: Project) -> dict:
     f = project.analysis_dir / "view.json"
     if not f.exists():
-        raise ProjectError("解析の一部が欠けています: analysis/view.json")
-    return json.loads(f.read_text(encoding="utf-8"))
+        raise missing_part("analysis/view.json")
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise ProjectError(f"解析の一部（analysis/view.json）が壊れています。{REBUILD}") from None

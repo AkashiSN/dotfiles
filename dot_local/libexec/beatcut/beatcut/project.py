@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +20,7 @@ from typing import Callable
 FORMAT = 1
 SUFFIX = ".beatcut"
 _LOCK = threading.RLock()  # 状態の読み直し・更新をプロセス内で直列にする
+_HELD: dict[Path, int] = {}  # このプロセスが flock を持っているプロジェクトと、入れ子の深さ（_LOCK の中で読み書きする）
 
 
 class ProjectError(Exception):
@@ -43,6 +46,33 @@ def write_json_atomic(path: Path, obj) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+@contextlib.contextmanager
+def project_lock(root: Path):
+    """プロジェクトの読み直し〜書き込みを、プロセス内（_LOCK）とプロセスの間（<root>/.project.lock の flock）で直列にする.
+
+    CLI とサーバーが同じプロジェクトを同時に書いても更新を取りこぼさない。同じスレッドの入れ子では flock を取り直さない。
+    """
+    root = Path(root).resolve()
+    with _LOCK:
+        if _HELD.get(root):
+            _HELD[root] += 1
+            try:
+                yield
+            finally:
+                _HELD[root] -= 1
+            return
+        fd = os.open(root / ".project.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _HELD[root] = 1
+            try:
+                yield
+            finally:
+                del _HELD[root]
+        finally:
+            os.close(fd)  # 閉じると flock も外れる
 
 
 class Project:
@@ -98,9 +128,9 @@ class Project:
         """ディスクから読み直して fn を当て、保存する。別のハンドルでの更新を取りこぼさない.
 
         fn は読み直した新しい dict に当て、保存してから self.state を差し替えるので、ほかのスレッドが
-        読んでいる self.state を途中で書き換えない。
+        読んでいる self.state を途中で書き換えない。ほかのプロセス（CLI とサーバー）とは project_lock で直列にする。
         """
-        with _LOCK:
+        with project_lock(self.root):
             state = self._read()
             fn(state)
             write_json_atomic(self._json, state)
@@ -138,14 +168,19 @@ class Project:
         """コマンドの引数から（プロジェクト, 開くタブ）を決める.
 
         *.beatcut ならそれを開いて最後に見ていたタブ、*.beatcut/cuts/<x>.wav ならそのプロジェクトのタブ x、
-        ばらの音声なら隣の <曲名>.beatcut（無ければ作る。あれば曲の中身が同じときだけ開く）。
+        プロジェクトの中のほかのファイル（曲のコピーなど）ならそのプロジェクトの元の曲、ばらの音声なら隣の
+        <曲名>.beatcut（無ければ作る。あれば曲の中身が同じときだけ開く）。無いパスは何も作らずに断る。
         """
         path = Path(path).resolve()
+        if not path.exists():
+            raise ProjectError(f"{path} がありません")
         if path.suffix == SUFFIX and path.is_dir():
             p = cls.open(path)
             return p, p.state.get("last_tab", "")
-        if path.parent.name == "cuts" and path.parent.parent.suffix == SUFFIX:
-            return cls.open(path.parent.parent), path.stem
+        for up in path.parents:
+            if up.suffix == SUFFIX and up.is_dir():
+                rel = path.relative_to(up).parts
+                return cls.open(up), (path.stem if len(rel) == 2 and rel[0] == "cuts" else "")
         root = path.parent / f"{path.stem}{SUFFIX}"
         if not (root / "project.json").exists():
             return cls.create(path), ""

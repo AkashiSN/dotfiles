@@ -9,8 +9,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .analysis import FEATURE_HOP, STEMS, STEMS6, ensure_stems, load, load_view, stem_path
-from .project import Project, ProjectError, file_sha1, write_json_atomic
+from .analysis import FEATURE_HOP, STEMS, STEMS6, ensure_stems, load, load_view, missing_part, stem_path
+from .project import Project, ProjectError, file_sha1, project_lock, write_json_atomic
 
 
 # --------------------------------------------------------------------------------------
@@ -124,7 +124,7 @@ class Cutter:
         # つなぎ目を探す特徴量（和音・音色・歌の音量の包絡・サンプルの差の大きさ）は凍結した features.npz から読む
         f = project.analysis_dir / "features.npz"
         if not f.is_file():
-            raise ProjectError("解析の一部が欠けています: analysis/features.npz")
+            raise missing_part("analysis/features.npz")
         with np.load(f) as z:
             self.C, self.Mz, self.vr = z["C"], z["Mz"], z["vr"]
             self.vref, self.jump_p9999 = float(z["vref"]), float(z["jump_p9999"])
@@ -237,12 +237,21 @@ class Cutter:
         # つなぎ目の決定は、同じ削除範囲・探索の指定なら記録したものを使う（探索の計算は環境で僅かにずれうる）
         key = joins_key(remove, search)
         jp = _joins_path(self.project)
-        rec = json.loads(jp.read_text(encoding="utf-8")) if jp.is_file() else {}
-        chosen = rec.get(key, {}).get("chosen")
-        if chosen is None or len(chosen) != len(ranges):
-            chosen = self._search(ranges, search, start, end)
-            rec[key] = dict(chosen=chosen)
-            write_json_atomic(jp, rec)
+
+        def recorded():
+            rec = json.loads(jp.read_text(encoding="utf-8")) if jp.is_file() else {}
+            c = rec.get(key, {}).get("chosen")
+            return rec, (c if c is not None and len(c) == len(ranges) else None)
+
+        chosen = recorded()[1]
+        if chosen is None:
+            found = self._search(ranges, search, start, end)  # 探索は重いので、鍵の外で計算する
+            with project_lock(self.project.root):  # ほかのキーの記録を取りこぼさないよう、読み直してから書く
+                rec, chosen = recorded()
+                if chosen is None:
+                    chosen = found
+                    rec[key] = dict(chosen=found)
+                    write_json_atomic(jp, rec)
 
         joins = []
         for c in chosen:
@@ -593,7 +602,10 @@ def time_map(project: Project, key: str):
         info = project.state["cuts"][key]
     except KeyError:
         raise ProjectError(f"{key} はこのプロジェクトに保存した版ではありません") from None
-    dur = sf.info(str(project.root / info["file"])).duration
+    f = project.root / info["file"]
+    if not f.is_file():
+        raise ProjectError(f"保存した版 {key} のファイルがありません: {info['file']}")
+    dur = sf.info(str(f)).duration
     segs, o = [], -info["head_cut"]
     for a, b in info["keep"]:
         segs.append((a, b, o))

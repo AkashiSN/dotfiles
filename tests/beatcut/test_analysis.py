@@ -192,3 +192,24 @@ def test_allin1_reads_same_inputs_fresh_and_resumed(tmp_path, monkeypatch):
     (p.analysis_dir / "analysis.json").unlink()
     analysis.run_into(p)  # 凍結した分離音から続ける
     assert len(seen) == 2 and len(seen[0]) == 4 and seen[0] == seen[1]
+
+
+@pytest.mark.parametrize("body", ["{not json", json.dumps([1, 2]), "missing-key"])
+def test_corrupt_analysis_json_is_project_error_with_rebuild_hint(tmp_path, body):
+    p = fixture.make_project(tmp_path)
+    f = p.analysis_dir / "analysis.json"
+    if body == "missing-key":
+        d = json.loads(f.read_text(encoding="utf-8"))
+        del d["beats"]
+        body = json.dumps(d)
+    f.write_text(body, encoding="utf-8")
+    with pytest.raises(ProjectError, match="壊れています") as e:
+        analysis.load(p)
+    assert "analysis/analysis.json を消してから beatcut analyze" in str(e.value)
+
+
+def test_missing_artifact_message_tells_how_to_rebuild(tmp_path):
+    p = fixture.make_project(tmp_path)
+    (p.analysis_dir / "view.json").unlink()
+    with pytest.raises(ProjectError, match="beatcut analyze で作り直して"):
+        analysis.load(p)

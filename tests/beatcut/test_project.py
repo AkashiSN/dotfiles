@@ -80,3 +80,43 @@ def test_update_is_atomic_and_rereads_disk(tmp_path):
     s = json.loads((root / "project.json").read_text())
     assert s["last_tab"] == "x" and s["edit"]["search"] is False
     assert not list(root.glob("*.tmp"))
+
+
+def test_for_input_inside_project_opens_that_project(tmp_path):
+    p = Project.create(_song(tmp_path))
+    p.update(lambda s: s.__setitem__("last_tab", "t"))
+    q, tab = Project.for_input(p.root / "曲.flac")  # プロジェクトの中の曲のコピー
+    assert q.root == p.root and tab == ""
+    assert not (p.root / "曲.beatcut").exists()
+
+
+def test_for_input_missing_path_creates_nothing(tmp_path):
+    with pytest.raises(ProjectError, match="ありません"):
+        Project.for_input(tmp_path / "typo.flac")
+    assert list(tmp_path.iterdir()) == []
+
+
+def _update_many(root, who, n):
+    import time
+
+    p = Project.open(root)
+    for i in range(n):
+        def fn(s, i=i):
+            time.sleep(0.002)  # 読み直しと保存の間を広げ、ほかのプロセスの更新が割り込めるようにする
+            s.setdefault("cuts", {})[f"{who}{i}"] = i
+        p.update(fn)
+
+
+def test_update_across_processes_keeps_every_key(tmp_path):
+    import multiprocessing
+
+    root = Project.create(_song(tmp_path)).root
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_update_many, args=(root, who, 30)) for who in ("a", "b")]
+    for pr in procs:
+        pr.start()
+    for pr in procs:
+        pr.join(60)
+        assert pr.exitcode == 0
+    cuts = json.loads((root / "project.json").read_text())["cuts"]
+    assert set(cuts) == {f"{w}{i}" for w in "ab" for i in range(30)}
