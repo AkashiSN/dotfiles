@@ -73,7 +73,7 @@ def test_artifact_with_wrong_size_is_reported(tmp_path):
         analysis.load(p)
 
 
-def _minimal(p):
+def _minimal(p, on_stage=None):
     return dict(bpm=120.0, beats=[0.0, 0.5], beat_positions=[1, 2], attacks=[0.0, 0.5], downbeats=[0.0, 2.0],
                 bars=[dict(bar=0, start=0.0, end=2.0, vox=0.0)], sections=[], phrases=[], hits=[], duration=20.0)
 
@@ -164,7 +164,7 @@ def _fake_allin1(monkeypatch, seen):
         return w
 
     monkeypatch.setattr(analysis, "_work_wav", work_wav)
-    monkeypatch.setattr(analysis, "_compute_analysis_json", lambda p: (analysis._allin1(p), _minimal(p))[1])
+    monkeypatch.setattr(analysis, "_compute_analysis_json", lambda p, on_stage=None: (analysis._allin1(p), _minimal(p))[1])
 
 
 def test_allin1_reads_same_inputs_fresh_and_resumed(tmp_path, monkeypatch):
@@ -270,3 +270,85 @@ def test_ensure_stems_adopts_complete_unrecorded_stems(tmp_path, monkeypatch):
     assert analysis.stem_path(p, "htdemucs_6s", "piano").read_bytes() == before
     paths = {f["path"] for f in json.loads((p.analysis_dir / "analysis.json").read_text())["files"]}
     assert "analysis/stems/htdemucs_6s/piano.flac" in paths
+
+
+def _unfreeze(p):
+    (p.analysis_dir / "analysis.json").unlink()
+
+
+def test_run_into_waits_and_skips_when_other_finished(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from beatcut.project import analysis_lock
+
+    p = fixture.make_project(tmp_path)
+    saved = (p.analysis_dir / "analysis.json").read_bytes()
+    _unfreeze(p)
+    bass = analysis.stem_path(p, "htdemucs", "bass")
+    bass_bytes = bass.read_bytes()
+    bass.unlink()  # 待たずに始めれば分離が要る状態
+    monkeypatch.setattr(analysis, "_separate", lambda *a, **k: pytest.fail("separated"))
+    monkeypatch.setattr(analysis, "_compute_analysis_json", lambda *a, **k: pytest.fail("recomputed"))
+    held = threading.Event()
+    release = threading.Event()
+
+    def other():
+        with analysis_lock(p.root):
+            held.set()
+            release.wait(5)
+            bass.write_bytes(bass_bytes)
+            (p.analysis_dir / "analysis.json").write_bytes(saved)
+
+    t = threading.Thread(target=other)
+    t.start()
+    held.wait(5)
+    done = []
+    r = threading.Thread(target=lambda: (analysis.run_into(p), done.append(1)))
+    r.start()
+    time.sleep(0.3)
+    assert not done  # 鍵を待っている
+    release.set()
+    t.join(5)
+    r.join(5)
+    assert done
+
+
+def test_run_into_reports_stages_in_order(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    _unfreeze(p)
+
+    def fake(project, on_stage=None):
+        on_stage("structure")
+        on_stage("hits")
+        return _minimal(project)
+
+    monkeypatch.setattr(analysis, "_compute_analysis_json", fake)
+    seen = []
+    analysis.run_into(p, on_stage=seen.append)
+    assert seen == list(analysis.STAGES)
+
+
+def test_stems_ready_never_separates(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    monkeypatch.setattr(analysis, "_separate", lambda *a, **k: pytest.fail("separated"))
+    assert analysis.stems_ready(p, "htdemucs")
+    assert not analysis.stems_ready(p, "htdemucs_6s")
+    _fake_separate([])(p, "htdemucs_6s")
+    assert analysis.stems_ready(p, "htdemucs_6s")  # そろっていれば記録の前でも使える
+    analysis.ensure_stems(p, "htdemucs_6s")
+    analysis.stem_path(p, "htdemucs_6s", "piano").unlink()
+    with pytest.raises(ProjectError, match="欠けています"):
+        analysis.stems_ready(p, "htdemucs_6s")
+
+
+def test_stems_ready_partial_listing_is_project_error(tmp_path):
+    p = fixture.make_project(tmp_path)
+    _fake_separate([])(p, "htdemucs_6s")  # ファイルは全部ある
+    a = p.analysis_dir / "analysis.json"
+    d = json.loads(a.read_text())
+    piano = analysis.stem_path(p, "htdemucs_6s", "piano")
+    d["files"].append(dict(path=piano.relative_to(p.root).as_posix(), size=piano.stat().st_size))
+    a.write_text(json.dumps(d))
+    with pytest.raises(ProjectError, match="欠けています"):
+        analysis.stems_ready(p, "htdemucs_6s")

@@ -19,7 +19,9 @@
 曲ごとに、曲の隣の <曲名>.beatcut/ へ解析・切った版・マーカーの状態を自動で保存する（曲はコピーして入れる）。
 どのコマンドも、引数に曲・プロジェクト（<曲名>.beatcut）・保存した版（<曲名>.beatcut/cuts/x.wav）を取る。
 
-（引数が曲だけ）  解析が無ければ解析し、ローカルのサーバーで画面を開く。
+（引数が曲だけ）  解析が無ければ解析し、ローカルのサーバーで画面を開く。ポートで beatcut のサーバーが動いていれば
+           新しく起動せず、そのサーバーで開く（解析もそのサーバーが行う）。
+serve    プロジェクトを指定せずにサーバーを起動し、開始画面を開く。
 analyze  解析（凍結済みなら読むだけ）して、セクションとフレーズを一覧する。
 cut      小節の範囲を指定して削除し、つないだ音声を <プロジェクト>/cuts/ へ保存する。つなぎ目ごとに
            - 前後の小節の頭どうしで、和音と音色がいちばん似ている組を前後 1 小節から選ぶ
@@ -34,6 +36,7 @@ beats    映像の切り替え点（拍のマーカーと、画面で選んだ�
 
 例:
   beatcut song.flac                                     # 解析 → 画面を開く
+  beatcut serve                                         # サーバーだけ起動 → 開始画面
   beatcut cut song.flac --remove 8-16 --remove 48-56   # → song.beatcut/cuts/song_削除8-16_48-56_<ハッシュ>.wav
   beatcut song.beatcut/cuts/song_削除8-16_48-56_<ハッシュ>.wav  # その版のタブを開く
   beatcut beats song.flac --resolve                     # 画面で決めたマーカーを Resolve のクリップへ
@@ -41,31 +44,26 @@ beats    映像の切り替え点（拍のマーカーと、画面で選んだ�
 """
 
 import argparse
+import contextlib
+import errno
 import json
+import os
 import shutil
 import sys
 import tempfile
+import webbrowser
 from pathlib import Path
 
 # パッケージは bin の隣の libexec/beatcut にある（リポジトリでも ~/.local でも同じ相対位置）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "beatcut"))
 
-from beatcut.analysis import load, run_into  # noqa: E402
+from beatcut.analysis import MODEL_STEMS, ensure_stems, load, run_into, stems_ready  # noqa: E402
+from beatcut import client, jobs  # noqa: E402
 from beatcut.cutter import Cutter, _mmss, cut_data, normalize_remove, save_cut  # noqa: E402
 from beatcut.markers import apply_resolve, export, fps_of, load_state  # noqa: E402
-from beatcut.project import Project, ProjectError  # noqa: E402
+from beatcut.project import ProjectError, resolve_input  # noqa: E402
+from beatcut.registry import Registry  # noqa: E402
 from beatcut.server import serve  # noqa: E402
-
-
-def _resolve_input(arg):
-    """引数から（プロジェクト, タブ, 保存した版のファイルを渡されたか）を決める."""
-    path = Path(arg).resolve()
-    p, tab = Project.for_input(path)
-    if tab and tab not in p.state.get("cuts", {}):
-        if not path.is_dir():
-            raise ProjectError(f"{path.name} はこのプロジェクトに保存した版として記録されていません")
-        tab = ""  # 最後に見ていた版が無くなっていたら元の曲を開く
-    return p, tab, bool(tab) and not path.is_dir()
 
 
 def _tab_data(p, tab):
@@ -77,26 +75,122 @@ def _tab_file(p, tab):
 
 
 def open_(args):
-    """解析が無ければ解析して、画面（サーバー）を開く."""
+    """解析が無ければ解析して、画面（サーバー）を開く.
+
+    ポートで beatcut のサーバーが動いていれば新しく起動せず、そのサーバーに開いてもらう（解析もそのサーバーが行う）。
+    解析している間に beatcut のサーバーがそのポートで動き出したときも、待ち受けに失敗したところでそちらへ引き渡す。
+    """
+    if args.port != 0:
+        kind, _ = client.probe(args.port)
+        if kind == "beatcut":
+            return _hand_off(args)
+        if kind == "old":
+            sys.exit(f"ポート {args.port} で古い beatcut のサーバーが動いています。止めてからもう一度開いてください")
+        if kind == "busy":
+            sys.exit(f"ポート {args.port} のサーバーが応答しません。止まっていないか確かめてから、もう一度開いてください")
+        if kind == "other":
+            sys.exit(f"ポート {args.port} は beatcut ではないものが使っています。-p で別のポートを指定してください")
     try:
-        p, tab, _ = _resolve_input(args.song)
+        p, tab, _ = resolve_input(args.song)
         run_into(p)
     except (ProjectError, ValueError) as e:
         sys.exit(str(e))
-    serve(p, tab, args.port, not args.no_open)
+    try:
+        serve(args.port, project=p, tab=tab, open_browser=not args.no_open)
+    except jobs.StateDirError as e:
+        sys.exit(str(e))
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE and args.port != 0 and client.probe(args.port)[0] == "beatcut":
+            return _hand_off(args)
+        _cannot_listen(args.port, e)
+
+
+def _hand_off(args):
+    """動いているサーバーへ、登録簿に記録したプロジェクトを開いてもらい、返った URL を開く（--no-open なら表示だけ）."""
+    try:
+        p, tab, _ = resolve_input(args.song)
+        r = client.open_remote(args.port, Registry().record(p.root), tab)
+    except (ProjectError, ValueError, RuntimeError) as e:
+        sys.exit(str(e))
+    url = f"http://127.0.0.1:{args.port}{r['url']}"
+    print(url)
+    if r.get("analysis", {}).get("status") in ("queued", "running"):
+        print(f"解析はポート {args.port} のサーバーで行います。進み具合は画面に出ます", file=sys.stderr)
+    if not args.no_open:
+        webbrowser.open(url)
+
+
+def _cannot_listen(port, e):
+    sys.exit(f"ポート {port} で待ち受けられませんでした（{e}）")
+
+
+def _serve(port, **kw):
+    try:
+        serve(port, **kw)
+    except jobs.StateDirError as e:
+        sys.exit(str(e))
+    except OSError as e:
+        _cannot_listen(port, e)
+
+
+def serve_cmd(args):
+    """プロジェクトを指定せずにサーバーを起動する。--app はアプリの子として動く（ブラウザを開かない）."""
+    _serve(args.port, open_browser=not (args.no_open or args.app), app_mode=args.app)
+
+
+@contextlib.contextmanager
+def _json_stdout():
+    """標準出力を JSON の行だけにする。子プロセス（Demucs など）や読み込んだライブラリの出力は標準エラーへ回す.
+
+    fd 1 を標準エラーへ向け、元の標準出力は自分だけが持つハンドルで返す。抜けるときに fd 1 を戻す。
+    """
+    sys.stdout.flush()
+    saved = os.dup(1)
+    out = os.fdopen(os.dup(saved), "w", buffering=1)
+    os.dup2(2, 1)
+    try:
+        yield out
+    finally:
+        sys.stdout.flush()
+        os.dup2(saved, 1)
+        os.close(saved)
+        out.close()
 
 
 def analyze(args):
+    if args.progress:
+        with _json_stdout() as out:
+            return _analyze(args, lambda key: print(json.dumps({"stage": key}), file=out, flush=True))
+    return _analyze(args, None)
+
+
+def _analyze(args, on_stage):
     """曲のプロジェクト（<曲名>.beatcut/）を開き（無ければ作り）、解析を analysis/ に置く。そろっていれば計算し直さない.
 
     保存した版を渡したときは、元の曲の解析を版の時刻へ移したものを一覧する。
+    --progress は段階に入るたびに標準出力へ {"stage": キー} を 1 行ずつ書き、一覧は出さない（サーバーの作業プロセス用）。
+    --stems MODEL は解析済みのプロジェクトに、その分離音だけを足す。
     """
+    if args.stems:
+        try:
+            p, _, _ = resolve_input(args.song)
+            if not (p.analysis_dir / "analysis.json").exists():
+                sys.exit("解析がまだ終わっていません。先に beatcut analyze で解析してください")
+            if not stems_ready(p, args.stems):
+                if on_stage:
+                    on_stage("stems")
+                ensure_stems(p, args.stems)
+        except (ProjectError, ValueError) as e:
+            sys.exit(str(e))
+        return
     try:
-        p, tab, _ = _resolve_input(args.song)
-        run_into(p)
+        p, tab, _ = resolve_input(args.song)
+        run_into(p, on_stage)
         out = _tab_data(p, tab)
     except (ProjectError, ValueError) as e:
         sys.exit(str(e))
+    if args.progress:
+        return
     where = f"{out['cut_from']['song']} の解析を移したもの" if tab else str(p.analysis_dir)
     for s in out["sections"]:
         print(f"[{s['index']:2d}] bar {s['bar0']:3d}-{s['bar1']:3d}  {s['start']:7.2f}-{s['end']:7.2f}s  {s['label']}")
@@ -115,7 +209,7 @@ def cut(args):
     if not args.remove and not args.trim:
         sys.exit("--remove を指定してください")
     try:
-        p, tab, is_version = _resolve_input(args.song)
+        p, tab, is_version = resolve_input(args.song)
         if is_version:
             sys.exit(f"保存した版 {Path(args.song).name} からは切れません。元の曲（{p.song.name}）か"
                      f"プロジェクト（{p.root.name}）を渡してください")
@@ -161,7 +255,7 @@ def cut(args):
 def beats_cmd(args):
     """画面で決めたマーカーの状態のまま、markers/ に EDL と CSV を書く（--resolve なら Resolve に打つ）."""
     try:
-        p, tab, _ = _resolve_input(args.song)
+        p, tab, _ = resolve_input(args.song)
         if args.tab is not None:
             tab = args.tab
         if tab and tab not in p.state.get("cuts", {}):
@@ -189,24 +283,36 @@ def beats_cmd(args):
     print("Resolve: メディアプールでタイムラインを右クリック →「タイムライン」→「読み込み」→「タイムラインマーカー（EDL から）」")
 
 
-COMMANDS = ("open", "analyze", "cut", "beats")
+COMMANDS = ("open", "serve", "analyze", "cut", "beats")
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    # 作業プロセスはこの CLI を analyze --progress で起動する
+    jobs.BEATCUT_BIN = Path(__file__).resolve()
     # 「beatcut 曲」だけなら open（解析 → 画面を開く）
     if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
         argv.insert(0, "open")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
     inp = "曲 / プロジェクト（<曲名>.beatcut）/ 保存した版（<曲名>.beatcut/cuts/x.wav）"
-    o = sp.add_parser("open", help="解析が無ければ解析して、画面（ローカルのサーバー）を開く。「beatcut 曲」と同じ")
+    o = sp.add_parser("open", help="解析が無ければ解析して、画面（ローカルのサーバー）を開く。「beatcut 曲」と同じ"
+                                   "（ポートで beatcut のサーバーが動いていれば、そのサーバーで開く）")
     o.add_argument("song", metavar="INPUT", help=inp)
     o.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
     o.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
     o.set_defaults(fn=open_)
+    s = sp.add_parser("serve", help="プロジェクトを指定せずにサーバーを起動し、ブラウザで開始画面を開く")
+    s.add_argument("-p", "--port", type=int, default=8765, help="ポート（既定 8765。0 で空いている所）")
+    s.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
+    s.add_argument("--app", action="store_true",
+                   help="メニューバーのアプリの子として動く（標準入出力でアプリとやり取りし、標準入力が閉じたら終わる。ブラウザは開かない）")
+    s.set_defaults(fn=serve_cmd)
     a = sp.add_parser("analyze", help="構成を解析して、セクションとフレーズを一覧する")
     a.add_argument("song", metavar="INPUT", help=inp)
+    a.add_argument("--progress", action="store_true", help="一覧の代わりに、段階を {\"stage\": キー} の JSON 1 行ずつで標準出力へ書く")
+    a.add_argument("--stems", metavar="MODEL", choices=sorted(MODEL_STEMS),
+                   help="解析済みのプロジェクトに、この分離音（htdemucs_6s など）だけを作る")
     a.set_defaults(fn=analyze)
     c = sp.add_parser("cut", help="小節の範囲を削除してつなぎ、プロジェクトの cuts/ に保存する")
     c.add_argument("song", metavar="INPUT", help="曲 / プロジェクト（保存した版は不可。元の曲から切る）")

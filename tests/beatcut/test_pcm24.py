@@ -1,11 +1,8 @@
-import threading
-
 import fixture
 import numpy as np
 import soundfile as sf
 from beatcut.cutter import flac_to_wav, to_pcm24, write_pcm24
 from beatcut.project import file_sha1
-from beatcut.server import make_server
 
 
 def _signal():
@@ -32,16 +29,16 @@ def test_flac_roundtrip_equals_direct_wav(tmp_path):
     assert np.array_equal(got >> 8, to_pcm24(x))
 
 
-def test_screen_save_and_cli_cut_give_the_same_file(tmp_path, capsys):
+def test_screen_save_and_cli_cut_give_the_same_file(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("BEATCUT_STATE_DIR", str(tmp_path / "state"))
     import test_cli
     import test_server
 
     proj = fixture.make_project(tmp_path / "w", seconds=40.0)
-    s = make_server(proj, 0)
-    threading.Thread(target=s.serve_forever, daemon=True).start()
+    s, b = test_server.start(proj)
     try:
-        r = test_server.post(s, "/api/cut", dict(remove=["8-12"], mute=[], search=True, trim=True, xfade_ms=20.0))
-        saved = test_server.post(s, "/api/save", {"id": r["id"]})
+        r = test_server.post(s, b + "api/cut", dict(remove=["8-12"], mute=[], search=True, trim=True, xfade_ms=20.0))
+        saved = test_server.post(s, b + "api/save", {"id": r["id"]})
     finally:
         s.shutdown()
         s.server_close()

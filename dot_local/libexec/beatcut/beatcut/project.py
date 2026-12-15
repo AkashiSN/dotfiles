@@ -21,6 +21,8 @@ FORMAT = 1
 SUFFIX = ".beatcut"
 _LOCK = threading.RLock()  # 状態の読み直し・更新をプロセス内で直列にする
 _HELD: dict[Path, int] = {}  # このプロセスが flock を持っているプロジェクトと、入れ子の深さ（_LOCK の中で読み書きする）
+_ANALYSIS_LOCK = threading.Lock()  # _ANALYSIS_HELD の読み書きだけを守る（解析の間は持たない）
+_ANALYSIS_HELD: dict[tuple[Path, int], int] = {}  # 解析の鍵を持っている（プロジェクト, スレッド）と、入れ子の深さ
 
 
 class ProjectError(Exception):
@@ -73,6 +75,42 @@ def project_lock(root: Path):
                 del _HELD[root]
         finally:
             os.close(fd)  # 閉じると flock も外れる
+
+
+@contextlib.contextmanager
+def analysis_lock(root: Path):
+    """解析・分離をプロセスの間で 1 つにする（<root>/.analysis.lock の flock）.
+
+    長い処理を包むので _LOCK は取らず、ほかのプロジェクトや同じプロジェクトの更新を止めない。
+    鍵を持つスレッド自身の入れ子では取り直さない（同じプロセスの別スレッドも flock で待つ）。
+    """
+    root = Path(root).resolve()
+    key = (root, threading.get_ident())
+    with _ANALYSIS_LOCK:
+        if _ANALYSIS_HELD.get(key):
+            _ANALYSIS_HELD[key] += 1
+            nested = True
+        else:
+            nested = False
+    if nested:
+        try:
+            yield
+        finally:
+            with _ANALYSIS_LOCK:
+                _ANALYSIS_HELD[key] -= 1
+        return
+    fd = os.open(root / ".analysis.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with _ANALYSIS_LOCK:
+            _ANALYSIS_HELD[key] = 1
+        try:
+            yield
+        finally:
+            with _ANALYSIS_LOCK:
+                del _ANALYSIS_HELD[key]
+    finally:
+        os.close(fd)  # 閉じると flock も外れる
 
 
 class Project:
@@ -169,18 +207,22 @@ class Project:
 
         *.beatcut ならそれを開いて最後に見ていたタブ、*.beatcut/cuts/<x>.wav ならそのプロジェクトのタブ x、
         プロジェクトの中のほかのファイル（曲のコピーなど）ならそのプロジェクトの元の曲、ばらの音声なら隣の
-        <曲名>.beatcut（無ければ作る。あれば曲の中身が同じときだけ開く）。無いパスは何も作らずに断る。
+        <曲名>.beatcut（無ければ作る。あれば曲の中身が同じときだけ開く）。無いパスと、プロジェクトでも
+        その中でもないフォルダは何も作らずに断る。
         """
         path = Path(path).resolve()
         if not path.exists():
             raise ProjectError(f"{path} がありません")
-        if path.suffix == SUFFIX and path.is_dir():
+        up = enclosing_project(path)
+        if up == path:
             p = cls.open(path)
             return p, p.state.get("last_tab", "")
-        for up in path.parents:
-            if up.suffix == SUFFIX and up.is_dir():
-                rel = path.relative_to(up).parts
-                return cls.open(up), (path.stem if len(rel) == 2 and rel[0] == "cuts" else "")
+        if up is not None:
+            rel = path.relative_to(up).parts
+            return cls.open(up), (path.stem if len(rel) == 2 and rel[0] == "cuts" else "")
+        if path.is_dir():
+            raise ProjectError(f"{path.name} はプロジェクト（<曲名>{SUFFIX} のフォルダ）ではありません。"
+                               f"曲のファイルか {SUFFIX} のフォルダを指定してください")
         root = path.parent / f"{path.stem}{SUFFIX}"
         if not (root / "project.json").exists():
             return cls.create(path), ""
@@ -188,3 +230,26 @@ class Project:
         if p.state["song_sha1"] != file_sha1(path):
             raise ProjectError(f"中身の違う {root.name} が既にあります")
         return p, ""
+
+
+def enclosing_project(path: Path) -> Path | None:
+    """path そのものか、path を含む *.beatcut のフォルダ。どちらでもなければ None."""
+    path = Path(path).resolve()
+    for up in (path, *path.parents):
+        if up.suffix == SUFFIX and up.is_dir():
+            return up
+    return None
+
+
+def resolve_input(path: Path) -> tuple[Project, str, bool]:
+    """引数から（プロジェクト, タブ, 保存した版のファイルを渡されたか）を決める."""
+    path = Path(path).resolve()
+    p, tab = Project.for_input(path)
+    cuts = p.state.get("cuts", {})
+    if tab and tab not in cuts:
+        if not path.is_dir():
+            raise ProjectError(f"{path.name} はこのプロジェクトに保存した版として記録されていません")
+        tab = ""  # 最後に見ていた版が無くなっていたら元の曲を開く
+    elif tab and path.is_dir() and not (p.root / cuts[tab]["file"]).is_file():
+        tab = ""  # 最後に見ていた版のファイルが消えていても元の曲を開く
+    return p, tab, bool(tab) and not path.is_dir()
