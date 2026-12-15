@@ -168,3 +168,28 @@ def test_removed_options_are_rejected(m, proj, song):
     for opt in (["--every", "bar"], ["--align", "beat"], ["--lead", "1"], ["--color", "Mint"]):
         with pytest.raises(SystemExit):
             m.main(["beats", str(song), *opt])
+
+
+def _unrecorded(proj):
+    proj.cuts_dir.mkdir(exist_ok=True)
+    f = proj.cuts_dir / "x.wav"
+    f.write_bytes(b"")
+    return f
+
+
+@pytest.mark.parametrize("cmd", [["analyze"], ["open", "--no-open"], ["beats"], ["cut", "--remove", "4-8"]])
+def test_unrecorded_version_is_refused(m, proj, monkeypatch, cmd):
+    monkeypatch.setattr(m, "serve", lambda *a, **k: pytest.fail("served"))
+    f = _unrecorded(proj)
+    with pytest.raises(SystemExit) as e:
+        m.main([cmd[0], str(f), *cmd[1:]])
+    assert "記録されていません" in str(e.value)
+
+
+def test_stale_last_tab_opens_original(m, proj, monkeypatch):
+    proj.update(lambda s: s.__setitem__("last_tab", "gone"))
+    calls = {}
+    monkeypatch.setattr(m, "serve", lambda p, tab, port, open_browser: calls.update(tab=tab))
+    m.main([str(proj.root), "--no-open"])
+    assert calls["tab"] == ""
+    m.main(["analyze", str(proj.root)])
