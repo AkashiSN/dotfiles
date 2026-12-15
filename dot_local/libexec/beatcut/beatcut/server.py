@@ -19,15 +19,14 @@ from urllib.parse import quote, unquote
 from . import analysis
 from .analysis import _peaks_of
 from .cutter import Cutter, cut_data, default_name, flac_to_wav, save_cut
-from .markers import (INTERVALS, MarkerState, apply_resolve, export, load_state, merged, save_state, state_hash,
-                      to_frames)
+from .markers import (INTERVALS, MarkerState, apply_resolve, export, fps_of, load_state, merged, save_state,
+                      state_hash, to_frames)
 from .project import Project, ProjectError, file_sha1
 
 # 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/beatcut/page.html に置く。
 # __TITLE__ と __DATA__ をタブの名前と埋め込むデータに置き換えて使う
 PAGE = Path(__file__).resolve().parent.parent / "page.html"
 AUDIO_TYPES = {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}
-FPS = {23.976: 24000 / 1001, 29.97: 30000 / 1001, 59.94: 60000 / 1001}
 
 
 def tab_url(key: str) -> str:
@@ -37,11 +36,6 @@ def tab_url(key: str) -> str:
 def _render(payload: dict) -> str:
     return PAGE.read_text(encoding="utf-8").replace("__TITLE__", html.escape(payload["name"])).replace(
         "__DATA__", json.dumps(payload, ensure_ascii=False).replace("</", "<\\/"))
-
-
-def _fps(v) -> float:
-    f = float(v)
-    return FPS.get(round(f, 3), f)
 
 
 def _settings(body: dict) -> dict:
@@ -83,6 +77,10 @@ class App:
     def has(self, key: str) -> bool:
         return not key or key in self.project.snapshot().get("cuts", {})
 
+    def opens(self, key: str) -> bool:
+        """タブを開けるか（保存した版は、記録があってファイルも残っているとき）."""
+        return self.has(key) and self.file(key).is_file()
+
     def file(self, key: str) -> Path:
         return self.project.song if not key else self.project.root / self.project.snapshot()["cuts"][key]["file"]
 
@@ -110,31 +108,47 @@ class App:
             return load_state(self.project, key)
 
     def tab_summary(self, key: str) -> dict:
-        """タブの見出しの中身。マーカーの本数は、画面で選んでいる fps（表示の状態。既定 23.976）で打つフレームの数."""
+        """タブの見出しの中身。マーカーの本数は、画面で選んでいる fps（表示の状態。既定 23.976）で打つフレームの数.
+
+        まだ開いていない版のマーカーの状態は、元の曲から写したもの（保存はしない。写すのは版を初めて開いたとき）。
+        """
+        if key and not self.file(key).is_file():
+            raise ProjectError(f"保存した版 {key} のファイルがありません")
         d = self.data(key)
-        st = self.marker_state(key)
-        fps = _fps(self.project.snapshot().get("view", {}).get(key, {}).get("fps", 23.976))
+        with self.mlock:
+            st = load_state(self.project, key, save=False)
+        fps = fps_of(self.project.snapshot().get("view", {}).get(key, {}).get("fps", 23.976))
         n = len(to_frames([m["t"] for m in merged(d, st)], st.lead, fps))
         return dict(key=key, label=key or self.project.song.stem, url=tab_url(key), duration=d["duration"],
                     markers=n, applied=st.applied is not None and st.applied == state_hash(d, st))
 
     def summary(self) -> dict:
+        """プロジェクトの見出しとタブの一覧。開けない版（ファイルを消したなど）は missing のタブにして、ほかのタブは出す."""
         s = self.project.snapshot()
+        tabs = []
+        for k in [""] + list(s.get("cuts", {})):
+            try:
+                tabs.append(self.tab_summary(k))
+            except (ProjectError, OSError, RuntimeError, ValueError, KeyError) as e:
+                if not k:
+                    raise  # 元の曲が開けなければプロジェクトごと開けない
+                tabs.append(dict(key=k, label=k, url=tab_url(k), missing=True, error=str(e)))
         return dict(name=self.project.root.name, song=s["song"], last_tab=s.get("last_tab", ""), edit=s["edit"],
-                    previews=[self.card(p) for p in s.get("previews", [])],
-                    tabs=[self.tab_summary(k) for k in [""] + list(s.get("cuts", {}))], view=s.get("view", {}))
+                    previews=[self.card(p) for p in s.get("previews", [])], tabs=tabs, view=s.get("view", {}))
 
     @staticmethod
     def card(p: dict) -> dict:
         return dict(p["card"], id=p["id"], url=f"/preview/{p['id']}.flac", settings=p["settings"])
 
     def payload(self, key: str) -> dict:
+        if key and not self.file(key).is_file():  # 読み込み済みの解析が残っていても、ファイルを消した版は開かない
+            raise ProjectError(f"保存した版 {key} のファイルがありません")
         p = dict(self.data(key))
         p.update(self.view(key))
         st = self.marker_state(key)
         summary = self.summary()
         view = summary.pop("view").get(key, {})
-        p.update(key=key, name=key or self.project.song.stem, src="audio", server=True, project=summary,
+        p.update(key=key, name=key or self.project.song.stem, src="audio", project=summary,
                  markers=dict(st.to_dict(), state_hash=state_hash(self.data(key), st)), view=view)
         if not key:
             p.update(edit=summary["edit"], previews=summary["previews"])
@@ -207,6 +221,25 @@ class App:
         return dict(path=str(dst), written=written, tab=tab_url(dst.stem))
 
 
+def _byte_range(header: str, size: int) -> tuple[int, int] | None:
+    """Range ヘッダー（bytes=a-b / a- / -n の 1 つ）を（頭, 終わり）にする。読めない・満たせないなら None.
+
+    終わりがファイルの外なら size-1 までに詰める。
+    """
+    m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", header)
+    if not m or not (m.group(1) or m.group(2)):
+        return None
+    a, b = m.groups()
+    if a:
+        start, end = int(a), min(int(b), size - 1) if b else size - 1
+    else:
+        n = int(b)
+        if n == 0:
+            return None
+        start, end = max(size - n, 0), size - 1
+    return (start, end) if start <= end and start < size else None
+
+
 def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServer:
     """127.0.0.1:port で待ち受けるサーバー（port=0 なら空いている所）。resolve は Resolve の代わりに使うオブジェクト."""
     app = App(project, resolve)
@@ -241,10 +274,15 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
             size = path.stat().st_size
             rng = self.headers.get("Range")
             start, end = 0, size - 1
-            if rng and rng.startswith("bytes="):
-                a, _, b = rng[6:].partition("-")
-                start = int(a) if a else max(size - int(b), 0)
-                end = int(b) if a and b else size - 1
+            if rng:
+                r = _byte_range(rng, size)
+                if r is None:  # 読めない・満たせない範囲
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                start, end = r
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             else:
@@ -265,6 +303,13 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
                     except (BrokenPipeError, ConnectionResetError):
                         return
                     remain -= len(chunk)
+
+        def _fail(self, send):
+            """失敗を返す。返している途中で接続が切れていれば何もしない."""
+            try:
+                send()
+            except OSError:
+                pass
 
         def _allowed(self, post=False):
             """この画面からの要求だけを受け付ける.
@@ -306,7 +351,7 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
             try:
                 if path == "/":
                     key = project.snapshot().get("last_tab", "")
-                    self._redirect(302, tab_url(key if app.has(key) else ""))
+                    self._redirect(302, tab_url(key if app.opens(key) else ""))
                 elif path == "/api/project":
                     self._json(app.summary())
                 elif m := re.fullmatch(r"/preview/(\d+)\.flac", path):
@@ -318,6 +363,9 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
                     self._text(404, "not found")
             except (ProjectError, KeyError) as e:
                 self._text(404 if isinstance(e, KeyError) else 500, f"開けません: {e}")
+            except (OSError, RuntimeError, ValueError) as e:
+                msg = f"開けません: {e}"
+                self._fail(lambda: self._text(500, msg))
 
         def _get_tab(self, path, key, sub):
             if not app.has(key):
@@ -358,6 +406,9 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
                     self._text(404, "not found")
             except (ValueError, KeyError, TypeError, ProjectError) as e:
                 self._json(dict(error=str(e)), 400)
+            except (OSError, RuntimeError) as e:
+                err = dict(error=f"サーバーで失敗しました: {e}")
+                self._fail(lambda: self._json(err, 500))
 
         def _post_tab(self, key, sub, body):
             if sub == "/api/markers":
@@ -367,7 +418,7 @@ def make_server(project: Project, port: int, resolve=None) -> ThreadingHTTPServe
             elif sub == "/api/export":
                 st = _state(body.get("state"))
                 app.save_markers(key, st)
-                edl, csv = export(project, key, app.data(key), st, _fps(body.get("fps", 24000 / 1001)),
+                edl, csv = export(project, key, app.data(key), st, fps_of(body.get("fps", 24000 / 1001)),
                                   str(body.get("start", "01:00:00:00")), float(body.get("offset", 0.0)))
                 self._json(dict(edl=edl.relative_to(project.root).as_posix(),
                                 csv=csv.relative_to(project.root).as_posix()))

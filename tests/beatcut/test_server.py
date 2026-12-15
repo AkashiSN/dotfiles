@@ -323,3 +323,75 @@ def test_first_get_of_cut_tab_keeps_concurrent_marker_post(srv, proj, monkeypatc
          {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [3.0]})
     g.join()
     assert load_state(proj, stem).picks == [3.0]
+
+
+def test_deleted_version_file_keeps_ui_working(proj):
+    s = start(proj)
+    saved = _cut_and_save(s)
+    stem = next(iter(Project.open(proj.root).state["cuts"]))
+    get(s, saved["tab"])  # 最後に見ていたのがこの版
+    stop(s)
+    (proj.root / Project.open(proj.root).state["cuts"][stem]["file"]).unlink()
+    s2 = start(Project.open(proj.root))
+    try:
+        assert location(s2, "/") == "/o/"
+        d = page_data(get(s2, "/o/"))
+        tab = next(t for t in d["project"]["tabs"] if t["key"] == stem)
+        assert tab["missing"] is True and "ありません" in tab["error"]
+        tabs = get_json(s2, "/api/project")["tabs"]
+        assert tabs[0]["key"] == "" and "missing" not in tabs[0]
+        assert next(t for t in tabs if t["key"] == stem)["missing"] is True
+        for path in (saved["tab"], saved["tab"] + "audio"):  # 版そのものは開けないが、接続を切らずに 500 を返す
+            with pytest.raises(urllib.error.HTTPError) as e:
+                get(s2, path)
+            assert e.value.code == 500
+    finally:
+        stop(s2)
+
+
+def test_version_deleted_while_serving(srv, proj):
+    saved = _cut_and_save(srv)
+    get(srv, saved["tab"])  # 解析を読み込んだあとで消す
+    stem = next(iter(Project.open(proj.root).state["cuts"]))
+    (proj.root / Project.open(proj.root).state["cuts"][stem]["file"]).unlink()
+    assert location(srv, "/") == "/o/"
+    assert next(t for t in get_json(srv, "/api/project")["tabs"] if t["key"] == stem)["missing"] is True
+    with pytest.raises(urllib.error.HTTPError) as e:
+        get(srv, saved["tab"])
+    assert e.value.code == 500
+
+
+def test_version_markers_are_copied_on_first_open_not_on_summary(srv, proj):
+    from beatcut.cutter import time_map
+    from beatcut.markers import state_path
+
+    saved = _cut_and_save(srv)
+    stem = next(iter(Project.open(proj.root).state["cuts"]))
+    get_json(srv, "/api/project")
+    get(srv, "/o/")  # 元の曲のタブの見出しにも版の本数が出る
+    assert not state_path(proj, stem).exists()
+    post(srv, "/o/api/markers", {"interval": "bar", "align": "attack", "lead": 1.0, "excluded": [], "picks": [3.0]})
+    assert not state_path(proj, stem).exists()
+    get(srv, saved["tab"])
+    m = time_map(Project.open(proj.root), stem)[4]
+    assert m(3.0) is not None and load_state(proj, stem).picks == [m(3.0)]
+
+
+def _range(s, value):
+    req = urllib.request.Request(_url(s, "/o/audio"), headers={"Range": value})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, r.headers.get("Content-Range"), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Range"), e.read()
+
+
+def test_range_requests(srv, proj):
+    size = proj.song.stat().st_size
+    whole = proj.song.read_bytes()
+    assert _range(srv, "bytes=0-3") == (206, f"bytes 0-3/{size}", whole[:4])
+    assert _range(srv, "bytes=10-") == (206, f"bytes 10-{size - 1}/{size}", whole[10:])
+    assert _range(srv, "bytes=-4") == (206, f"bytes {size - 4}-{size - 1}/{size}", whole[-4:])
+    assert _range(srv, f"bytes=5-{size * 10}") == (206, f"bytes 5-{size - 1}/{size}", whole[5:])  # 終わりを詰める
+    for bad in ("bytes=abc", "bytes=-", "bytes=-0", "items=0-1", "bytes=0-1,4-5", f"bytes={size}-", "bytes=9-3"):
+        assert _range(srv, bad) == (416, f"bytes */{size}", b""), bad

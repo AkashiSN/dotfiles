@@ -193,3 +193,48 @@ def test_stale_last_tab_opens_original(m, proj, monkeypatch):
     m.main([str(proj.root), "--no-open"])
     assert calls["tab"] == ""
     m.main(["analyze", str(proj.root)])
+
+
+def test_cut_output_pointing_at_the_saved_file(m, proj, song, capsys):
+    m.main(["cut", str(song), "--remove", "8-12"])
+    with pytest.raises(SystemExit) as e:
+        m.main(["cut", str(song), "--remove", "8-12", "-o", str(proj.cuts_dir)])
+    assert "保存したファイルそのもの" in str(e.value.code)
+
+
+def test_cut_output_unwritable(m, proj, song, tmp_path):
+    f = tmp_path / "file"
+    f.write_text("x")
+    with pytest.raises(SystemExit) as e:
+        m.main(["cut", str(song), "--remove", "8-12", "-o", str(f / "sub" / "x.wav")])
+    msg = str(e.value.code)
+    assert "へ書けませんでした" in msg and "保存は済んでいます" in msg
+    assert _cuts(proj)
+
+
+def _csv_rows(proj):
+    csv = next(proj.markers_dir.glob("*.csv"))
+    return csv.name, csv.read_text(encoding="utf-8").splitlines()[1:]
+
+
+def test_beats_defaults_to_view_state_of_the_tab(m, proj, song):
+    from beatcut.markers import _parse_tc, _tc
+
+    fps = 30000 / 1001
+    proj.update(lambda s: s.setdefault("view", {}).__setitem__(
+        "", {"fps": "29.97", "start": "01:00:30:00", "offset": 0.5}))
+    m.main(["beats", str(song)])
+    name, rows = _csv_rows(proj)
+    assert name.endswith("_29.97fps.csv")
+    fr, _, tc = rows[0].split(",")
+    assert tc == _tc(_parse_tc("01:00:30:00", fps) - round(0.5 * fps) + int(fr), fps)
+    m.main(["beats", str(song), "--fps", "25", "--start", "01:00:00:00", "--offset", "0"])  # 指定すればそちら
+    name, rows = _csv_rows(proj)
+    fr, _, tc = rows[0].split(",")
+    assert name.endswith("_25fps.csv") and tc == _tc(_parse_tc("01:00:00:00", 25) + int(fr), 25)
+
+
+def test_beats_without_view_state_uses_fixed_defaults(m, proj, song):
+    m.main(["beats", str(song)])
+    name, _ = _csv_rows(proj)
+    assert name.endswith("_23.976fps.csv")

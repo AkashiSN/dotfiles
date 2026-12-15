@@ -52,7 +52,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "libexec" / "bea
 
 from beatcut.analysis import load, run_into  # noqa: E402
 from beatcut.cutter import Cutter, _mmss, cut_data, normalize_remove, save_cut  # noqa: E402
-from beatcut.markers import apply_resolve, export, load_state  # noqa: E402
+from beatcut.markers import apply_resolve, export, fps_of, load_state  # noqa: E402
 from beatcut.project import Project, ProjectError  # noqa: E402
 from beatcut.server import serve  # noqa: E402
 
@@ -134,11 +134,16 @@ def cut(args):
             copy = Path(args.output)
             if copy.is_dir() or not copy.suffix:
                 copy = copy / dst.name
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            if copy.suffix.lower() == ".wav":
-                shutil.copyfile(dst, copy)
-            else:
-                c.write(out, copy)
+            try:
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                if copy.suffix.lower() == ".wav":
+                    shutil.copyfile(dst, copy)
+                else:
+                    c.write(out, copy)
+            except shutil.SameFileError:
+                sys.exit(f"-o の {copy} は cuts/ に保存したファイルそのものです（保存は済んでいます: {dst}）")
+            except (OSError, RuntimeError) as e:
+                sys.exit(f"-o の {copy} へ書けませんでした（{e}）。cuts/ への保存は済んでいます: {dst}")
     except (ValueError, ProjectError) as e:
         sys.exit(str(e))
     note = "" if written else "  （同じ中身のファイルがあるので書き出さなかった）"
@@ -164,6 +169,11 @@ def beats_cmd(args):
         run_into(p)
         data = _tab_data(p, tab)
         st = load_state(p, tab)
+        # 省いた --fps / --start / --offset は、画面でそのタブに選んだ値（表示の状態）を使う
+        view = p.snapshot().get("view", {}).get(tab, {})
+        fps = args.fps if args.fps is not None else fps_of(view.get("fps", 23.976))
+        start = args.start if args.start is not None else str(view.get("start") or "01:00:00:00")
+        offset = args.offset if args.offset is not None else float(view.get("offset") or 0.0)
         if args.resolve:
             r = apply_resolve(p, tab, _tab_file(p, tab), data, st)
             print(f"Resolve のタイムライン「{r['timeline']}」の {r['clips']} クリップに、クリップマーカーを計 {r['markers']} 個打ちました"
@@ -172,7 +182,7 @@ def beats_cmd(args):
             if r["failed"]:
                 sys.exit(f"{r['failed']} 個のマーカーを消す・打つのに失敗しました。もう一度打ち直してください")
             return
-        edl, csv = export(p, tab, data, st, args.fps, args.start, args.offset)
+        edl, csv = export(p, tab, data, st, fps, start, offset)
     except (ProjectError, ValueError, RuntimeError) as e:
         sys.exit(str(e))
     print(f"{edl}\n{csv}")
@@ -215,9 +225,10 @@ def main(argv=None):
     b = sp.add_parser("beats", help="画面で決めたマーカーの状態を、Resolve のマーカー EDL と CSV に書き出す（--resolve で Resolve へ直接）")
     b.add_argument("song", metavar="INPUT", help=inp)
     b.add_argument("--tab", metavar="STEM", help="対象の版（cuts/ の <stem>）。省略すると、版を渡したならその版、プロジェクトなら最後に見ていた版、曲なら元の曲")
-    b.add_argument("--fps", type=float, default=24000 / 1001, help="タイムラインのフレームレート（既定 23.976）")
-    b.add_argument("--start", default="01:00:00:00", help="曲のクリップを置いたタイムラインの位置（既定 01:00:00:00）")
-    b.add_argument("--offset", type=float, default=0.0, help="曲の何秒目からクリップを再生しているか（既定 0）")
+    b.add_argument("--fps", type=fps_of, help="タイムラインのフレームレート（省くと画面でそのタブに選んだ値。無ければ 23.976）")
+    b.add_argument("--start", help="曲のクリップを置いたタイムラインの位置（省くと画面でそのタブに入れた値。無ければ 01:00:00:00）")
+    b.add_argument("--offset", type=float,
+                   help="曲の何秒目からクリップを再生しているか（省くと画面でそのタブに入れた値。無ければ 0）")
     b.add_argument("--resolve", action="store_true",
                    help="EDL を書かず、起動中の Resolve の今のタイムラインで、この曲のクリップにクリップマーカーを打つ"
                         "（クリップを動かしても付いてくる。fps はタイムラインから取る。Studio が必要）")

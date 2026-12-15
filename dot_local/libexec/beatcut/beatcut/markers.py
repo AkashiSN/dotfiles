@@ -19,6 +19,15 @@ MERGE_S = 1 / 30  # 拍のマーカーと手で選んだマーカーがこれ以
 KEY_TOL = 1e-3  # 外した拍のマーカーを拍の時刻で照合する幅
 
 
+FPS = {23.976: 24000 / 1001, 29.97: 30000 / 1001, 59.94: 60000 / 1001}
+
+
+def fps_of(v) -> float:
+    """fps の表記（23.976 / "29.97" など）を実際のフレームレートにする（23.976 は 24000/1001）."""
+    f = float(v)
+    return FPS.get(round(f, 3), f)
+
+
 def _tc(frame, fps):
     n = round(fps)
     return f"{frame // (3600 * n):02d}:{frame // (60 * n) % 60:02d}:{frame // n % 60:02d}:{frame % n:02d}"
@@ -87,8 +96,12 @@ def state_path(project: Project, key: str) -> Path:
     return project.markers_dir / f"{key or '_original'}.json"
 
 
-def load_state(project: Project, key: str) -> MarkerState:
-    """タブのマーカーの状態。元の曲で未保存なら既定値、切った版で未保存なら元の曲の状態を一度だけ写して保存する."""
+def load_state(project: Project, key: str, save: bool = True) -> MarkerState:
+    """タブのマーカーの状態。元の曲で未保存なら既定値、切った版で未保存なら元の曲の状態を版の時刻へ写したもの.
+
+    save なら写したものを保存する（版を初めて開いたときの一度だけの写し）。save=False は保存せずに返すだけなので、
+    タブの見出しのように版を開かずに本数を数えるときに使う（その後に元の曲で変えた分も、開いたときに写る）。
+    """
     path = state_path(project, key)
     if path.exists():
         return MarkerState.from_dict(json.loads(path.read_text(encoding="utf-8")))
@@ -100,7 +113,8 @@ def load_state(project: Project, key: str) -> MarkerState:
         interval=orig.interval, align=orig.align, lead=orig.lead,
         excluded=[u for t in orig.excluded if (u := m(t)) is not None],
         picks=[u for t in orig.picks if (u := m(t)) is not None])
-    save_state(project, key, st)
+    if save:
+        save_state(project, key, st)
     return st
 
 
@@ -205,7 +219,8 @@ def apply_resolve(project: Project, key: str, file: Path, data: dict, st: Marker
     """Resolve の今のタイムラインで、file と中身が同じ音声クリップに merged のクリップマーカーを打ち直す.
 
     クリップマーカーの位置はメディア（曲のファイル）の頭から数えたフレームで、クリップを動かしても音の同じ所に
-    付いてくる。クリップは File Path のファイルの SHA-1 で照合する（パスは問わない）。印（customData）は
+    付いてくる。クリップは File Path のファイルの SHA-1 で照合する（パスは問わない。大きさが file と同じファイルだけ
+    ハッシュを取る）。印（customData）は
     resolve_tag(file の SHA-1) で、打ち直すときは同じ印のクリップマーカーとタイムラインマーカーを全部消す。
     Mint は拍のマーカー、Sand は手で選んだマーカー。消す・打つに失敗した数を failed で返し、0 のときだけ
     保存済みの状態の applied だけを更新する（打つ前に外し、失敗・例外のときは外れたまま）。
@@ -216,21 +231,26 @@ def apply_resolve(project: Project, key: str, file: Path, data: dict, st: Marker
     tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
     if tl is None:
         raise RuntimeError("Resolve でタイムラインが開かれていません")
-    fps = float(tl.GetSetting("timelineFrameRate"))
-    fps = {23.976: 24000 / 1001, 29.97: 30000 / 1001, 59.94: 60000 / 1001}.get(round(fps, 3), fps)
+    fps = fps_of(tl.GetSetting("timelineFrameRate"))
     sha = file_sha1(file)
+    size = file.stat().st_size
     tag = resolve_tag(sha)
-    hashed: dict[Path, str] = {}  # この呼び出しの中では同じパスのハッシュを 1 回だけ取る
+    # この呼び出しの中では同じパスを 1 回だけ調べる。大きさがタブのファイルと違うもの（動画の .mov など）は
+    # 中身が同じはずがないのでハッシュを取らない（None）
+    hashed: dict[Path, str | None] = {file.resolve(): sha}
     items = []
     for t in range(1, tl.GetTrackCount("audio") + 1):
         for it in tl.GetItemListInTrack("audio", t) or []:
             mp = it.GetMediaPoolItem()
-            path = Path(mp.GetClipProperty("File Path") or "") if mp else None
-            if not path or not path.is_file():
+            prop = mp.GetClipProperty("File Path") if mp else ""
+            if not prop:
                 continue
-            path = path.resolve()
+            path = Path(prop).resolve()
             if path not in hashed:
-                hashed[path] = file_sha1(path)
+                try:
+                    hashed[path] = file_sha1(path) if path.stat().st_size == size else None
+                except OSError:  # 無い・読めないファイル
+                    hashed[path] = None
             if hashed[path] == sha:
                 items.append(it)
     if not items:

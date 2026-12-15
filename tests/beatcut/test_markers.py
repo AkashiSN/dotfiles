@@ -195,3 +195,24 @@ def test_resolve_failure_or_exception_clears_applied(tmp_path):
     with pytest.raises(RuntimeError):
         apply_resolve(p, "", p.song, D, st, resolve=fake)
     assert load_state(p, "").applied is None
+
+
+def test_resolve_hashes_only_files_of_the_same_size(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from beatcut import markers
+
+    p = fixture.make_project(tmp_path)
+    same, other = _clips(tmp_path, p)  # other は大きさが違う（動画の .mov のような物）
+    twin = tmp_path / "同じ大きさ" / "曲.flac"
+    twin.parent.mkdir()
+    twin.write_bytes(b"\0" * p.song.stat().st_size)
+    gone = tmp_path / "消した" / "曲.flac"
+    calls = []
+    real = markers.file_sha1
+    monkeypatch.setattr(markers, "file_sha1", lambda f: calls.append(Path(f).resolve()) or real(f))
+    fake = fixture.FakeResolve(clips=[same, other, twin, gone, p.song, same])
+    r = apply_resolve(p, "", p.song, D, MarkerState(picks=[1.2]), resolve=fake)
+    assert r["clips"] == 3  # same ×2 と p.song
+    assert sorted(calls) == sorted(x.resolve() for x in (p.song, same, twin))
+    assert not fake.clip(other).markers and not fake.clip(twin).markers
