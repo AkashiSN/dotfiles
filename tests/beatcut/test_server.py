@@ -873,6 +873,18 @@ def test_pick_endpoint_opens_and_cancels(proj):
         stop(s)
 
 
+def test_pick_project_whose_last_version_file_is_gone_opens_the_song(proj):
+    def record(s):
+        s.setdefault("cuts", {})["x"] = {"file": "cuts/x.wav"}  # 記録はあるがファイルは消えた
+        s["last_tab"] = "x"
+    proj.update(record)
+    s = start_with_picker(FakePicker(proj.root))
+    try:
+        assert post(s, "/api/pick", {"kind": "project"})["url"].endswith("/o/")
+    finally:
+        stop(s)
+
+
 def test_pick_refuses_the_wrong_kind_of_path(proj, tmp_path):
     folder = tmp_path / "素材"
     folder.mkdir()

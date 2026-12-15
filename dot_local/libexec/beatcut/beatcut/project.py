@@ -245,8 +245,11 @@ def resolve_input(path: Path) -> tuple[Project, str, bool]:
     """引数から（プロジェクト, タブ, 保存した版のファイルを渡されたか）を決める."""
     path = Path(path).resolve()
     p, tab = Project.for_input(path)
-    if tab and tab not in p.state.get("cuts", {}):
+    cuts = p.state.get("cuts", {})
+    if tab and tab not in cuts:
         if not path.is_dir():
             raise ProjectError(f"{path.name} はこのプロジェクトに保存した版として記録されていません")
         tab = ""  # 最後に見ていた版が無くなっていたら元の曲を開く
+    elif tab and path.is_dir() and not (p.root / cuts[tab]["file"]).is_file():
+        tab = ""  # 最後に見ていた版のファイルが消えていても元の曲を開く
     return p, tab, bool(tab) and not path.is_dir()

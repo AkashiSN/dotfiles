@@ -163,6 +163,20 @@ def test_resolve_input_missing_last_tab_falls_back(tmp_path):
     assert q.root == p.root and tab == "" and is_version is False
 
 
+def test_resolve_input_last_tab_file_deleted_falls_back(tmp_path):
+    import fixture
+    from beatcut.project import resolve_input
+
+    p = fixture.make_project(tmp_path / "w", seconds=40.0)
+
+    def record(s):
+        s.setdefault("cuts", {})["x"] = {"file": "cuts/x.wav"}  # 記録はあるがファイルは消えた
+        s["last_tab"] = "x"
+    p.update(record)
+    q, tab, is_version = resolve_input(p.root)
+    assert q.root == p.root and tab == "" and is_version is False
+
+
 def _hold_analysis_lock(root, ready, release):
     from beatcut.project import analysis_lock
 
