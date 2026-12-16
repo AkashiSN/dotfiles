@@ -81,7 +81,7 @@ immich-api shift-time --by +1h30m --album <albumId> --apply     # カメラの�
 # 撮影時刻が 9 時間先の Canon の写真を直す（前後の番号の写真から見つける）
 immich-api fix-offset scan                                      # 全画像を判定して、候補を fix-offset.json に保存（書かない）
 immich-api fix-offset review                                    # 確認ページで候補を見て、外す・確認済みにする（127.0.0.1:8766）
-immich-api fix-offset apply                                     # 確認済みの候補を書く。表示だけが既定、--apply で書く（後続で追加）
+immich-api fix-offset apply [--limit N] [--apply]               # 確認済みの候補を書く。表示だけが既定、--apply で書く
 
 # Google Takeout の .json で日時と位置を直す
 immich-api takeout index                                        # NAS で索引づくり（数時間）。叩き直すと進捗、終わると回収
@@ -170,6 +170,14 @@ immich-api takeout fix --apply
 **`shift-time` は同じ範囲で叩き直さない**。`dateTimeRelative` は足し算なので、書けた資産へもう一度送ると
 二重にずれる。ファイルの「書けなかった」「送っていない」の id だけを `--ids` に渡す。「未確認」の資産は、
 撮影日時を見て、ずれていないものだけを足す。`set-time` は同じ値を書くだけなので叩き直してよい。
+
+`fix-offset apply --apply` も値（撮影時刻 − 9 時間）を書くので、**同じコマンドを叩き直してよい**。1 件ずつ
+`GET` で今の撮影時刻を見て、scan のときの値のままなら書き、既に直っていれば書かずに「既に直っていた」へ数え、
+どちらでもなければ「scan の後に変わったので飛ばした」へ数える。書けた分は 1 回の実行ごとに `fix-offset.json`
+の `written` へ保存する（401 や途中の例外でも保存する）。失敗（HTTP エラー・応答なし）は 1 件ずつ標準エラーに出し、
+終了コードは 401 が 3、失敗があれば 1。応答が無かった件は書かれたか分からないが、次の実行の `GET` が直った値を見て
+「既に直っていた」にするので、そのまま叩き直せる。対象が 500 件を超えると 500 件ごとに標準エラーへ
+「書いています: n/N」を出す。
 
 `takeout index [--host HOST] [--src DIR]`（既定は上の環境変数）。`--src` は NAS 上の**絶対パス**で渡す
 （`~` は NAS のシェルで展開されない）。

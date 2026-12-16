@@ -4,8 +4,11 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "dot_local", "libexec", "immich-api"))
+sys.path.insert(0, os.path.dirname(__file__))
 
+import client  # noqa: E402
 import offset  # noqa: E402
+from fake_immich import FakeImmich  # noqa: E402
 
 KISS = "Canon EOS Kiss X4"
 
@@ -144,6 +147,109 @@ class GroupTest(unittest.TestCase):
         (g2,) = self.groups(list(reversed(shifted_set(1282))))
         self.assertEqual(g1.key, g2.key)
         self.assertEqual(g1.key, "Canon %s|1282-1282|2010-06-05" % KISS)
+
+
+TAKEN = "2010-06-05T11:43:06+00:00"
+FIXED = "2010-06-05T11:43:06+09:00"  # 保存の fixed（taken − 9h の瞬間）
+FIXED_PUT = "2010-06-05T11:43:06.000+09:00"
+
+
+def apply_data(*ids):
+    return {"assets": {i: {"name": "IMG_%s.JPG" % i, "taken": TAKEN, "fixed": "2010-06-05T11:43:06+09:00"} for i in ids},
+            "written": []}
+
+
+def get_route(values):
+    """id -> GET の dateTimeOriginal。"""
+    return {("GET", "/api/assets/%s" % i): (200, {"id": i, "exifInfo": {"dateTimeOriginal": v}})
+            for i, v in values.items()}
+
+
+class ApplyFixTest(unittest.TestCase):
+    def apply(self, srv, data, ids):
+        c = client.Client(srv.url, "tok")
+        return offset.apply_fix(c, data, ids, progress=lambda *a: None)
+
+    def puts(self, srv):
+        return [r for r in srv.requests if r.method == "PUT"]
+
+    def test_apply_writes_minus_nine_hours(self):
+        data = apply_data("a")
+        with FakeImmich() as srv:
+            srv.routes.update(get_route({"a": "2010-06-05T11:43:06.000Z"}))
+            srv.routes[("PUT", "/api/assets/a")] = (200, {})
+            r = self.apply(srv, data, ["a"])
+            self.assertEqual(srv.body_of("PUT", "/api/assets/a"), {"dateTimeOriginal": "2010-06-05T11:43:06.000+09:00"})
+        self.assertEqual((r.written, r.already, r.changed, r.failed, r.auth), (["a"], [], [], [], False))
+        self.assertEqual(data["written"], ["a"])
+
+    def test_apply_does_not_touch_stack_members(self):
+        data = apply_data("a")
+        with FakeImmich() as srv:
+            srv.routes[("GET", "/api/assets/a")] = (200, {"id": "a", "stack": {"id": "s", "assetCount": 2},
+                                                         "exifInfo": {"dateTimeOriginal": "2010-06-05T20:43:06.000+09:00"}})
+            srv.routes[("PUT", "/api/assets/a")] = (200, {})
+            self.apply(srv, data, ["a"])
+            paths = [r.path for r in srv.requests]
+        self.assertEqual(paths, ["/api/assets/a", "/api/assets/a"])
+        self.assertTrue(all("stacks" not in p for p in paths))
+        self.assertEqual(self.puts(srv)[0].body, {"dateTimeOriginal": FIXED_PUT})
+
+    def test_instants_are_compared_not_strings(self):
+        data = apply_data("a")
+        with FakeImmich() as srv:
+            srv.routes.update(get_route({"a": "2010-06-05T20:43:06.000+09:00"}))  # taken と同じ瞬間（別表記）
+            srv.routes[("PUT", "/api/assets/a")] = (200, {})
+            r = self.apply(srv, data, ["a"])
+        self.assertEqual(r.written, ["a"])
+
+    def test_already_fixed_is_marked_written(self):
+        data = apply_data("a")
+        with FakeImmich() as srv:
+            srv.routes.update(get_route({"a": "2010-06-05T02:43:06.000Z"}))
+            r = self.apply(srv, data, ["a"])
+            self.assertEqual(self.puts(srv), [])
+        self.assertEqual((r.already, r.written), (["a"], []))
+        self.assertEqual(data["written"], ["a"])
+
+    def test_changed_since_scan_is_skipped(self):
+        data = apply_data("a", "b", "c")
+        with FakeImmich() as srv:
+            srv.routes.update(get_route({"a": "2011-01-01T00:00:00.000Z", "b": None, "c": "garbage"}))
+            r = self.apply(srv, data, ["a", "b", "c"])
+            self.assertEqual(self.puts(srv), [])
+        self.assertEqual(r.changed, ["a", "b", "c"])
+        self.assertEqual(data["written"], [])
+
+    def test_api_error_continues(self):
+        data = apply_data("a", "b")
+        with FakeImmich() as srv:
+            srv.routes.update(get_route({"a": "2010-06-05T11:43:06.000Z", "b": "2010-06-05T11:43:06.000Z"}))
+            srv.routes[("PUT", "/api/assets/a")] = (500, {"message": "boom"})
+            srv.routes[("PUT", "/api/assets/b")] = (200, {})
+            r = self.apply(srv, data, ["a", "b"])
+        self.assertEqual([i for i, _ in r.failed], ["a"])
+        self.assertIn("500", r.failed[0][1])
+        self.assertEqual((r.written, data["written"]), (["b"], ["b"]))
+
+    def test_auth_error_keeps_written(self):
+        data = apply_data("a", "b", "c")
+        with FakeImmich() as srv:
+            srv.routes.update(get_route({"a": "2010-06-05T11:43:06.000Z", "c": "2010-06-05T11:43:06.000Z"}))
+            srv.routes[("GET", "/api/assets/b")] = (401, {"message": "unauthorized"})
+            srv.routes[("PUT", "/api/assets/a")] = (200, {})
+            r = self.apply(srv, data, ["a", "b", "c"])
+            self.assertFalse(any(q.path == "/api/assets/c" for q in srv.requests))
+        self.assertTrue(r.auth)
+        self.assertEqual((r.written, data["written"]), (["a"], ["a"]))
+
+    def test_progress_every_500(self):
+        data = apply_data(*["x%d" % k for k in range(501)])
+        calls = []
+        with FakeImmich() as srv:
+            srv.routes.update(get_route({i: "2011-01-01T00:00:00.000Z" for i in data["assets"]}))
+            offset.apply_fix(client.Client(srv.url, "tok"), data, list(data["assets"]), progress=lambda *a: calls.append(a))
+        self.assertEqual(calls, [(500, 501)])
 
 
 if __name__ == "__main__":

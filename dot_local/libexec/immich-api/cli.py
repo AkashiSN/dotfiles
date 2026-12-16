@@ -712,11 +712,61 @@ def _fix_offset_review(argv, base_url):
     return _run_with_client(base_url, work)
 
 
+def _fix_offset_apply(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api fix-offset apply", description="確認済みの候補の撮影時刻を 9 時間戻す（既定は表示だけ）")
+    parser.add_argument("--limit", type=int, metavar="N", help="先頭から N 件だけ書く")
+    parser.add_argument("--apply", action="store_true", help="実際に書く")
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        return _usage_error("--limit は 1 以上にしてください")
+    data = offset_store.load()
+    if data is None:
+        print("immich-api: 保存がありません。先に `immich-api fix-offset scan` を実行してください", file=sys.stderr)
+        return EXIT_ERROR
+    ids = offset_store.targets(data)[:args.limit]
+
+    if not args.apply:
+        groups = data.get("groups") or []
+        confirmed = set(data.get("confirmed") or [])
+        skip = set(data.get("excluded") or []) | set(data.get("written") or [])
+        open_groups = [g for g in groups if g["key"] not in confirmed]
+        open_count = sum(1 for g in open_groups for i in g["candidateIds"] if i not in skip)
+        print("書く: %d 件（確認済み %d まとまり。未確認 %d まとまりの %d 件は書きません）。書くなら --apply"
+              % (len(ids), len(groups) - len(open_groups), len(open_groups), open_count))
+        for i in ids[:TIME_EXAMPLES]:
+            a = data["assets"][i]
+            print("  %s: %s → %s" % (a["name"], timeutil.to_jst_str(timeutil.parse_aware(a["taken"])),
+                                     timeutil.to_jst_str(timeutil.parse_aware(a["fixed"]))))
+        if len(ids) > TIME_EXAMPLES:
+            print("  ほか %d 件" % (len(ids) - TIME_EXAMPLES))
+        return EXIT_OK
+
+    def work(c):
+        result = offset.ApplyResult()
+        try:
+            result = offset.apply_fix(c, data, ids)
+        finally:
+            offset_store.save(data)
+        print("書きました: %d 件 / 既に直っていた: %d 件 / scan の後に変わったので飛ばした: %d 件 / 失敗: %d 件"
+              % (len(result.written), len(result.already), len(result.changed), len(result.failed)))
+        for i, reason in result.failed:
+            print("immich-api: %s を書けません: %s" % (data["assets"][i]["name"], reason), file=sys.stderr)
+        if result.auth:
+            print("immich-api: 401 を受けたので止めました。`immich-api login` して同じコマンドをもう一度実行してください"
+                  "（書けた分は保存済みです）", file=sys.stderr)
+        print("書いたあとは `immich-api stack-raw` で組み直せます")
+        return EXIT_AUTH if result.auth else EXIT_ERROR if result.failed else EXIT_OK
+
+    return _run_with_client(base_url, work)
+
+
 def _fix_offset(argv, base_url):
     if argv and argv[0] == "scan":
         return _fix_offset_scan(argv[1:], base_url)
     if argv and argv[0] == "review":
         return _fix_offset_review(argv[1:], base_url)
+    if argv and argv[0] == "apply":
+        return _fix_offset_apply(argv[1:], base_url)
     return _usage_error("使い方: immich-api fix-offset scan | review | apply [--apply]")
 
 

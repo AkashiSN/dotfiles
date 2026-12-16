@@ -27,7 +27,7 @@ def library():
     return items
 
 
-class FixOffsetScanTest(unittest.TestCase):
+class CliTestBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -39,6 +39,9 @@ class FixOffsetScanTest(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli.main(argv)
         return code, out.getvalue(), err.getvalue()
+
+
+class FixOffsetScanTest(CliTestBase):
 
     def test_scan_prints_summary_and_saves(self):
         with FakeImmich() as srv:
@@ -66,6 +69,74 @@ class FixOffsetScanTest(unittest.TestCase):
     def test_unknown_subcommand_is_usage_error(self):
         code, _, _ = self.run_cli(["fix-offset"], "http://127.0.0.1:1")
         self.assertEqual(code, 2)
+
+
+class FixOffsetApplyTest(CliTestBase):
+    def save_data(self, confirmed=True):
+        row = lambda n: {"name": "IMG_%04d.JPG" % n, "taken": "2010-06-05T11:43:06+00:00",  # noqa: E731
+                         "fixed": "2010-06-05T11:43:06+09:00", "candidate": True}
+        data = {"assets": {"a": row(1), "b": row(2), "u": row(50)},
+                "groups": [{"key": "g1", "camera": "Canon", "candidateIds": ["a", "b"], "neighborIds": []},
+                           {"key": "g2", "camera": "Canon", "candidateIds": ["u"], "neighborIds": []}],
+                "confirmed": ["g1"] if confirmed else [], "excluded": [], "written": []}
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name}):
+            offset_store.save(data)
+
+    def stored(self):
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name}):
+            return offset_store.load()
+
+    def routes(self, srv):
+        for i in "abu":
+            srv.routes[("GET", "/api/assets/%s" % i)] = (200, {"id": i, "exifInfo": {"dateTimeOriginal": "2010-06-05T11:43:06.000Z"}})
+            srv.routes[("PUT", "/api/assets/%s" % i)] = (200, {})
+
+    def test_cli_apply_dry_run(self):
+        self.save_data()
+        with FakeImmich() as srv:
+            self.routes(srv)
+            code, out, _ = self.run_cli(["fix-offset", "apply"], srv.url)
+            self.assertEqual(srv.requests, [])
+        self.assertEqual(code, 0)
+        self.assertIn("書く: 2 件（確認済み 1 まとまり。未確認 1 まとまりの 1 件は書きません）。書くなら --apply", out)
+        self.assertIn("IMG_0001.JPG: 2010-06-05 20:43:06 JST → 2010-06-05 11:43:06 JST", out)
+
+    def test_cli_apply_limit_and_save(self):
+        self.save_data()
+        with FakeImmich() as srv:
+            self.routes(srv)
+            code, out, _ = self.run_cli(["fix-offset", "apply", "--limit", "1", "--apply"], srv.url)
+            puts = [r.path for r in srv.requests if r.method == "PUT"]
+        self.assertEqual((code, puts), (0, ["/api/assets/a"]))
+        self.assertIn("書きました: 1 件 / 既に直っていた: 0 件 / scan の後に変わったので飛ばした: 0 件 / 失敗: 0 件", out)
+        self.assertIn("stack-raw", out)
+        self.assertEqual(self.stored()["written"], ["a"])
+
+    def test_cli_apply_failure_exit_code(self):
+        self.save_data()
+        with FakeImmich() as srv:
+            self.routes(srv)
+            srv.routes[("PUT", "/api/assets/a")] = (500, {"message": "boom"})
+            code, out, err = self.run_cli(["fix-offset", "apply", "--apply"], srv.url)
+        self.assertEqual(code, 1)
+        self.assertIn("失敗: 1 件", out)
+        self.assertIn("IMG_0001.JPG", err)
+        self.assertEqual(self.stored()["written"], ["b"])
+
+    def test_cli_apply_auth_saves_and_exits_3(self):
+        self.save_data()
+        with FakeImmich() as srv:
+            self.routes(srv)
+            srv.routes[("GET", "/api/assets/b")] = (401, {"message": "no"})
+            code, _, err = self.run_cli(["fix-offset", "apply", "--apply"], srv.url)
+        self.assertEqual(code, 3)
+        self.assertIn("login", err)
+        self.assertEqual(self.stored()["written"], ["a"])
+
+    def test_apply_without_scan(self):
+        code, _, err = self.run_cli(["fix-offset", "apply"], "http://127.0.0.1:1")
+        self.assertEqual(code, 1)
+        self.assertIn("fix-offset scan", err)
 
 
 if __name__ == "__main__":

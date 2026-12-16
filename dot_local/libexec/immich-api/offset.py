@@ -4,7 +4,10 @@ import collections
 import datetime
 import re
 import statistics
+import sys
 
+import client
+import library
 import timeutil
 
 SHIFT_MINUTES = 540
@@ -99,3 +102,67 @@ def group(candidates, shots_):
             key = "%s|%04d-%04d|%s" % (camera, lo, hi, run[0].fixed.astimezone(timeutil.JST).date().isoformat())
             out.append(Group(key, camera, [c.shot.id for c in run], [u.id for u in near]))
     return out
+
+
+PROGRESS_EVERY = 500
+
+
+class ApplyResult:
+    """`apply_fix` の結果。written / already / changed は id、failed は (id, 理由)。"""
+
+    def __init__(self):
+        self.written = []
+        self.already = []
+        self.changed = []
+        self.failed = []
+        self.auth = False
+
+
+def _stderr_progress(done, total):
+    print("書いています: %d/%d" % (done, total), file=sys.stderr, flush=True)
+
+
+def _instant(value):
+    """日時文字列の瞬間。読めない・無い・オフセットが無いときは None。"""
+    try:
+        return timeutil.parse_aware(value) if value else None
+    except ValueError:
+        return None
+
+
+def apply_fix(c, data, ids, progress=_stderr_progress):
+    """ids を 1 件ずつ、いまの撮影時刻が scan のときのままなら 9 時間戻して書く。
+
+    比べるのは文字列でなく瞬間。いまの値が保存の taken と同じなら PUT して written、
+    fixed と同じなら書かずに already、それ以外（読めない・無いを含む）は scan の後に変わったとみて changed。
+    written / already の id はその場で data["written"] に足す（保存は呼び出し側）。
+    API の失敗は failed に入れて続け、401 は auth を立てて止める。
+    """
+    result = ApplyResult()
+    total = len(ids)
+    for n, i in enumerate(ids, 1):
+        row = data["assets"][i]
+        try:
+            got = library.get_asset(c, i)
+            now = _instant(((got or {}).get("exifInfo") or {}).get("dateTimeOriginal"))
+            taken = timeutil.parse_aware(row["taken"])
+            if now is not None and now == taken:
+                c.request("PUT", "/assets/%s" % i,
+                          {"dateTimeOriginal": timeutil.iso_jst(taken - datetime.timedelta(minutes=SHIFT_MINUTES))})
+                result.written.append(i)
+                data.setdefault("written", []).append(i)
+            elif now is not None and now == timeutil.parse_aware(row["fixed"]):
+                result.already.append(i)
+                data.setdefault("written", []).append(i)
+            else:
+                result.changed.append(i)
+        except client.AuthError:
+            result.auth = True
+            break
+        except client.TransportError as e:
+            result.failed.append((i, "接続: %s" % e))
+        except client.ApiError as e:
+            result.failed.append((i, "HTTP %d: %s" % (e.status, e)))
+        if total > PROGRESS_EVERY and n % PROGRESS_EVERY == 0:
+            progress(n, total)
+    return result
