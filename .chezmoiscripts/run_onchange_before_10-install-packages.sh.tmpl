@@ -48,6 +48,9 @@ FORMULAE=(
 	sqlite
 	# パッケージ / バージョンマネージャ
 	aqua
+	# aqua で入れる sheldon の配布バイナリ（aarch64-apple-darwin）が Homebrew の openssl@4 を動的リンクする
+	# （/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib）。無いと sheldon が起動せず compinit が走らない
+	openssl@4
 	# aqua 補助: .pkg/.dmg 形式パッケージ(aws-cli 等)の展開に必要
 	unar
 	# メディア

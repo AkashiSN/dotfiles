@@ -580,6 +580,19 @@ sheldon が無いと `30-plugins` で compinit / bashcompinit が走らず、シ
 `40-tools.zsh: command not found: complete` や `kubectl.zsh: command not found: compdef` が出る。
 その場合は `command -v sheldon` を確かめ、無ければ `chezmoi apply` を再実行する。
 
+### Apple Silicon の sheldon と Homebrew の openssl
+
+sheldon の `aarch64-apple-darwin` の配布バイナリは、Homebrew の openssl を動的リンクしている
+（0.8.6 は `/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib`）。そのため Homebrew の formula 一覧に
+`openssl@4` を入れてある。無いとシェル起動時に `dyld: Library not loaded: .../openssl@4/...` が出て
+sheldon が起動せず、上と同じ `complete` / `compdef` の command not found が続く。
+
+Renovate が sheldon を上げた後に同じ dyld エラーが出たら、`otool -L "$(command -v sheldon)"` で
+リンク先の openssl の版を見て、formula 一覧の `openssl@N` を合わせる。
+
+経緯: 0.8.5 までは `openssl@3` にリンクしており、他の formula の依存でたまたま入っていたので表に出なかった。
+0.8.6（2026-12 の Renovate PR #147）で `openssl@4` に変わり、Apple Silicon でシェル起動時に失敗した。
+
 ### 注意
 
 - **Intel Mac に Homebrew と MacPorts を同居させない。** Intel 版の Homebrew は `/usr/local` に入り、
