@@ -106,8 +106,20 @@ class ShotsTest(unittest.TestCase):
              asset("naive", "IMG_0004.JPG", dto="2010-06-05T02:40:00")]
         got = offset.shots(a)
         self.assertEqual([s.id for s in got], ["ok"])
-        self.assertEqual(got[0].camera, "Canon " + KISS)
+        self.assertEqual(got[0].camera, KISS)
         self.assertEqual(got[0].number, 1)
+
+    def test_shots_skips_apple(self):
+        # iPhone も IMG_nnnn の連番だが、撮影時刻をタイムゾーン付きで記録するので判定しない。
+        a = [asset("ok", "IMG_0001.JPG"),
+             asset("iphone", "IMG_0002.HEIC", make="Apple", model="iPhone 15 Pro Max"),
+             asset("iphone-lower", "IMG_0003.JPG", make="apple", model="iPhone 7")]
+        self.assertEqual([s.id for s in offset.shots(a)], ["ok"])
+
+    def test_camera_name_does_not_repeat_make(self):
+        a = [asset("canon", "IMG_0001.JPG"),
+             asset("other", "IMG_0002.JPG", make="NIKON CORPORATION", model="D750")]
+        self.assertEqual([s.camera for s in offset.shots(a)], [KISS, "NIKON CORPORATION D750"])
 
     def test_parse_name(self):
         self.assertEqual(offset.parse_name("_mg_5763.cr2"), 5763)
@@ -142,13 +154,13 @@ class GroupTest(unittest.TestCase):
         (g,) = self.groups(a)
         self.assertEqual(g.neighbor_ids, ["%d-JPG" % n for n in range(1277, 1288)])
         self.assertEqual(g.candidate_ids, ["1282-JPG"])
-        self.assertEqual(g.camera, "Canon " + KISS)
+        self.assertEqual(g.camera, KISS)
 
     def test_group_key_is_stable(self):
         (g1,) = self.groups(shifted_set(1282))
         (g2,) = self.groups(list(reversed(shifted_set(1282))))
         self.assertEqual(g1.key, g2.key)
-        self.assertEqual(g1.key, "Canon %s|1282-1282|2010-06-05" % KISS)
+        self.assertEqual(g1.key, "%s|1282-1282|2010-06-05" % KISS)
 
     def test_group_number_wrap_does_not_fragment(self):
         # 同じ機種で番号が一周し、2010 年と 2013 年に同じ番号 100〜119 がある。全部が候補。

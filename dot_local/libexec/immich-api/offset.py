@@ -1,4 +1,4 @@
-"""撮影時刻が 9 時間先に記録された Canon の写真を、前後の番号の写真から見つける。"""
+"""撮影時刻が 9 時間先に記録された写真（Canon など）を、前後の番号の写真から見つける。"""
 
 import collections
 import datetime
@@ -17,6 +17,8 @@ MIN_NEIGHBORS = 4
 SHIFT_RANGE_SECONDS = (8 * 3600, 10 * 3600)
 GROUP_NUMBER_GAP = 10
 GROUP_PAD = 5
+# 撮影時刻をタイムゾーン付きで正しく記録するメーカー（小文字）。名前が IMG_nnnn の連番でも判定しない。
+SKIP_MAKES = {"apple"}
 
 _NAME = re.compile(r"^(?:IMG|_MG)_(\d{4})\.[A-Za-z0-9]+$", re.IGNORECASE)
 
@@ -31,8 +33,18 @@ def parse_name(name):
     return int(m.group(1)) if m else None
 
 
+def _camera(make, model):
+    """表示と鍵に使う機種名。model が make で始まるとき（`Canon` / `Canon EOS 70D`）は model だけ。"""
+    if model.lower().startswith(make.lower()):
+        return model
+    return "%s %s" % (make, model)
+
+
 def shots(assets):
-    """検索結果から判定の対象を作る。機種・撮影時刻（オフセット付き）・名前の番号が揃うものだけ。"""
+    """検索結果から判定の対象を作る。機種・撮影時刻（オフセット付き）・名前の番号が揃うものだけ。
+
+    SKIP_MAKES のメーカーの写真は除く。
+    """
     out = []
     for a in assets:
         number = parse_name(a.get("originalFileName"))
@@ -40,11 +52,13 @@ def shots(assets):
         make, model, dto = exif.get("make"), exif.get("model"), exif.get("dateTimeOriginal")
         if number is None or not make or not model or not dto:
             continue
+        if make.strip().lower() in SKIP_MAKES:
+            continue
         try:
             taken = timeutil.parse_aware(dto)
         except ValueError:
             continue
-        out.append(Shot(a["id"], a["originalFileName"], "%s %s" % (make, model), number, taken))
+        out.append(Shot(a["id"], a["originalFileName"], _camera(make, model), number, taken))
     return out
 
 

@@ -78,7 +78,7 @@ immich-api set-time 2019-08-12T14:03:00+09:00 --ids <assetId> <assetId>
 immich-api set-time --from <assetId> --ids <assetId> --apply    # その資産の撮影日時を写す
 immich-api shift-time --by +1h30m --album <albumId> --apply     # カメラの時計ずれ
 
-# 撮影時刻が 9 時間先の Canon の写真を直す（前後の番号の写真から見つける）
+# 撮影時刻が 9 時間先の写真（Canon など。iPhone は除く）を直す（前後の番号の写真から見つける）
 immich-api fix-offset scan                                      # 全画像を判定して、候補を fix-offset.json に保存（書かない）
 immich-api fix-offset review                                    # 確認ページで候補を見て、外す・確認済みにする（127.0.0.1:8766 の秘密の URL）
 immich-api fix-offset apply [--limit N] [--apply]               # 確認済みの候補を書く。表示だけが既定、--apply で書く
@@ -452,6 +452,10 @@ Canon の一部の写真は、撮影時刻（`dateTimeOriginal`）の瞬間だ�
 - ちょうど 9 時間空けて撮った写真（夜に撮って翌朝また撮るなど）は、ずれと区別できずに候補へ拾う。確認ページで外す。
 - 1 回目の試算は、基準を「候補の時刻を 9 時間戻した値」にしたため、全件を拾ってしまった。基準は、近くの写真の記録された時刻そのまま
   （中央値）にしている。
+- iPhone も `IMG_nnnn` の連番なので、初回の実機 scan（2026-12-16、候補 3,554 件）では 9 時間ほど空けて撮った iPhone の写真を
+  57 件拾った（持ち主が見て、すべて誤検出）。iPhone は撮影時刻をタイムゾーン付きで正しく記録するので、メーカーが Apple の写真は
+  判定から除く（`offset.SKIP_MAKES`）。Canon に限らないのは、ほかのカメラにも同じずれがありうるため（持ち主の決定）。
+- 機種名は、model が make で始まるとき（`Canon` / `Canon EOS 70D`）は model だけを使う（表示とまとまりの鍵）。
 
 確認ページのまとまりは、同機種の候補を先に撮影時刻で分け（2 日より空いたら別）、その中を番号で分ける（10 より空いたら別）。
 最初は番号順に並べて前の候補とだけ比べていたが、番号が一周して別の年に同じ番号がある機種（Kiss X4 の 2010 年と 2013 年など）
