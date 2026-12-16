@@ -131,7 +131,7 @@ function card(id, sec) {
   if (excluded.has(id)) cls.push("excluded");
   const box = el("div", {class: cls.join(" ")},
     el("a", {class: "thumb", href: IMMICH + "/photos/" + encodeURIComponent(id), target: "_blank", rel: "noopener", title: "Immich で開く"},
-      el("img", {src: "/thumb/" + encodeURIComponent(id), loading: "lazy", alt: a.name})),
+      el("img", {src: "thumb/" + encodeURIComponent(id), loading: "lazy", alt: a.name})),
     el("div", {class: "name"}, a.name),
     el("div", {class: "t"}, "記録: " + jst(a.taken)));
   if (!a.candidate) return box;
@@ -152,7 +152,7 @@ function card(id, sec) {
     if (excluded.has(id) === off) return;
     fix.disabled = skip.disabled = true;
     try {
-      await post("/api/exclude", {id, excluded: off});
+      await post("api/exclude", {id, excluded: off});
       off ? excluded.add(id) : excluded.delete(id);
       sec.error("");
       renderCounts();
@@ -186,7 +186,7 @@ function section(g) {
     const on = !confirmed.has(g.key);
     btn.disabled = true;
     try {
-      await post("/api/confirm", {key: g.key, confirmed: on});
+      await post("api/confirm", {key: g.key, confirmed: on});
       on ? confirmed.add(g.key) : confirmed.delete(g.key);
       sec.error("");
       renderCounts();

@@ -695,7 +695,7 @@ def _fix_offset_review(argv, base_url):
         except OSError as e:
             print("immich-api: 確認ページを開けません: %s" % e, file=sys.stderr)
             return EXIT_ERROR
-        url = "http://127.0.0.1:%d/" % srv.server_address[1]
+        url = "http://127.0.0.1:%d/%s/" % (srv.server_address[1], srv.secret)
         print("→ %s（Ctrl-C で終了）" % url, file=sys.stderr)
         if not args.no_open and not webbrowser.open(url):
             print("ブラウザを開けませんでした。上の URL を開いてください", file=sys.stderr)
@@ -742,7 +742,6 @@ def _fix_offset_apply(argv, base_url):
         return EXIT_OK
 
     def work(c):
-        result = offset.ApplyResult()
         try:
             result = offset.apply_fix(c, data, ids)
         finally:
@@ -751,11 +750,15 @@ def _fix_offset_apply(argv, base_url):
               % (len(result.written), len(result.already), len(result.changed), len(result.failed)))
         for i, reason in result.failed:
             print("immich-api: %s を書けません: %s" % (data["assets"][i]["name"], reason), file=sys.stderr)
+        if result.aborted:
+            print("immich-api: %d 件続けて失敗したので残りを試していません。打ち切り: %d 件。"
+                  "サーバの様子を見てから同じコマンドを叩き直してください" % (library.ABORT_AFTER, len(result.aborted)),
+                  file=sys.stderr)
         if result.auth:
             print("immich-api: 401 を受けたので止めました。`immich-api login` して同じコマンドをもう一度実行してください"
                   "（書けた分は保存済みです）", file=sys.stderr)
         print("書いたあとは `immich-api stack-raw` で組み直せます")
-        return EXIT_AUTH if result.auth else EXIT_ERROR if result.failed else EXIT_OK
+        return EXIT_AUTH if result.auth else EXIT_ERROR if result.failed or result.aborted else EXIT_OK
 
     return _run_with_client(base_url, work)
 
@@ -767,7 +770,7 @@ def _fix_offset(argv, base_url):
         return _fix_offset_review(argv[1:], base_url)
     if argv and argv[0] == "apply":
         return _fix_offset_apply(argv[1:], base_url)
-    return _usage_error("使い方: immich-api fix-offset scan | review | apply [--apply]")
+    return _usage_error("使い方: immich-api fix-offset scan | review [--port N] [--no-open] | apply [--limit N] [--apply]")
 
 
 COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time, "dupes": _dupes,

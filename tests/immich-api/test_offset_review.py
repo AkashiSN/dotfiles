@@ -72,7 +72,10 @@ class ReviewServerTest(unittest.TestCase):
         self.addCleanup(self.srv.shutdown)
         self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
 
-    def call(self, path, body=None, headers=None):
+    def call(self, path, body=None, headers=None, secret=None):
+        """path はページの中の相対パス。secret を省くとサーバの秘密を前に付ける（"" なら付けない）。"""
+        prefix = "/" if secret == "" else "/%s/" % (self.srv.secret if secret is None else secret)
+        path = prefix + path.lstrip("/")
         data = None if body is None else json.dumps(body).encode()
         h = {"Content-Type": "application/json"} if body is not None else {}
         h.update(headers or {})
@@ -135,6 +138,29 @@ class ReviewServerTest(unittest.TestCase):
         code, _, _ = self.call("/", headers={"Host": "evil.example:%d" % self.srv.server_address[1]})
         self.assertEqual(code, 403)
 
+    def test_secret_is_random_per_server(self):
+        other = offset_review.make_server(StubClient(), offset_store.load(), 0, PAGE, WEB)
+        self.addCleanup(other.server_close)
+        self.assertGreaterEqual(len(self.srv.secret), 16)
+        self.assertNotEqual(self.srv.secret, other.secret)
+
+    def test_wrong_or_missing_secret_404(self):
+        for secret in ("", "wrong", self.srv.secret[:-1]):
+            with self.subTest(secret=secret):
+                self.assertEqual(self.call("/", secret=secret)[0], 404)
+                self.assertEqual(self.call("/thumb/bad", secret=secret)[0], 404)
+                self.assertEqual(self.call("/api/exclude", {"id": "bad", "excluded": True}, secret=secret)[0], 404)
+                self.assertEqual(self.call("/api/confirm", {"key": KEY, "confirmed": True}, secret=secret)[0], 404)
+        self.assertEqual(self.call("/" + self.srv.secret, secret="")[0], 404)  # 末尾の / が無いものも
+        self.assertEqual(self.stub.calls, [])
+        data = offset_store.load()
+        self.assertEqual((data["excluded"], data["confirmed"]), ([], []))
+
+    def test_page_uses_relative_urls(self):
+        text = self.call("/")[2].decode()
+        self.assertNotIn('"/thumb/', text)
+        self.assertNotIn('"/api/', text)
+
     def test_rejects_form_content_type(self):
         code, _, _ = self.call("/api/exclude", {"id": "bad", "excluded": True}, {"Content-Type": "text/plain"})
         self.assertEqual(code, 403)
@@ -150,6 +176,19 @@ class ReviewCliTest(unittest.TestCase):
             code = cli.main(["fix-offset", "review", "--no-open"])
         self.assertEqual(code, 1)
         self.assertIn("immich-api fix-offset scan", err.getvalue())
+
+    def test_review_prints_url_with_secret(self):
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"IMMICH_URL": WEB, "XDG_STATE_HOME": tmp}, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            offset_store.save(sample())
+            srv = offset_review.make_server(StubClient(), sample(), 0, PAGE, WEB)
+            srv.serve_forever = mock.Mock(side_effect=KeyboardInterrupt)
+            with mock.patch.object(offset_review, "make_server", return_value=srv):
+                code = cli.main(["fix-offset", "review", "--no-open"])
+        self.assertEqual(code, 0)
+        self.assertIn("http://127.0.0.1:%d/%s/" % (srv.server_address[1], srv.secret), err.getvalue())
 
 
 if __name__ == "__main__":

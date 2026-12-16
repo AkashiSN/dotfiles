@@ -3,6 +3,7 @@
 import copy
 import http.server
 import json
+import secrets
 import threading
 from urllib.parse import unquote
 
@@ -19,7 +20,13 @@ def _embed(obj):
 
 
 def make_server(c, data, port, page_path, web_url):
-    """確認ページのサーバを作る（まだ待ち受けは始めない）。data は保存と同じ形で、変更はここへ反映して保存する。"""
+    """確認ページのサーバを作る（まだ待ち受けは始めない）。data は保存と同じ形で、変更はここへ反映して保存する。
+
+    すべての道筋は実行ごとの秘密 `/<secret>/` の下に置き、ほかは 404 にする。127.0.0.1 は同じマシンのほかの
+    ユーザからも届き、Host や Content-Type も自由に付けられるので、秘密を知らなければ確認済みにしたり持ち主の
+    トークンでサムネイルを読んだりできないようにする。秘密は返すサーバの `secret` に置く。
+    """
+    secret = secrets.token_urlsafe(16)
     template = page_path.read_text(encoding="utf-8").replace("__IMMICH__", _embed(web_url))
     candidates = {i for i, a in data["assets"].items() if a.get("candidate")}
     keys = {g["key"] for g in data["groups"]}
@@ -71,16 +78,26 @@ def make_server(c, data, port, page_path, web_url):
                 self._send(403, b"forbidden", "text/plain")
             return ok
 
+        def _route(self):
+            """秘密の後ろのパス（`/<secret>/thumb/x` なら `thumb/x`）。秘密が合わなければ 404 を返して None。"""
+            head, sep, rest = self.path.split("?")[0][1:].partition("/")
+            if sep and secrets.compare_digest(head.encode("utf-8", "surrogateescape"), secret.encode()):
+                return rest
+            self._send(404, b"not found", "text/plain")
+            return None
+
         def do_GET(self):
             if not self._allowed():
                 return
-            path = self.path.split("?")[0]
-            if path in ("/", "/index.html"):
+            path = self._route()
+            if path is None:
+                return
+            if path in ("", "index.html"):
                 with lock:
                     page = template.replace("__DATA__", _embed(data))
                 self._send(200, page.encode(), "text/html; charset=utf-8")
-            elif path.startswith("/thumb/"):
-                self._thumb(unquote(path[len("/thumb/"):]))
+            elif path.startswith("thumb/"):
+                self._thumb(unquote(path[len("thumb/"):]))
             else:
                 self._send(404, b"not found", "text/plain")
 
@@ -102,6 +119,9 @@ def make_server(c, data, port, page_path, web_url):
         def do_POST(self):
             if not self._allowed(post=True):
                 return
+            path = self._route()
+            if path is None:
+                return
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except ValueError:
@@ -111,17 +131,17 @@ def make_server(c, data, port, page_path, web_url):
                 self._json({"error": "要求の形が違います"}, 400)
                 return
             try:
-                self._post(body)
+                self._post(path, body)
             except OSError as e:
                 self._json({"error": "保存できません: %s" % e}, 500)
 
-        def _post(self, body):
-            if self.path == "/api/exclude":
+        def _post(self, path, body):
+            if path == "api/exclude":
                 if not isinstance(body.get("id"), str) or body["id"] not in candidates or not isinstance(body.get("excluded"), bool):
                     self._json({"error": "候補の id と excluded（true / false）を送ってください"}, 400)
                     return
                 toggle("excluded", body["id"], body["excluded"])
-            elif self.path == "/api/confirm":
+            elif path == "api/confirm":
                 if not isinstance(body.get("key"), str) or body["key"] not in keys or not isinstance(body.get("confirmed"), bool):
                     self._json({"error": "まとまりの key と confirmed（true / false）を送ってください"}, 400)
                     return
@@ -131,4 +151,6 @@ def make_server(c, data, port, page_path, web_url):
                 return
             self._json({"ok": True})
 
-    return http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.secret = secret
+    return server

@@ -1,6 +1,5 @@
 import contextlib
 import io
-import json
 import os
 import stat
 import sys
@@ -57,7 +56,20 @@ class FixOffsetScanTest(CliTestBase):
             data = offset_store.load()
             mode = stat.S_IMODE(os.stat(offset_store.path()).st_mode)
         self.assertEqual(mode, 0o600)
-        self.assertEqual(list(json.loads(json.dumps(data["groups"]))[0]["candidateIds"]), ["bad"])
+        self.assertEqual(data["groups"][0]["candidateIds"], ["bad"])
+
+    def test_rescan_via_cli_keeps_decisions(self):
+        with FakeImmich() as srv:
+            srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": library(), "nextPage": None}})
+            self.assertEqual(self.run_cli(["fix-offset", "scan"], srv.url)[0], 0)
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name}):
+                data = offset_store.load()
+                key = data["groups"][0]["key"]
+                offset_store.save(dict(data, excluded=["bad"], confirmed=[key]))
+            self.assertEqual(self.run_cli(["fix-offset", "scan"], srv.url)[0], 0)
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name}):
+            data = offset_store.load()
+        self.assertEqual((data["excluded"], data["confirmed"]), (["bad"], [key]))
 
     def test_scan_without_login(self):
         with FakeImmich() as srv:
@@ -67,8 +79,10 @@ class FixOffsetScanTest(CliTestBase):
         self.assertIn("login", err)
 
     def test_unknown_subcommand_is_usage_error(self):
-        code, _, _ = self.run_cli(["fix-offset"], "http://127.0.0.1:1")
+        code, _, err = self.run_cli(["fix-offset"], "http://127.0.0.1:1")
         self.assertEqual(code, 2)
+        self.assertIn("review [--port N] [--no-open]", err)
+        self.assertIn("apply [--limit N] [--apply]", err)
 
 
 class FixOffsetApplyTest(CliTestBase):
@@ -132,6 +146,19 @@ class FixOffsetApplyTest(CliTestBase):
         self.assertEqual(code, 3)
         self.assertIn("login", err)
         self.assertEqual(self.stored()["written"], ["a"])
+
+    def test_cli_apply_abort_message(self):
+        self.save_data()
+        with FakeImmich() as srv, mock.patch.object(cli.library, "_sleep"), \
+                mock.patch.object(cli.library, "ABORT_AFTER", 1):
+            self.routes(srv)
+            srv.routes[("GET", "/api/assets/a")] = (500, {"message": "boom"})
+            code, out, err = self.run_cli(["fix-offset", "apply", "--apply"], srv.url)
+            self.assertFalse(any(q.path == "/api/assets/b" for q in srv.requests))
+        self.assertEqual(code, 1)
+        self.assertIn("失敗: 1 件", out)
+        self.assertIn("打ち切り: 1 件。サーバの様子を見てから同じコマンドを叩き直してください", err)
+        self.assertEqual(self.stored()["written"], [])
 
     def test_apply_without_scan(self):
         code, _, err = self.run_cli(["fix-offset", "apply"], "http://127.0.0.1:1")

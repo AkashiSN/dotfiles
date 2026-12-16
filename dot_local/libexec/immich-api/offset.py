@@ -76,23 +76,42 @@ def _close(a, b):
     return abs((a.taken - b.taken).total_seconds()) <= NEIGHBOR_WINDOW
 
 
+def _number_order(c):
+    return (c.shot.number, c.shot.taken, c.shot.id)
+
+
+def _runs(cands):
+    """同機種の候補を、先に時刻で（2 日より空いたら別）、その中を番号で（GROUP_NUMBER_GAP より空いたら別）分ける。
+
+    番号順に並べてから時刻で切ると、番号が一周して別の年に同じ番号がある機種では年が交互に並び、
+    1 件ずつに砕ける。時刻で先に分けると、年ごとのまとまりになる。
+    """
+    clusters = []
+    for c in sorted(cands, key=lambda c: (c.shot.taken, c.shot.number, c.shot.id)):
+        if clusters and (c.shot.taken - clusters[-1][-1].shot.taken).total_seconds() <= NEIGHBOR_WINDOW:
+            clusters[-1].append(c)
+        else:
+            clusters.append([c])
+    runs = []
+    for cluster in clusters:
+        start = len(runs)
+        for c in sorted(cluster, key=_number_order):
+            if len(runs) > start and c.shot.number - runs[-1][-1].shot.number <= GROUP_NUMBER_GAP:
+                runs[-1].append(c)
+            else:
+                runs.append([c])
+    return sorted(runs, key=lambda run: _number_order(run[0]))
+
+
 def group(candidates, shots_):
-    """候補を撮影のまとまり（同機種・番号が近く・時刻が近い）に分け、確認ページに並べる前後の写真を付ける。"""
+    """候補を撮影のまとまり（同機種・時刻が近く・番号が近い）に分け、確認ページに並べる前後の写真を付ける。"""
     byn = _index(shots_)
     by_camera = collections.defaultdict(list)
     for c in candidates:
         by_camera[c.shot.camera].append(c)
     out = []
     for camera in sorted(by_camera):
-        runs = []
-        for c in sorted(by_camera[camera], key=lambda c: (c.shot.number, c.shot.taken, c.shot.id)):
-            last = runs[-1][-1] if runs else None
-            if (last and c.shot.number - last.shot.number <= GROUP_NUMBER_GAP
-                    and _close(c.shot, last.shot)):
-                runs[-1].append(c)
-            else:
-                runs.append([c])
-        for run in runs:
+        for run in _runs(by_camera[camera]):
             lo = min(c.shot.number for c in run)
             hi = max(c.shot.number for c in run)
             near = [u for k in range(lo - GROUP_PAD, hi + GROUP_PAD + 1)
@@ -108,13 +127,14 @@ PROGRESS_EVERY = 500
 
 
 class ApplyResult:
-    """`apply_fix` の結果。written / already / changed は id、failed は (id, 理由)。"""
+    """`apply_fix` の結果。written / already / changed / aborted（打ち切りで試していない）は id、failed は (id, 理由)。"""
 
     def __init__(self):
         self.written = []
         self.already = []
         self.changed = []
         self.failed = []
+        self.aborted = []
         self.auth = False
 
 
@@ -137,9 +157,12 @@ def apply_fix(c, data, ids, progress=_stderr_progress):
     fixed と同じなら書かずに already、それ以外（読めない・無いを含む）は scan の後に変わったとみて changed。
     written / already の id はその場で data["written"] に足す（保存は呼び出し側）。
     API の失敗は failed に入れて続け、401 は auth を立てて止める。
+    失敗（取り直しの後も含む）が library.ABORT_AFTER 件続いたら、サーバが不調とみて残りを試さずに aborted へ入れる。
+    成功が 1 件あれば連続は数え直す。
     """
     result = ApplyResult()
     total = len(ids)
+    streak = 0
     for n, i in enumerate(ids, 1):
         row = data["assets"][i]
         try:
@@ -156,13 +179,17 @@ def apply_fix(c, data, ids, progress=_stderr_progress):
                 data.setdefault("written", []).append(i)
             else:
                 result.changed.append(i)
+            streak = 0
         except client.AuthError:
             result.auth = True
             break
-        except client.TransportError as e:
-            result.failed.append((i, "接続: %s" % e))
         except client.ApiError as e:
-            result.failed.append((i, "HTTP %d: %s" % (e.status, e)))
+            reason = "接続: %s" % e if isinstance(e, client.TransportError) else "HTTP %d: %s" % (e.status, e)
+            result.failed.append((i, reason))
+            streak += 1
+            if streak >= library.ABORT_AFTER:
+                result.aborted = list(ids[n:])
+                break
         if total > PROGRESS_EVERY and n % PROGRESS_EVERY == 0:
             progress(n, total)
     return result

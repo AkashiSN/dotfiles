@@ -2,11 +2,13 @@ import datetime
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "dot_local", "libexec", "immich-api"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 import client  # noqa: E402
+import library  # noqa: E402
 import offset  # noqa: E402
 from fake_immich import FakeImmich  # noqa: E402
 
@@ -148,6 +150,23 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(g1.key, g2.key)
         self.assertEqual(g1.key, "Canon %s|1282-1282|2010-06-05" % KISS)
 
+    def test_group_number_wrap_does_not_fragment(self):
+        # 同じ機種で番号が一周し、2010 年と 2013 年に同じ番号 100〜119 がある。全部が候補。
+        shots, cands = [], []
+        for year in (2010, 2013):
+            t0 = datetime.datetime(year, 6, 5, 11, 0, tzinfo=datetime.timezone.utc)
+            for n in range(100, 120):
+                s = offset.Shot("%d-%d" % (year, n), "IMG_%04d.JPG" % n, "Canon " + KISS, n,
+                                t0 + datetime.timedelta(minutes=n))
+                shots.append(s)
+                cands.append(offset.Candidate(s, 9.0, s.taken - datetime.timedelta(hours=9)))
+        gs = offset.group(cands, shots)
+        self.assertEqual([len(g.candidate_ids) for g in gs], [20, 20])
+        for g in gs:
+            years = {i.split("-")[0] for i in g.candidate_ids + g.neighbor_ids}
+            self.assertEqual(len(years), 1, g.key)
+            self.assertEqual(len(g.neighbor_ids), 20)
+
 
 TAKEN = "2010-06-05T11:43:06+00:00"
 FIXED = "2010-06-05T11:43:06+09:00"  # 保存の fixed（taken − 9h の瞬間）
@@ -155,7 +174,7 @@ FIXED_PUT = "2010-06-05T11:43:06.000+09:00"
 
 
 def apply_data(*ids):
-    return {"assets": {i: {"name": "IMG_%s.JPG" % i, "taken": TAKEN, "fixed": "2010-06-05T11:43:06+09:00"} for i in ids},
+    return {"assets": {i: {"name": "IMG_%s.JPG" % i, "taken": TAKEN, "fixed": FIXED} for i in ids},
             "written": []}
 
 
@@ -250,6 +269,31 @@ class ApplyFixTest(unittest.TestCase):
             srv.routes.update(get_route({i: "2011-01-01T00:00:00.000Z" for i in data["assets"]}))
             offset.apply_fix(client.Client(srv.url, "tok"), data, list(data["assets"]), progress=lambda *a: calls.append(a))
         self.assertEqual(calls, [(500, 501)])
+
+    def test_apply_aborts_after_consecutive_failures(self):
+        ids = ["x%d" % k for k in range(7)]
+        data = apply_data(*ids)
+        with FakeImmich() as srv, mock.patch.object(library, "_sleep"):
+            for i in ids:
+                srv.routes[("GET", "/api/assets/%s" % i)] = (500, {"message": "boom"})
+            r = self.apply(srv, data, ids)
+            attempted = sorted({q.path for q in srv.requests})
+        self.assertEqual(attempted, ["/api/assets/%s" % i for i in ids[:5]])
+        self.assertEqual([i for i, _ in r.failed], ids[:5])
+        self.assertEqual(r.aborted, ids[5:])
+        self.assertEqual((r.written, data["written"]), ([], []))
+
+    def test_apply_success_resets_failure_streak(self):
+        ids = ["x%d" % k for k in range(9)]
+        data = apply_data(*ids)
+        with FakeImmich() as srv, mock.patch.object(library, "_sleep"):
+            for i in ids:
+                srv.routes[("GET", "/api/assets/%s" % i)] = (500, {"message": "boom"})
+            srv.routes.update(get_route({"x4": "2011-01-01T00:00:00.000Z"}))  # 5 件目は応答がある
+            r = self.apply(srv, data, ids)
+        self.assertEqual(r.aborted, [])
+        self.assertEqual(len(r.failed), 8)
+        self.assertEqual(r.changed, ["x4"])
 
 
 if __name__ == "__main__":
