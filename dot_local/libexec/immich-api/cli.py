@@ -15,6 +15,8 @@ import client  # noqa: E402
 import dupes  # noqa: E402
 import guard  # noqa: E402
 import library  # noqa: E402
+import offset  # noqa: E402
+import offset_store  # noqa: E402
 import session  # noqa: E402
 import stacking  # noqa: E402
 import takeout  # noqa: E402
@@ -648,7 +650,38 @@ def _dupes(argv, base_url):
     return _dupes_list(argv[1:] if argv and argv[0] == "list" else argv, base_url)
 
 
-COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time, "dupes": _dupes}
+def _fix_offset_scan(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api fix-offset scan", description="撮影時刻が 9 時間先の写真を探して保存する")
+    parser.parse_args(argv)
+
+    def work(c):
+        shots = offset.shots(library.search_all(c, {"type": "IMAGE"}))
+        candidates = offset.detect(shots)
+        groups = offset.group(candidates, shots)
+        offset_store.save(offset_store.build(shots, candidates, groups, offset_store.load()))
+        print("候補: %d 件（まとまり %d 個）。保存しました: %s" % (len(candidates), len(groups), offset_store.path()))
+        counts = collections.Counter((x.shot.camera, x.shot.taken.astimezone(timeutil.JST).year) for x in candidates)
+        for (camera, year), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            print("  %s %d: %d 件" % (camera, year, n))
+        for x in candidates[:EXAMPLE_COUNT]:
+            print("  %s: %s → %s" % (x.shot.name, timeutil.to_jst_str(x.shot.taken), timeutil.to_jst_str(x.fixed)))
+        if len(candidates) > EXAMPLE_COUNT:
+            print("  ほか %d 件" % (len(candidates) - EXAMPLE_COUNT))
+        if candidates:
+            print("確認するなら `immich-api fix-offset review`")
+        return EXIT_OK
+
+    return _run_with_client(base_url, work)
+
+
+def _fix_offset(argv, base_url):
+    if argv and argv[0] == "scan":
+        return _fix_offset_scan(argv[1:], base_url)
+    return _usage_error("使い方: immich-api fix-offset scan | review | apply [--apply]")
+
+
+COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time, "dupes": _dupes,
+            "fix-offset": _fix_offset}
 
 
 def _takeout_index(argv):

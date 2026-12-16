@@ -34,6 +34,7 @@ export IMMICH_TAKEOUT_SRC=/path/to/google-photos
 | --- | --- |
 | `session.json` | `url` / 子のトークン / 子の `sessionId` / 親の `parentSessionId` / `expiresAt` / ユーザ名・メール（表示用）。**親のトークンは保存しない** |
 | `takeout-index.jsonl` | `takeout index` が作る Takeout の索引 |
+| `fix-offset.json` | `fix-offset scan` の判定結果と、持ち主の判断（外した・確認済み・書き済み）。再 scan しても、今回も有効な判断は引き継ぐ |
 | `set-time-failed-<時刻>.txt` / `shift-time-failed-<時刻>.txt` / `dupes-date-from-failed-<時刻>.txt` | `--apply` で書けなかった資産の id（下の「書き込みの途中で失敗したとき」） |
 
 `session.json` の `url` が今の `IMMICH_URL` と違えば、そのトークンは使わない（別のサーバへ送らない）。
@@ -76,6 +77,11 @@ immich-api dupes resolve --suggested --apply                    # 全組をサ�
 immich-api set-time 2019-08-12T14:03:00+09:00 --ids <assetId> <assetId>
 immich-api set-time --from <assetId> --ids <assetId> --apply    # その資産の撮影日時を写す
 immich-api shift-time --by +1h30m --album <albumId> --apply     # カメラの時計ずれ
+
+# 撮影時刻が 9 時間先の Canon の写真を直す（前後の番号の写真から見つける）
+immich-api fix-offset scan                                      # 全画像を判定して、候補を fix-offset.json に保存（書かない）
+immich-api fix-offset review                                    # 確認ページで候補を見て、外す・確認済みにする（後続で追加）
+immich-api fix-offset apply                                     # 確認済みの候補を書く。表示だけが既定、--apply で書く（後続で追加）
 
 # Google Takeout の .json で日時と位置を直す
 immich-api takeout index                                        # NAS で索引づくり（数時間）。叩き直すと進捗、終わると回収
@@ -297,6 +303,12 @@ Live Photo。主張が曖昧なものは組まず、組めなかった数と例�
 
 2026-12-13 の時点で、下の「確認済み」以外は未確認。確かめたらここへ結果を書く。
 
+確認済み（2026-12-15、`fix-offset` 用）:
+
+- 撮影時刻が 9 時間先の写真は、`exifInfo.timeZone` が `UTC+9` のままで、`dateTimeOriginal` の瞬間だけが 9 時間先にある。
+  IMG_1282（EOS Kiss X4、2010-06-05）の JPEG（誤）は `dateTimeOriginal` 11:43:06Z・`timeZone` UTC+9・`localDateTime` 20:43:06、
+  CR2（正）は 02:43:06Z・UTC+9・`localDateTime` 11:43:06。
+
 確認済み（2026-12-13、Immich v3.4.2）:
 
 - `POST /search/metadata` は `page` / `nextPage` でページを送る。`nextCursor` は常に null で、`{"cursor": "2"}` は
@@ -383,6 +395,20 @@ Cloudflare は既定の `Python-urllib` の User-Agent を 403（error 1010）�
 組だけを組み、1 組だけの鍵は従来どおり時刻を問わず組む（時刻を直すと JPEG だけ書き換わることがあるため）。
 ただし 1 組だけの鍵でも、両方の時刻が 1 日より離れていれば連番の一周とみなして「撮影日時が離れている」で
 組まない（数時間の差は時差の間違いでありうるので通す）。
+
+### `fix-offset` を作った理由と判定の限界
+
+Canon の一部の写真は、撮影時刻（`dateTimeOriginal`）の瞬間だけが 9 時間先に記録されている（`timeZone` は `UTC+9` のまま）。
+`shift-time` は選んだ全部を一律にずらし、スタックの仲間も一緒に動かす。ずれた JPEG だけを直したいときは、仲間の RAW が
+元のままなのでそのまま使えない。そこで、ファイル番号が近い（±5）同機種の写真の撮影時刻（中央値）と比べ、8〜10 時間先のものを
+候補にして、確認ページで人が見てから書く形にした。
+
+判定の限界:
+
+- 近くの写真の半分以上が同じようにずれている区間は、基準がずれるので見逃す。
+- ちょうど 9 時間空けて撮った写真（夜に撮って翌朝また撮るなど）は、ずれと区別できずに候補へ拾う。確認ページで外す。
+- 1 回目の試算は、基準を「候補の時刻を 9 時間戻した値」にしたため、全件を拾ってしまった。基準は、近くの写真の記録された時刻そのまま
+  （中央値）にしている。
 
 ### やらないこと
 
