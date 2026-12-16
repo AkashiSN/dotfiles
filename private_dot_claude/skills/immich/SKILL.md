@@ -71,7 +71,7 @@ immich-api DELETE /duplicates/<duplicateId>                                    #
 | `dupes resolve <duplicateId> --keep ID... [--date-from ID] [--apply]` / `dupes resolve --suggested [--apply]` | 残す以外をゴミ箱へ送る。**全資産が同じ名前（大文字小文字を区別しない）・同じ拡張子（JPEG は JPG と同じ）の組だけ**が対象。JPEG と RAW の組や連写は飛ばす。JPEG と RAW は `stack-raw` でスタックにする |
 | `set-time <ISO> --ids ID... [--apply]` / `set-time --from ID --ids ID... [--apply]` | 撮影日時を指定の瞬間にする（スタックの仲間も） |
 | `shift-time --by +1h30m (--ids ID... \| --album ID \| --taken-after/--taken-before ISO) [--apply]` | 撮影日時を一律にずらす（カメラの時計ずれ。全ライブラリ一括は不可） |
-| `fix-offset scan \| review [--port N] [--no-open] \| apply [--limit N] [--apply]` | 撮影時刻が 9 時間先に記録された Canon の写真を、前後の番号から見つけて確認ページで確かめ、確認済みのものだけ 9 時間戻す |
+| `fix-offset scan \| review [--port N] [--no-open] \| apply [--limit N] [--apply]` | 撮影時刻が 9 時間先に記録された写真（Canon など。iPhone は除く）を、前後の番号から見つけて確認ページで確かめ、確認済みのものだけ 9 時間戻す |
 | `takeout index [--host HOST] [--src DIR]` | NAS で Google Takeout の索引を作る・進捗を見る・回収する（何度でも叩く） |
 | `takeout fix [--index FILE] [--min-diff 24h] [--no-dates] [--no-geo] [--json] [--apply]` | Takeout の `.json` で撮影日時と位置を直す |
 
