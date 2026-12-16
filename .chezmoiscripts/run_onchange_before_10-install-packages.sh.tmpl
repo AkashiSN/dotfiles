@@ -263,11 +263,18 @@ DNF_PACKAGES=(
 	file
 )
 
+# ブラウザ起動: mo / gh などは xdg-open を探してブラウザを開く。SSH 先ではデスクトップ環境が
+# 無いので xdg-open は $BROWSER (= portfwd-open) を呼び、手元 PC のブラウザが開く。無いと
+# 何も言わずに開かない。推奨パッケージは X11 ツール一式なので入れない (別行にしているのはそのため)。
+BROWSER_OPENER_PACKAGES=(xdg-utils)
+
 if command -v apt-get >/dev/null 2>&1; then
 	sudo apt-get update
 	sudo apt-get install -y "${APT_PACKAGES[@]}"
+	sudo apt-get install -y --no-install-recommends "${BROWSER_OPENER_PACKAGES[@]}"
 elif command -v dnf >/dev/null 2>&1; then
 	sudo dnf install -y "${DNF_PACKAGES[@]}"
+	sudo dnf install -y --setopt=install_weak_deps=False "${BROWSER_OPENER_PACKAGES[@]}"
 fi
 
 # 作業場所はユーザごとの一時ディレクトリ。/tmp の固定名は、別ユーザが残したファイルがあると

@@ -194,6 +194,10 @@ mo docs/
   いたら畳む。ssh が切れている間は 90 分まで維持するので、昼休みで PC がスリープした程度なら
   戻ってきたタブがそのまま使える。畳まれた後でも **`<prefix> m` → `Ctrl-R` で張り直せる**
   （サーバ自体は生きているので、開いているファイルは失われない）。
+- **Linux で `xdg-open` が無いと開かない**。`mo` は `xdg-open` が見つからないと、エラーも
+  出さずにブラウザを開かないまま終わる。`xdg-open` は `xdg-utils` パッケージに入っていて、
+  `run_onchange_before_10-install-packages.sh.tmpl` が推奨パッケージ（X11 ツール一式）抜きで
+  入れる。`herdr-mo` は `xdg-open` が無いと警告を出して止まる。
 - **SSH 先で portfwd 非対象のセッションだと開かない**。`LC_PORTFWD_HOST` が来ていないと
   `$BROWSER` が設定されず、`xdg-open` も SSH 先にブラウザを見つけられない。ssh 設定の
   オプトインを確認する（[portfwd チートシート](portfwd-cheatsheet.md)）。
