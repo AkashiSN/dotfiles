@@ -5,6 +5,7 @@ import collections
 import datetime
 import json
 import os
+import pathlib
 import sys
 import webbrowser
 
@@ -16,6 +17,7 @@ import dupes  # noqa: E402
 import guard  # noqa: E402
 import library  # noqa: E402
 import offset  # noqa: E402
+import offset_review  # noqa: E402
 import offset_store  # noqa: E402
 import session  # noqa: E402
 import stacking  # noqa: E402
@@ -674,9 +676,47 @@ def _fix_offset_scan(argv, base_url):
     return _run_with_client(base_url, work)
 
 
+def _fix_offset_review(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api fix-offset review", description="候補を前後の写真と並べて確かめるページを開く")
+    parser.add_argument("--port", type=int, default=offset_review.REVIEW_PORT, help="待ち受けるポート（既定: %(default)s）")
+    parser.add_argument("--no-open", action="store_true", help="ブラウザを開かず URL だけ表示する")
+    args = parser.parse_args(argv)
+    data = offset_store.load()
+    if data is None:
+        print("immich-api: 保存がありません。先に `immich-api fix-offset scan` を実行してください", file=sys.stderr)
+        return EXIT_ERROR
+
+    def work(c):
+        if c.token is None:
+            print("immich-api: ログインしていないので、サムネイルは出ません（`immich-api login`）", file=sys.stderr)
+        page = os.path.join(os.path.dirname(os.path.abspath(__file__)), offset_review.PAGE_NAME)
+        try:
+            srv = offset_review.make_server(c, data, args.port, pathlib.Path(page), client.normalize_url(base_url))
+        except OSError as e:
+            print("immich-api: 確認ページを開けません: %s" % e, file=sys.stderr)
+            return EXIT_ERROR
+        url = "http://127.0.0.1:%d/" % srv.server_address[1]
+        print("→ %s（Ctrl-C で終了）" % url, file=sys.stderr)
+        if not args.no_open and not webbrowser.open(url):
+            print("ブラウザを開けませんでした。上の URL を開いてください", file=sys.stderr)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+        print("確認済み: %d まとまり / 書く対象: %d 件。書くなら `immich-api fix-offset apply`"
+              % (len(data.get("confirmed") or []), len(offset_store.targets(data))))
+        return EXIT_OK
+
+    return _run_with_client(base_url, work)
+
+
 def _fix_offset(argv, base_url):
     if argv and argv[0] == "scan":
         return _fix_offset_scan(argv[1:], base_url)
+    if argv and argv[0] == "review":
+        return _fix_offset_review(argv[1:], base_url)
     return _usage_error("使い方: immich-api fix-offset scan | review | apply [--apply]")
 
 

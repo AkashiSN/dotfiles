@@ -80,7 +80,7 @@ immich-api shift-time --by +1h30m --album <albumId> --apply     # カメラの�
 
 # 撮影時刻が 9 時間先の Canon の写真を直す（前後の番号の写真から見つける）
 immich-api fix-offset scan                                      # 全画像を判定して、候補を fix-offset.json に保存（書かない）
-immich-api fix-offset review                                    # 確認ページで候補を見て、外す・確認済みにする（後続で追加）
+immich-api fix-offset review                                    # 確認ページで候補を見て、外す・確認済みにする（127.0.0.1:8766）
 immich-api fix-offset apply                                     # 確認済みの候補を書く。表示だけが既定、--apply で書く（後続で追加）
 
 # Google Takeout の .json で日時と位置を直す
@@ -267,6 +267,34 @@ immich-api takeout fix --apply
 - 解消の結果は組の id で応答と突き合わせる。応答に結果の無い組や、一覧でない応答は「未確認」として
   終了コード 1。`POST` の後に応答が途切れたときは、解消された可能性があると出して終了コード 1。
   どちらも `immich-api dupes list` で残っている組を確かめる。
+
+## `fix-offset review` の確認ページ
+
+`immich-api fix-offset review [--port N] [--no-open]` は `127.0.0.1:8766`（ログインの 8765 とは別）で小さな
+HTTP サーバを立て、`webbrowser.open` でページを開く（`$BROWSER` 経由で portfwd が手元のブラウザへ中継する）。
+開けなければ URL を表示する。`--no-open` は開かずに URL だけ出す。先に `fix-offset scan` が要る（保存が無ければ
+案内して終了コード 1）。Ctrl-C で終了し、「確認済み: n まとまり / 書く対象: m 件」を出す。
+
+ページの操作:
+
+- 上部: 候補・確認済みのまとまり・外した・書いた の件数。カメラ・年（直したあとの日付の年）・「未確認だけ」で絞り込む。
+- まとまりごとの段: 見出しはカメラ・番号の範囲・日付・候補数。「確認済みにする / 取り消す」は 1 クリックで保存する。
+  `apply` が書くのは確認済みのまとまりの候補だけ。
+- 段の中は、候補と前後の写真を番号順に並べる。各カードはサムネイル（クリックで Immich の写真を新しいタブで開く）・
+  ファイル名・記録された時刻（JST）。候補は枠と色で目立たせ、直したあとの時刻と「直す / 外す」を出す。外したものは薄く、
+  書いたものは「書いた」と出す。
+- 変更はその場でサーバへ送って `fix-offset.json` に保存する。失敗したら段に赤字で出し、ボタンは元の状態に戻る。
+- まとまりは 20 個ずつ表示し、下までスクロールすると続きを足す。サムネイルは見えたものから読む。
+
+守り方（`song-sections serve` と同じ）:
+
+- 受け付けるのは Host が `127.0.0.1:<port>` / `localhost:<port>` の要求だけ。POST は Origin がこのサーバか無しで、
+  Content-Type が `application/json` のものだけ。違えば 403（DNS rebinding とほかのサイトからのフォーム送信を防ぐ）。
+- サムネイルはサーバが `GET /assets/{id}/thumbnail?size=thumbnail` をトークン付きで取って返す。ブラウザへトークンを
+  渡さない。返すのは scan の保存に載っている id だけで、ほかは Immich へ送らずに 404。Immich が失敗したら 502。
+  `size` は `thumbnail` / `preview` / `fullsize` / `original`（v3.4.2 の OpenAPI。`original` は非推奨）で、一覧には
+  いちばん小さい `thumbnail` を使う。
+- 外せるのは候補の id、確認済みにできるのは保存にあるまとまりだけ（ほかは 400）。保存は 1 つずつ行う。
 
 ## Takeout の索引と修復
 
