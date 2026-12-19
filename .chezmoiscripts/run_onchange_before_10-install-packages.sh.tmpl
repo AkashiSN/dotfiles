@@ -55,8 +55,10 @@ FORMULAE=(
 	unar
 	# メディア
 	ffmpeg
-	# DVD-Video の作成: dvd-video が ffmpeg で作った MPEG-2 を VIDEO_TS にまとめる（ISO 化と書き込みは標準の hdiutil）
+	# DVD-Video の作成: dvd-video が ffmpeg で作った MPEG-2 を dvdauthor で VIDEO_TS にまとめ、
+	# cdrtools の mkisofs -dvd-video で家庭用プレーヤーが読める並びの ISO にする（書き込みは標準の hdiutil）
 	dvdauthor
+	cdrtools
 	# CD の取り込み: spindle-agent（aqua。Apple Silicon のみ配布）が呼ぶ cd-paranoia と flac
 	libcdio-paranoia
 	flac
@@ -161,8 +163,10 @@ PORTS=(
 	unar
 	# メディア
 	ffmpeg
-	# DVD-Video の作成: dvd-video が ffmpeg で作った MPEG-2 を VIDEO_TS にまとめる（ISO 化と書き込みは標準の hdiutil）
+	# DVD-Video の作成: dvd-video が ffmpeg で作った MPEG-2 を dvdauthor で VIDEO_TS にまとめ、
+	# cdrtools の mkisofs -dvd-video で家庭用プレーヤーが読める並びの ISO にする（書き込みは標準の hdiutil）
 	dvdauthor
+	cdrtools
 	# SD カードのアーカイブ: sd-archive のセクタイメージ化 / organize-media の撮影日取得
 	ddrescue
 	exiftool
