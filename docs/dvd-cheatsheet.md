@@ -4,13 +4,15 @@
 結婚式場など「DVD-Video で持ち込み」と指定される上映向け。メニューは作らず、ディスクを入れると
 本編が始まり、終わると止まる。
 
-実体は `dot_local/bin/executable_dvd-video`（`~/.local/bin/dvd-video`）。
+実体は `dot_local/bin/executable_dvd-video`（`~/.local/bin/dvd-video`）。ISO の確認は
+`dot_local/libexec/dvd-video/executable_check-iso.py`（`~/.local/libexec/dvd-video/check-iso.py`）。
 
 ## 使い方
 
 ```sh
 dvd-video make movie.mov              # → movie_DVD.iso（同じフォルダ）
 dvd-video make movie.mov -o out.iso --label MY_MOVIE --keep
+dvd-video check movie_DVD.iso         # 家庭用プレーヤーで読める並びか確かめる（make の最後でも走る）
 dvd-video status                      # ドライブとディスクの状態
 dvd-video burn movie_DVD.iso          # テスト書き込み → 本番（4 倍速・ファイナライズ・照合）
 dvd-video burn movie_DVD.iso --speed 8 --no-test
@@ -30,10 +32,25 @@ dvd-video burn movie_DVD.iso --speed 8 --no-test
    - 720×480。4:3 に近い横長の動画は 4:3、それ以外（16:9・縦長）は 16:9 ワイド。比率が合わない分は黒帯
    - 色は HD の BT.709 から SD の BT.601 へ変換
    - 23.976 / 24fps は 2-3 プルダウンで 29.97i（トップフィールド先）。29.97fps はそのまま、ほかは 29.97fps に変換
-   - 映像は最大 7Mbps（ピーク 8Mbps）。長い動画は 4.3GB に収まるよう下げ、2Mbps を切るなら止まる
-   - 音声は LPCM 48kHz 16bit ステレオ。音声の無い動画は音声なし
+   - 映像は 2 パスで平均 8Mbps（ピーク 8.5Mbps）まで。量子化の下限は 1（`-qmin 1 -lmin 118`）。
+     写真が止まっている場面が多い動画は下限で頭打ちになり、平均は 4〜5Mbps 程度になる（容量の不足ではない）。
+     長い動画は 4.3GB に収まるよう平均を下げ、2Mbps を切るなら止まる
+   - 音声は AC-3 448kbps ステレオ 48kHz。音声の無い動画は音声なし
 2. **dvdauthor** で `VIDEO_TS` にまとめる（first play で本編へ、終わったら `exit`）
-3. **hdiutil makehybrid -udf** で ISO にする
+3. **mkisofs -dvd-video -udf**（cdrtools）で ISO にする。UDF 1.02 + ISO9660 のブリッジで、
+   `VIDEO_TS.IFO → VIDEO_TS.BUP → VTS_01_0.IFO → VTS_01_1.VOB → VTS_01_0.BUP` を IFO の番地どおりに並べる
+4. **check** を通す（下）
+
+## check がすること
+
+家庭用プレーヤーは、ファイル名で探さず、IFO に書かれたセクタの番地で VOB や BUP を読みにいく。
+`check` は ISO9660 のディレクトリから各ファイルの実際の位置を読み、`VIDEO_TS.IFO`・`VTS_xx_0.IFO` に
+書かれた番地と 1 つずつ照らし合わせる。UDF 1.02（NSR02）と ISO9660 があるかも見る。外部ツールは使わない
+（python3 だけ）。終了コードは合格 0・不合格 1。
+
+**パソコンの再生ソフト（ffmpeg・VLC・Mac の DVD プレーヤーなど）で再生できても、家庭用プレーヤーで
+読めるとは限らない。** それらはファイル名でファイルを探すので、番地がずれていても再生できてしまう。
+焼く前の確認には `check` を使う。
 
 元動画は高画質のマスター（ProRes など、1920×1080）を渡す。DaVinci Resolve なら QuickTime /
 ProRes 422 HQ / タイムラインと同じフレームレート / 音声 Linear PCM 48kHz で書き出す。
@@ -41,10 +58,11 @@ ProRes 422 HQ / タイムラインと同じフレームレート / 音声 Linear
 
 ## burn がすること
 
-1. ドライブと空の DVD-R があるか確かめる
-2. `hdiutil burn -testburn`（レーザーを点けずに一連の流れを通す）
-3. `hdiutil burn -speed 4 -forceclose -verifyburn`（ファイナライズして、書いた内容を照合）
-4. 焼いたディスクと ISO の中の `VIDEO_TS` を 1 ファイルずつハッシュで突き合わせ、取り出す
+1. `check` を通す。不合格の ISO は焼かない
+2. ドライブと空の DVD-R があるか確かめる
+3. `hdiutil burn -testburn`（レーザーを点けずに一連の流れを通す）
+4. `hdiutil burn -speed 4 -forceclose -verifyburn`（ファイナライズして、書いた内容を照合）
+5. 焼いたディスクと ISO の中の `VIDEO_TS` を 1 ファイルずつハッシュで突き合わせ、取り出す
 
 テスト書き込みのあとにディスクが出てくることがある。入れ直せば本番が始まる（それまで待っている）。
 本番は照合込みで十数分かかることがあり、終わるまで進み具合は出ない。**途中で抜かない。**
@@ -69,3 +87,19 @@ ffprobe -v error -show_entries stream=codec_name,display_aspect_ratio,field_orde
 ```
 
 テレビでは画面の端が切れることがあるので、文字は上下左右 5% より内側に置く。
+
+## 経緯
+
+- **2026-12（ISO の作り方を変えた）**: 以前は `hdiutil makehybrid -udf` で ISO を作っていた。これは UDF だけで、
+  VIDEO_TS のファイルも IFO の番地と関係ない位置に置く（`VIDEO_TS.IFO` が最後に来るなど）。この ISO を焼いた
+  DVD-R は、パナソニックの BD レコーダーとポータブル DVD プレーヤーの 2 台とも、AUDIO_TS / VIDEO_TS の
+  フォルダが出るだけで再生できなかった（パソコンでは再生できていた）。`hdiutil makehybrid -iso -udf
+  -udf-version 1.02` にしても並びは直らない。`mkisofs -dvd-video -udf`（cdrtools）に替え、焼く前の `check` を
+  足した。作り直した DVD-R はポータブル DVD プレーヤーで再生できた。xorriso は `-dvd-video` と UDF に
+  対応していないので使えない。
+- **2026-12（音声を AC-3 に）**: 以前は LPCM 48kHz 16bit だった。ffmpeg の dvd 形式に LPCM を入れると、
+  dvdauthor が `Audio pts for channel … moves backwards … please remultiplex input` を約 10 万行出していた
+  （音声パケットの時刻がわずかに前後する）。家庭用プレーヤーで音が途切れるおそれがあるので、DVD 標準の
+  AC-3 448kbps にした（警告 0 件）。
+- **2026-12（画質）**: 以前は 1 パスで平均 7Mbps（ピーク 8Mbps）、量子化の下限 2 だった。2 パス・平均 8Mbps
+  （ピーク 8.5Mbps）・下限 1 にした。
