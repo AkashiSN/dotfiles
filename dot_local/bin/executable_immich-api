@@ -1,0 +1,4 @@
+#!/bin/sh
+# immich-api の起動口。実体は ~/.local/libexec/immich-api/cli.py。
+# -I で環境変数やカレントディレクトリ由来の Python 設定・モジュールを読ませない。
+exec python3 -I "$HOME/.local/libexec/immich-api/cli.py" "$@"
