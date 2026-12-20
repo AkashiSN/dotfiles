@@ -452,6 +452,26 @@ class App:
                                           added=time.time())
         return self.project.update(fn)["trials"][key]
 
+    def _suggest_missing(self) -> None:
+        """今の下書きで履歴が空のつなぎ目に、探索した組を「自動で選んだ組」として入れる（suggest と同じ）."""
+        s = self.project.snapshot()
+        for k in draft.interior_keys(s["edit"]["remove"], self._last_bar()):
+            if not s.get("trials", {}).get(k):
+                self.suggest(k)
+
+    @staticmethod
+    def _draft(edit: dict, trials: dict, last: int) -> tuple[list[str], list[dict]]:
+        """下書きの（実際に切る範囲の並び, つなぎ目ごとの組 [{"key","from","to"}]）.
+
+        組が隣の範囲と接すると範囲が 1 つにまとまり、つなぎ目が減るので ValueError にする。
+        """
+        keys = draft.interior_keys(edit["remove"], last)
+        remove = draft.actual_remove(edit["remove"], trials, last)
+        spans = [(a, b) for a, b in _parse_ranges(remove) if draft._is_joint(a, b, last)]
+        if len(spans) != len(keys):
+            raise ValueError("つなげません: 選んだ組が隣の範囲と接して、範囲が 1 つにまとまります。組か範囲を変えてください")
+        return remove, [{"key": k, "from": float(a), "to": float(b)} for k, (a, b) in zip(keys, spans)]
+
     def listen(self, key: str, frm: float, to: float) -> dict:
         """下書きのつなぎ目 key だけを組 frm-to に置き換えてつなぎ、そのつなぎ目の前後 4 秒を試聴の音にする.
 
@@ -459,18 +479,21 @@ class App:
         同じ下書きの音が既にあれば作らない。つなげなければ ValueError（履歴は変えない）。
         """
         frm, to = float(frm), float(to)
-        edit = self.project.snapshot()["edit"]
+        edit, last = self.project.snapshot()["edit"], self._last_bar()
+        if key not in draft.interior_keys(edit["remove"], last):
+            raise ValueError(f"つなぎ目 {key} は今の下書きにありません")
+        if not 0 < frm < to < last:
+            raise ValueError(f"組 {frm:g}-{to:g} はつなげません: 小節 0〜{last} の内側で、前が後ろより先になるように")
         self._ensure_extra_stems(edit["mute"])
+        self._suggest_missing()
         with self.cut_lock:
             s = self.project.snapshot()
-            edit, last = s["edit"], self._last_bar()
+            edit = s["edit"]
             keys = draft.interior_keys(edit["remove"], last)
             if key not in keys:
                 raise ValueError(f"つなぎ目 {key} は今の下書きにありません")
-            if not 0 < frm < to < last:
-                raise ValueError(f"組 {frm:g}-{to:g} はつなげません: 小節 0〜{last} の内側で、前が後ろより先になるように")
             trials = dict(s.get("trials", {}), **{key: [{"from": frm, "to": to}]})
-            remove = draft.actual_remove(edit["remove"], trials, last)
+            remove, _ = self._draft(edit, trials, last)
             lid = self._listen_id(remove, edit, key, analysis.fingerprint(self.project))
             dst, meta = self.listen_dir / f"{lid}.flac", self.listen_dir / f"{lid}.json"
             if dst.is_file() and meta.is_file():
@@ -479,8 +502,6 @@ class App:
             else:
                 c = self.cutter()
                 out, joins, _ = c.render(remove, edit["mute"], False, edit["xfade_ms"], edit["trim"])
-                if len(joins) != len(keys):
-                    raise ValueError(f"組 {frm:g}-{to:g} はつなげません: 隣の範囲と接します")
                 j = joins[keys.index(key)]
                 n = out.shape[1]
                 s0 = min(max(int(round((j["t_out"] - 4.0) * c.sr)), 0), n)
@@ -513,18 +534,15 @@ class App:
         """今の下書きを探索せずにつなぎ、名前 label と各つなぎ目の組を付けて版に保存する."""
         edit = self.project.snapshot()["edit"]
         self._ensure_extra_stems(edit["mute"])
+        self._suggest_missing()
         with self.cut_lock:
             s = self.project.snapshot()
-            edit, last = s["edit"], self._last_bar()
-            remove = draft.actual_remove(edit["remove"], s.get("trials", {}), last)
+            edit = s["edit"]
+            remove, pairs = self._draft(edit, s.get("trials", {}), self._last_bar())
             if not remove and not edit["trim"]:
                 raise ValueError("削除する範囲がありません")
             settings = dict(remove=remove, mute=list(edit["mute"]), search=False, trim=bool(edit["trim"]),
                             xfade_ms=float(edit["xfade_ms"]))
-            # つなぎ目の鍵と、実際に切った範囲（どちらも範囲の順）
-            spans = [(a, b) for a, b in _parse_ranges(remove) if draft._is_joint(a, b, last)]
-            pairs = [{"key": k, "from": float(a), "to": float(b)}
-                     for k, (a, b) in zip(draft.interior_keys(edit["remove"], last), spans)]
             c = self.cutter()
             out, joins, keep = c.render(remove, settings["mute"], False, settings["xfade_ms"], settings["trim"])
             with tempfile.TemporaryDirectory() as td:

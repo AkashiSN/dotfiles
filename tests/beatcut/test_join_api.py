@@ -85,6 +85,7 @@ def test_listen_audio_matches_saved_version(app):
 def test_listen_rejects_pair_too_close_to_neighbor(app):
     set_edit(app, remove=["8-12", "14-18"])
     app.suggest("8-12")
+    app.suggest("14-18")  # listen は履歴の空のつなぎ目に自動の組を入れるので、先に入れておく
     before = app.project.snapshot()["trials"]
     with pytest.raises(ValueError, match="つなげません"):
         app.listen("8-12", 8, 13.9)
@@ -150,6 +151,35 @@ def test_payload_without_trials(app):
     assert p["joins"] == [{"key": "8-12", "made": False}]
     assert p["edit"]["remove"] == ["8-12"] and p["versions"] == [] and p["base"] == a.base
     assert "downbeats" in p and "peaks" in p
+
+
+def test_save_version_rejects_pairs_that_merge_ranges(app):
+    app.save_trials("8-12", [{"from": 8, "to": 14}])
+    app.save_trials("14-18", [{"from": 14, "to": 18}])
+    set_edit(app, remove=["8-12", "14-18"])
+    with pytest.raises(ValueError, match="範囲が 1 つにまとまります"):
+        app.save_version("接する組")
+    assert app.project.snapshot()["cuts"] == {}
+    with pytest.raises(ValueError, match="範囲が 1 つにまとまります"):
+        app.listen("8-12", 8, 14)
+    assert pairs(app.project.snapshot()["trials"]["14-18"]) == [(14, 18)]
+
+
+def test_save_version_suggests_joins_without_history(app):
+    v = app.save_version("自動")
+    trials = app.project.snapshot()["trials"]["8-12"]
+    assert len(trials) == 1 and trials[0]["auto"] is True
+    info = app.project.snapshot()["cuts"][Path(v["path"]).stem]
+    assert info["pairs"] == [{"key": "8-12", "from": trials[0]["from"], "to": trials[0]["to"]}]
+
+
+def test_listen_suggests_other_joins_without_history(app):
+    set_edit(app, remove=["8-12", "18-22"])
+    r = app.listen("8-12", 8, 12.125)
+    trials = app.project.snapshot()["trials"]
+    assert len(trials["18-22"]) == 1 and trials["18-22"][0]["auto"] is True
+    assert trials["8-12"][0]["auto"] is True and pairs(trials["8-12"])[1] == (8, 12.125)
+    assert r["trials"] == trials["8-12"]
 
 
 def test_http_routes(app):
