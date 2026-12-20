@@ -271,7 +271,7 @@ class Cutter:
                 write_json_atomic(jp, rec)
         chosen = got[0] if search else [g[0] for g in got]
         if not search:
-            self._check_gaps(ranges, chosen)
+            self._check_gaps(ranges, chosen, start, end)
 
         joins = []
         for c in chosen:
@@ -296,13 +296,15 @@ class Cutter:
             raise ValueError("残る部分がありません")
         return ranges, start, end
 
-    def _check_gaps(self, ranges, chosen):
-        """隣り合うつなぎ目の合成区間が重ならない（間が 2W 以上ある）ことを確かめる."""
-        for i in range(1, len(chosen)):
-            if chosen[i]["ta"] - self.W < chosen[i - 1]["tb"] + self.W:
+    def _check_gaps(self, ranges, chosen, start, end):
+        """記録から読んだつなぎ目が、今の残す部分に収まり、隣り合う合成区間が重ならない（間が 2W 以上ある）ことを確かめる."""
+        W = self.W
+        for i, c in enumerate(chosen):
+            if (i == 0 and c["ta"] - W < start) or (i == len(chosen) - 1 and c["tb"] + W > end) \
+                    or (i > 0 and c["ta"] - W < chosen[i - 1]["tb"] + W):
                 a, b = ranges[i]
                 raise ValueError(f"範囲 {a:g}-{b:g} はつなげません: 小節は 0〜{len(self.db) - 1} で、つなぎ目の前後には残す部分が "
-                                 f"{self.W:.1f} 秒ずつ（2 つのつなぎ目の間は {2 * self.W:.1f} 秒）要ります。範囲を広げて"
+                                 f"{W:.1f} 秒ずつ（2 つのつなぎ目の間は {2 * W:.1f} 秒）要ります。範囲を広げて"
                                  "曲の頭・終わりや隣の範囲とまとめるか、間を空けてください")
 
     def suggest(self, remove, rng):

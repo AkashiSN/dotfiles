@@ -200,3 +200,24 @@ def test_suggest_returns_pair_within_one_bar(tmp_path):
     p = fixture.make_project(tmp_path, seconds=40.0)
     ia, ib = Cutter(p).suggest(["8-12"], "8-12")
     assert abs(ia - 8) <= 1 and abs(ib - 12) <= 1
+
+
+def test_recorded_join_is_rechecked_against_the_kept_span(tmp_path):
+    p = fixture.make_project(tmp_path, seconds=60.0)
+    Cutter(p).render(["8-12"], search=False)
+    # 頭を 7.5 小節まで削ると、記録済みの 8-12 の前の W 秒が残す部分からはみ出す
+    with pytest.raises(ValueError, match="つなげません"):
+        Cutter(p).render(["0-7.5", "8-12"], search=False)
+
+
+def test_recorded_join_is_rechecked_against_the_tail(tmp_path):
+    p = fixture.make_project(tmp_path, seconds=60.0)
+    Cutter(p).render(["8-12"], search=False)
+    with pytest.raises(ValueError, match="つなげません"):
+        Cutter(p).render(["8-12", "12.5-40"], search=False)
+
+
+def test_adjacent_fixed_joins_too_close_are_rejected(tmp_path):
+    p = fixture.make_project(tmp_path, seconds=60.0)
+    with pytest.raises(ValueError, match="つなげません"):
+        Cutter(p).render(["8-12", "13-17"], search=False)
