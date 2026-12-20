@@ -556,7 +556,8 @@ class App:
                 dst, written = save_cut(self.project, wav, settings, keep, c.head_cut, joins, label=str(label),
                                         pairs=pairs)
         print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"), file=sys.stderr)
-        return dict(path=str(dst), written=written, tab=self.tab_url(dst.stem))
+        trials = {p["key"]: s.get("trials", {}).get(p["key"], []) for p in pairs}  # 自動の組を足した分も含めた各つなぎ目の履歴
+        return dict(path=str(dst), written=written, tab=self.tab_url(dst.stem), pairs=pairs, trials=trials)
 
     def restore(self, cut_key: str) -> dict:
         """保存した版の下書きへ戻す: おおまかな範囲と詳細設定を版の値にし、版の組を各つなぎ目の 1 位にする."""

@@ -260,7 +260,9 @@ if(!r.ok||j.error)throw new Error(j.error||'HTTP '+r.status);stopAll();location.
 $('saveVer').onclick=async()=>{const label=prompt('版の名前（空ならファイル名のまま）','');if(label===null)return;const b=$('saveVer');b.disabled=true;$('verMsg').textContent='下書きのとおり曲全体をつないで保存しています…';
 try{await saveQueue.drain();const r=await fetch(D.base+'api/version',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label})});const j=await r.json().catch(()=>({}));
 if(!r.ok||j.error)throw new Error(j.error||'HTTP '+r.status);const key=decodeURIComponent(j.tab.replace(/\/$/,'').split('/').pop());
-const kept=keptSegs().reduce((s,[a,b])=>s+b-a,0),pairs=KEYS.map(k=>({key:k,...topOf(k)})),old=VERS.findIndex(v=>v.key===key);
+// サーバーが版に保存した組と、自動の組を足した各つなぎ目の履歴を画面にも反映してから、版の行を作る
+Object.entries(j.trials||{}).forEach(([k,l])=>{const add=newer(k,l);if(add.length){TR[k]=[...(TR[k]||[]),...add];noteSeen(k,l);saveQueue.known(trURL(k),trBody(k))}});changed();
+const kept=keptSegs().reduce((s,[a,b])=>s+b-a,0),pairs=j.pairs||KEYS.map(k=>({key:k,...topOf(k)})),old=VERS.findIndex(v=>v.key===key);
 const v={key,label:label||key,duration:kept,pairs,remove:remStr(actualRemove(EDIT.remove,TR))};if(old>=0)VERS[old]=v;else VERS.push(v);renderVersions();
 const m=$('verMsg');m.textContent=(j.written?'保存しました: ':'同じ中身のファイルがあるので書き出しませんでした: ')+j.path+' ';const a=document.createElement('a');a.href=j.tab;a.textContent='マーカーを打つ →';m.append(a)}
 catch(e){showErr($('verMsg'),'版に保存できませんでした: '+e.message)}b.disabled=false};
@@ -270,7 +272,17 @@ const el=(tag,cls,txt)=>{const e=document.createElement(tag);if(cls)e.className=
 const STEPS=[['−½ 拍',-0.5],['−⅛ 拍',-0.125],['+⅛ 拍',0.125],['+½ 拍',0.5]];
 let BUSY=false;
 function curOf(k){return CUR[k]||(CUR[k]=topOf(k))}
-function renderTune(){const box=$('tune');box.innerHTML='';const k=SEL;
+// メモを入力中（日本語の変換中を含む）は、その入力欄を壊さない: 変換中は描き直しを変換が終わるまで遅らせ、
+// そうでなければ描き直した後に同じ組のメモへ焦点と選択を戻す
+let COMPOSING=false,TUNE_DIRTY=false;
+$('tune').addEventListener('compositionstart',()=>{COMPOSING=true});
+$('tune').addEventListener('compositionend',()=>{COMPOSING=false;setTimeout(()=>{if(TUNE_DIRTY&&!COMPOSING)renderTune()},0)});
+function renderTune(){if(COMPOSING){TUNE_DIRTY=true;return}TUNE_DIRTY=false;
+const ae=document.activeElement,keep=ae&&ae.matches&&ae.matches('#tune .memo input')?{p:ae.dataset.pair,s:ae.selectionStart,e:ae.selectionEnd,d:ae.selectionDirection}:null;
+renderTuneBody();
+if(keep){const n=[...document.querySelectorAll('#tune .memo input')].find(i=>i.dataset.pair===keep.p);
+if(n){n.focus();try{n.setSelectionRange(keep.s,keep.e,keep.d)}catch(e){}}}}
+function renderTuneBody(){const box=$('tune');box.innerHTML='';const k=SEL;
 if(!k){box.append(el('b',null,'つなぎ目の微調整'),el('div','hint','つなぎ目がまだありません。上の帯をクリックして飛ばすセクションを選ぶ'));return}
 const i=KEYS.indexOf(k),c=curOf(k);
 const h=el('div');h.style.cssText='display:flex;align-items:baseline;gap:12px;flex-wrap:wrap';const hb=el('b',null,`つなぎ目 ${i+1}：${names(k)}`);hb.style.fontSize='16px';h.append(hb,el('span','hint',`おおまかな範囲 bar ${k.replace('-','–')}`));box.append(h);
@@ -303,7 +315,7 @@ r.addEventListener('drop',e=>{e.preventDefault();r.classList.remove('over');cons
 r.addEventListener('dragend',()=>{DRAG=null;r.draggable=false});
 const pr=`${num(t.from)} → ${num(t.to)}`;
 const pl=el('button','pl','▶');pl.title=pr+' を作って聴く';pl.setAttribute('aria-label',pr+' を聴く');pl.disabled=BUSY;pl.onclick=()=>{CUR[k]={from:t.from,to:t.to};listen(k,t.from,t.to)};
-const m=el('label','memo');if(t.auto)m.append(el('span','auto','自動'));const inp=el('input');inp.type='text';inp.placeholder='メモ';inp.value=t.memo||'';inp.setAttribute('aria-label',pr+' のメモ');
+const m=el('label','memo');if(t.auto)m.append(el('span','auto','自動'));const inp=el('input');inp.type='text';inp.placeholder='メモ';inp.value=t.memo||'';inp.setAttribute('aria-label',pr+' のメモ');inp.dataset.pair=`${k}|${t.from}|${t.to}`;
 inp.oninput=()=>{const i=TR[k].indexOf(t);if(i<0)return;TR[k][i]={...t,memo:inp.value};t=TR[k][i];putTrials(k)};m.append(inp);
 const up=el('button',null,'↑');up.setAttribute('aria-label','上へ');up.disabled=j===0;up.onclick=()=>{moveTrial(k,j,j-1);focusRow(j-1,'↑')};
 const dn=el('button',null,'↓');dn.setAttribute('aria-label','下へ');dn.disabled=j===n-1;dn.onclick=()=>{moveTrial(k,j,j+1);focusRow(j+1,'↓')};
@@ -337,6 +349,7 @@ function tickListen(){const lh=$('lh'),lt=$('lt'),lj=$('lj');if(!lh||!la.duratio
 const d=la.currentTime-LP.offset;lt.textContent=d<0?`つなぎ目まで ${(-d).toFixed(1)} 秒`:`つなぎ目から ${d.toFixed(1)} 秒`}
 
 // ---------- 飛ばして再生（Web Audio で残す区間を切れ目なく予約する） ----------
+const LOOK=0.02;  // 予約の先読み（秒）。ゲインの立ち上がりが過去にならないようにする
 const XF=0.005;  // 区間の切り替えのクロスフェード（秒）
 let AC=null,BUF=null,LOADING=null,MASTER=null;
 const PL={mode:null,src:[],tl:[],end:0,pos:0};  // mode: 'skip' / 'orig'。tl: 区間ごとの {when, off, dur}（when は AudioContext の時刻）
@@ -354,9 +367,9 @@ n.start(when,off,Math.min(dur+XF,BUF.duration-off));src.push({n,g});tl.push({whe
 PL.src=src;PL.tl=tl;PL.end=when}
 function fadeOut(src){const now=AC.currentTime;src.forEach(({n,g})=>{try{g.gain.cancelScheduledValues(now);g.gain.setValueAtTime(g.gain.value,now);g.gain.linearRampToValueAtTime(0,now+XF);n.stop(now+XF+0.01)}catch(e){}})}
 async function startPlay(mode,from){la.pause();try{await ensureBuf()}catch(e){showErr($('verMsg'),e.message);return}if(AC.state==='suspended')await AC.resume();
-const at=AC.currentTime+0.03;if(PL.mode)fadeOut(PL.src);PL.mode=mode;let s=from??PL.pos;if(s>=T-0.05)s=0;schedule(s,at);playBtns()}
+const at=AC.currentTime+LOOK;if(PL.mode)fadeOut(PL.src);PL.mode=mode;let s=from??PL.pos;if(s>=T-0.05)s=0;schedule(s,at);playBtns()}
 // 再生中に範囲が変わったら、今の位置から予約し直す（今の位置が飛ばす所に入ったら、その先の残す所から）
-function reschedule(){if(!PL.mode||!AC)return;const s=songNow(),old=PL.src;schedule(s,AC.currentTime);fadeOut(old)}
+function reschedule(){if(!PL.mode||!AC)return;const s=songNow(),old=PL.src;schedule(s,AC.currentTime+LOOK);fadeOut(old)}
 function stopPlay(){if(!PL.mode)return;PL.pos=songNow();fadeOut(PL.src);PL.src=[];PL.tl=[];PL.mode=null;playBtns()}
 function stopAll(){stopPlay();la.pause()}
 function playBtns(){$('ppSkip').textContent=PL.mode==='skip'?'❚❚ 停止':'▶ 飛ばして再生';$('ppOrig').textContent=PL.mode==='orig'?'❚❚ 停止':'元の曲で再生'}

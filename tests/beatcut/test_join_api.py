@@ -86,6 +86,28 @@ def test_listen_audio_matches_saved_version(app):
     assert app.join_payload()["joins"] == [{"key": "8-12", "made": True}]
 
 
+def test_listen_audio_matches_saved_version_with_two_joins(app):
+    set_edit(app, remove=["8-12", "20-24"])
+    app.suggest("8-12")
+    app.suggest("20-24")
+    # 2 つ目のつなぎ目で、自動でない組を聴き、1 位へ並べ替えてから版に保存する
+    r = app.listen("20-24", 20, 24.125)
+    trials = app.project.snapshot()["trials"]["20-24"]
+    app.save_trials("20-24", [t for t in trials if not t["auto"]] + [t for t in trials if t["auto"]])
+    assert pairs(app.project.snapshot()["trials"]["20-24"])[0] == (20, 24.125)
+    v = app.save_version("二つ")
+    assert v["pairs"][1] == {"key": "20-24", "from": 20.0, "to": 24.125}
+    assert set(v["trials"]) == {"8-12", "20-24"} and pairs(v["trials"]["20-24"])[0] == (20, 24.125)
+    lis, sr = sf.read(str(app.project.previews_dir / r["url"]), dtype="int32")
+    ver, sr2 = sf.read(v["path"], dtype="int32")
+    assert sr == sr2
+    info = app.project.snapshot()["cuts"][Path(v["path"]).stem]
+    t_out = info["joins"][1]["t_out"]
+    s0 = int(round((t_out - r["offset"]) * sr))
+    assert len(lis) == int(round(8.0 * sr))
+    np.testing.assert_array_equal(ver[s0:s0 + len(lis)], lis)
+
+
 def test_listen_rejects_pair_too_close_to_neighbor(app):
     set_edit(app, remove=["8-12", "14-18"])
     app.suggest("8-12")
