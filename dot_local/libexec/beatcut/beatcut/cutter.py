@@ -87,6 +87,10 @@ def _mmss(t):
     return f"{int(t // 60)}:{t % 60:04.1f}"
 
 
+# つなぎ目の選び方の版。選び方を変えたら上げる（記録 joins.json のうち、版の違うものは使わずに選び直す）
+JOIN_METHOD = 2
+
+
 def joins_key(remove, search) -> str:
     """つなぎ目の決定（analysis/joins.json）のキー: 正規化した削除範囲と、前後 1 小節を探すか.
 
@@ -104,6 +108,7 @@ class Cutter:
     """プロジェクトの曲・分離音・特徴量を読み込んでおき、削除範囲を変えながら何度でもつなぎ直す."""
 
     def __init__(self, project: Project):
+        import librosa
         import numpy as np
         import soundfile as sf
 
@@ -131,6 +136,12 @@ class Cutter:
         with np.load(f) as z:
             self.C, self.Mz, self.vr = z["C"], z["Mz"], z["vr"]
             self.vref, self.jump_p9999 = float(z["vref"]), float(z["jump_p9999"])
+        # 声の途切れ目は BS-RoFormer の歌と Demucs の歌の大きいほうで見る。BS-RoFormer の分離は小さな音を無音にする
+        # ので、歌い出しの前の息や子音は Demucs の歌にだけ出る
+        self.hvoc = self.read_stem(stem_path(project, "htdemucs", "vocals"))
+        vh = librosa.feature.rms(y=librosa.resample(self.hvoc.mean(0), orig_sr=sr, target_sr=22050),
+                                 frame_length=1024, hop_length=128)[0]
+        self.vr = np.maximum(self.vr, np.pad(vh, (0, max(0, len(self.vr) - len(vh))))[: len(self.vr)])
         self.fingerprint = fingerprint(project)  # 読み込んだ解析の指紋（つなぎ目の記録と照らす）
 
     def read_stem(self, path):
@@ -224,6 +235,8 @@ class Cutter:
 
         # 伴奏 = 元の音 − 歌。分離の誤差も伴奏側に入るので、歌 + 伴奏 は元の音と完全に一致する
         inst = y - voc
+        # 歌を止めている間の伴奏 = 元の音 − Demucs の歌（BS-RoFormer が拾わない息や子音も除く）
+        acc = y - self.hvoc
 
         last = len(db) - 1  # 最後の小節の終わり（曲の終わり）
         ranges = _parse_ranges(remove)
@@ -244,7 +257,8 @@ class Cutter:
 
         def recorded():
             rec = json.loads(jp.read_text(encoding="utf-8")) if jp.is_file() else {}
-            rec = {k: v for k, v in rec.items() if v.get("analysis") == self.fingerprint}  # ほかの解析の記録は捨てる
+            # ほかの解析や、前の選び方の記録は捨てる
+            rec = {k: v for k, v in rec.items() if v.get("analysis") == self.fingerprint and v.get("method") == JOIN_METHOD}
             c = rec.get(key, {}).get("chosen")
             return rec, (c if c is not None and len(c) == len(ranges) else None)
 
@@ -255,7 +269,7 @@ class Cutter:
                 rec, chosen = recorded()
                 if chosen is None:
                     chosen = found
-                    rec[key] = dict(analysis=self.fingerprint, chosen=found)
+                    rec[key] = dict(analysis=self.fingerprint, method=JOIN_METHOD, chosen=found)
                     write_json_atomic(jp, rec)
 
         joins = []
@@ -263,7 +277,7 @@ class Cutter:
             joins.append(dict(bar_from=c["ia"], bar_to=c["ib"], t_from=c["ta"], t_to=c["tb"], score=round(c["score"], 3),
                               vocal_out=round(c["ra"], 3), vocal_in=round(c["rb"], 3),
                               vocal_level=round(c["vcost"], 3)))
-        return self._assemble(y, voc, inst, joins, start, end, xfade_ms, trim_silence)
+        return self._assemble(y, voc, inst, acc, joins, start, end, xfade_ms, trim_silence)
 
     def _search(self, ranges, search, start, end):
         """削除範囲ごとのつなぎ目（前後 1 小節ずらした組から、和音・音色と歌の途切れ目でいちばん良いもの）を選ぶ.
@@ -310,7 +324,9 @@ class Cutter:
                     rb = vcands[k]
                     if rb < ra:
                         continue
-                    c = max(va, vB[k]) + 0.02 * (abs(ra) + abs(rb)) / beat + 0.03 * (rb - ra) / beat
+                    # 両側で切った所の声はどちらも聞こえるので足す（大きいほうだけだと、もう片側がそれより小さい
+                    # 範囲で、つなぎ目に近づける加点に負けて、消す言葉の立ち上がりまで寄ってしまう）
+                    c = va + vB[k] + 0.02 * (abs(ra) + abs(rb)) / beat + 0.03 * (rb - ra) / beat
                     if best is None or c < best[0]:
                         best = (c, float(ra), float(rb))
             return best
@@ -364,7 +380,7 @@ class Cutter:
         return [dict(ia=float(ia), ib=float(ib), ra=float(ra), rb=float(rb), ta=float(ta), tb=float(tb), score=float(sc),
                      vcost=float(vcost)) for _, sc, ia, ib, (vcost, ra, rb), ta, tb in chosen]
 
-    def _assemble(self, y, voc, inst, joins, start, end, xfade_ms, trim_silence):
+    def _assemble(self, y, voc, inst, acc, joins, start, end, xfade_ms, trim_silence):
         """つなぎ目の決定から、つないだ音とつなぎ目の情報（警告を含む）・残した区間を作る."""
         import numpy as np
 
@@ -438,8 +454,19 @@ class Cutter:
                 return A * gA + B * gB
 
             inst_r = -xfade_ms / 1000 * 0.5 - 0.005  # 小節の頭の打撃音の手前で終える
-            mixw = switch(inst, inst_r + xfade_ms / 2000, xf_inst) + switch_gap(voc, j["vocal_out"] - xf_voc / sr,
-                                                                                j["vocal_in"] + xf_voc / sr / 2, xf_voc)
+            ra, rb = j["vocal_out"], j["vocal_in"]
+            # 前側の歌を止めてから、伴奏が後ろ側へ切り替わる（後ろ側の歌が頭より後に入るときはその歌が入る）までの
+            # 伴奏は、元の音 − Demucs の歌にする。元の音 − BS-RoFormer の歌には、BS-RoFormer が拾わない息や子音（消す
+            # 部分の歌い出しの前の息など）が残る。切り替えは歌のフェードと同じ長さで、前側は歌のフェードと同じ所なので、
+            # 元の音から Demucs の歌を除く量が滑らかに変わる
+            inst_w = switch(inst, inst_r + xfade_ms / 2000, xf_inst)
+            acc_w = switch(acc, inst_r + xfade_ms / 2000, xf_inst)
+            idx = np.arange(inst_w.shape[1])
+            up = np.clip((idx - (nA + (ra - xf_voc / sr) * sr)) / xf_voc, 0, 1)
+            end = max(rb + xf_voc / sr / 2, inst_r + xfade_ms / 2000 + xf_voc / sr)
+            down = np.clip((nA + end * sr - idx) / xf_voc, 0, 1)
+            m = np.sin(0.5 * np.pi * np.minimum(up, down)) ** 2
+            mixw = inst_w * (1 - m) + acc_w * m + switch_gap(voc, ra - xf_voc / sr, rb + xf_voc / sr / 2, xf_voc)
             postB = seg(y, tb + W, k1)
             # 元の音 → 合成 → 元の音 の切り替えは、両者がほぼ同じ音なので短いフェードで聞こえない
             g = np.ones(mixw.shape[1])

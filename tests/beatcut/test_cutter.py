@@ -131,3 +131,48 @@ def test_join_decisions_survive_adding_stems_to_the_manifest(tmp_path, monkeypat
     c = Cutter(p)
     monkeypatch.setattr(c, "_search", lambda *a, **k: pytest.fail("searched again"))
     c.render(["8-12"])
+
+
+def test_join_records_of_an_older_method_are_not_reused(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path)
+    Cutter(p).render(["8-12"])
+    f = p.analysis_dir / "joins.json"
+    rec = json.loads(f.read_text())
+    for v in rec.values():
+        v.pop("method")  # 選び方の版を記録する前の記録
+    f.write_text(json.dumps(rec))
+    c = Cutter(p)
+    seen = []
+    search = c._search
+    monkeypatch.setattr(c, "_search", lambda *a, **k: seen.append(1) or search(*a, **k))
+    c.render(["8-12"])
+    assert seen == [1]
+
+
+def test_breath_missed_by_roformer_is_not_left_before_the_join(tmp_path):
+    # 消す部分（8 小節目 = 16 秒から）の歌は 15.88 秒から食い込み、その前に息がある。息は曲と Demucs の歌にはあり、
+    # BS-RoFormer の歌には無い
+    p = fixture.make_project(tmp_path, seconds=40.0)
+    sr = fixture.SR
+    rd = lambda f: sf.read(str(f), always_2d=True)[0]  # noqa: E731
+    y = rd(p.song)
+    hv_path, rv_path = (p.root / f"analysis/stems/{m}/vocals.flac" for m in ("htdemucs", "roformer"))
+    i0, i1 = int(15.80 * sr), int(15.85 * sr)
+    breath, word = np.zeros(len(y)), np.zeros(len(y))
+    breath[i0:i1] = 0.05 * np.sin(2 * np.pi * 1000 * np.arange(i1 - i0) / sr)
+    w0, w1 = int(15.88 * sr), int(16.5 * sr)
+    word[w0:w1] = 0.1 * np.sin(2 * np.pi * 300 * np.arange(w1 - w0) / sr)
+    for f, x in ((p.song, y + (breath + word)[:, None]), (hv_path, rd(hv_path) + (breath + word)[:, None]),
+                 (rv_path, rd(rv_path) + word[:, None])):
+        sf.write(str(f), x, sr, subtype="PCM_24")
+    from beatcut import analysis
+
+    # 書き換えた分離音の大きさを解析の成果物一覧に合わせる
+    analysis.write_analysis_json(p, json.loads((p.analysis_dir / "analysis.json").read_text()))
+    c = Cutter(p)
+    out, joins, _ = c.render(["8-12"])
+    assert joins[0]["vocal_out"] < -0.2  # 歌は息より前で止める
+    s = int(round(c.head_cut * sr))
+    got = out[:, i0 - s:i1 - s]
+    without = y.T[:, i0:i1]  # 息を足す前の曲
+    assert np.sqrt(np.mean((got - without) ** 2)) < 0.1 * np.sqrt(np.mean(breath[i0:i1] ** 2))
