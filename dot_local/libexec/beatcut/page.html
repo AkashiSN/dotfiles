@@ -220,7 +220,9 @@ else{d.textContent=txt;d.onclick=cb}el.appendChild(d)}
 // セクションは小節の頭で描く（削除も小節の頭で切るので揃う）。拍の途中からの歌い出しは説明に出す
 const secT=s=>{if(!(s.bar1>s.bar0))return[s.start,s.end];const last=s.index===D.sections.length-1;return[s.index===0?0:pos(s.bar0),last?Math.max(pos(s.bar1),s.end):pos(s.bar1)]};
 const pickup=s=>s.index>0&&s.pickup>0.1;
-D.sections.forEach(s=>{const[t0,t1]=secT(s);const pk=pickup(s)?`（${(s.pickup).toFixed(2)} 秒前の ${fmt(s.start)} から歌い出し）`:'';block($('sec'),t0,t1,`${s.index} ${s.label}`,COL[s.label]||'#e5e7eb',()=>play(au,s.start),s.bar1>s.bar0?[s.bar0,s.bar1]:null);$('sec').lastChild.title+=pk});
+// セクションの再生は、切ったときに聞こえる所から: 帯の左端（小節の頭）。切るときに残せる食い込み（2.5 拍前まで）は歌い出しから
+const secPlay=(s,t0)=>s.start<t0&&t0-s.start<=2.5*60/D.bpm?s.start:t0;
+D.sections.forEach(s=>{const[t0,t1]=secT(s);const pk=pickup(s)?`（${(s.pickup).toFixed(2)} 秒前の ${fmt(s.start)} から歌い出し）`:'';block($('sec'),t0,t1,`${s.index} ${s.label}`,COL[s.label]||'#e5e7eb',()=>play(au,secPlay(s,t0)),s.bar1>s.bar0?[s.bar0,s.bar1]:null);$('sec').lastChild.title+=pk});
 const gi={};
 D.phrases.forEach(p=>{const b0=D.bars[p.bar0],b1=D.bars[p.bar1-1];if(!b0)return;if(!(p.group in gi))gi[p.group]=Object.keys(gi).length;block($('phr'),b0.start,b1.end,p.group,PAL[gi[p.group]%PAL.length],()=>play(au,b0.start),[p.bar0,p.bar1])});
 D.bars.forEach(b=>{const d=document.createElement('div');d.style.left=pct(b.start);d.style.width=`calc(${pct(b.end-b.start)} - 1px)`;d.style.top=(34*(1-b.vox))+'px';d.style.background='#a8a29e';d.style.border='0';d.style.borderRadius='1px';d.title=`bar ${b.bar}`;d.onclick=()=>play(au,b.start);$('vox').appendChild(d)});
@@ -228,7 +230,7 @@ let Z=1;
 const barStep=()=>Z>=6?1:Z>=3?2:4;
 function barLabels(){const el=$('bars');el.innerHTML='';const st=barStep();D.bars.forEach(b=>{if(b.bar%st)return;const s=document.createElement('span');s.style.left=pct(b.start);s.textContent=b.bar;el.appendChild(s)})}
 barLabels();
-D.sections.forEach(s=>{const[t0,t1]=secT(s);const tr=document.createElement('tr');tr.innerHTML=`<td>${s.index}</td><td>${s.label}</td><td>${s.bar0}–${s.bar1}（${s.bar1-s.bar0} 小節）</td><td>${fmt(t0)}–${fmt(t1)}${pickup(s)?`<span class="hint">（歌い出し ${fmt(s.start)}）</span>`:''}</td><td>${(t1-t0).toFixed(1)}s</td>`;tr.onclick=()=>play(au,s.start);$('tb').querySelector('tbody').appendChild(tr)});
+D.sections.forEach(s=>{const[t0,t1]=secT(s);const tr=document.createElement('tr');tr.innerHTML=`<td>${s.index}</td><td>${s.label}</td><td>${s.bar0}–${s.bar1}（${s.bar1-s.bar0} 小節）</td><td>${fmt(t0)}–${fmt(t1)}${pickup(s)?`<span class="hint">（歌い出し ${fmt(s.start)}）</span>`:''}</td><td>${(t1-t0).toFixed(1)}s</td>`;tr.onclick=()=>play(au,secPlay(s,t0));$('tb').querySelector('tbody').appendChild(tr)});
 function drawWave(cv,peaks,dur,marks){let r=devicePixelRatio||1;if(cv.clientWidth*r>30000)r=30000/cv.clientWidth;cv.width=cv.clientWidth*r;cv.height=(cv.clientHeight||90)*r;const c=cv.getContext('2d');c.clearRect(0,0,cv.width,cv.height);c.fillStyle=getComputedStyle(document.body).color;c.globalAlpha=.55;const n=peaks.length,W=cv.width;if(n>=W){for(let x=0;x<W;x++){let m=0;for(let i=Math.floor(x*n/W),e=Math.floor((x+1)*n/W);i<e;i++)if(peaks[i]>m)m=peaks[i];const h=m*cv.height*.9;c.fillRect(x,(cv.height-h)/2,1,h)}}else{const w=W/n;peaks.forEach((p,i)=>{const h=p*cv.height*.9;c.fillRect(i*w,(cv.height-h)/2,Math.max(w,1),h)})}c.globalAlpha=.25;(marks||[]).forEach(t=>c.fillRect(cv.width*t/dur,0,r,cv.height))}
 const cv=$('cv');
 const draw=()=>drawWave(cv,D.peaks,T,D.bars.filter(b=>b.bar%barStep()==0).map(b=>b.start));
