@@ -105,10 +105,9 @@ details.card{margin-top:16px}details summary{cursor:pointer}
 </div>
 <section class="card" id="tune" aria-label="つなぎ目の微調整"></section>
 </div>
-<details class="card" id="adv"><summary><b>詳細設定</b> <span class="hint">（楽器を消す・探索・前後の無音・クロスフェード。変えるとつなぎ目はすべて「まだ」に戻る）</span></summary>
+<details class="card" id="adv"><summary><b>詳細設定</b> <span class="hint">（楽器を消す・前後の無音・クロスフェード。変えるとつなぎ目はすべて「まだ」に戻る）</span></summary>
 <div style="margin-top:10px"><b>楽器を消す</b> <span class="hint">（その小節の間だけ。語尾を残してソロを抜くときなど）</span><div id="mu"></div><button id="addmu">＋ 追加</button></div>
 <div class="row" style="margin-top:12px">
-<label title="組を決めていないつなぎ目の探し方の設定。下書きと版は、各つなぎ目の 1 位の組どおりに切る"><input type="checkbox" id="search"> つなぎ位置を前後 1 小節から探す</label>
 <label><input type="checkbox" id="trim"> 前後の無音を削る</label>
 <label>クロスフェード <input type="number" id="xfade" min="0" step="1"> ms</label></div>
 </details>
@@ -150,10 +149,13 @@ function cutTimes(rr){return parseRanges(remStr(rr)).map(([a,b])=>[a<=0?0:pos(a)
 function keptSegs(){const out=[];let t=0;cutTimes(actualRemove(EDIT.remove,TR)).forEach(([a,b])=>{if(a>t+0.02)out.push([t,a]);t=Math.max(t,b)});if(T>t+0.02)out.push([t,T]);return out}
 
 // ---------- 状態 ----------
-const EDIT={remove:[...(D.edit.remove||[])],mute:[...(D.edit.mute||[])],search:D.edit.search!==false,trim:D.edit.trim!==false,xfade_ms:D.edit.xfade_ms??20};
+const EDIT={remove:[...(D.edit.remove||[])],mute:[...(D.edit.mute||[])],search:D.edit.search,trim:D.edit.trim!==false,xfade_ms:D.edit.xfade_ms??20};
 const TR=JSON.parse(JSON.stringify(D.trials||{}));  // 鍵 → 試した組（気に入った順）
 const SEEN={};  // 鍵 → 画面が最後に受けた履歴の added の最大（api/trials の seen）
-const noteSeen=k=>{SEEN[k]=Math.max(0,...(TR[k]||[]).map(t=>t.added||0))};
+const maxAdded=l=>Math.max(0,...(l||[]).map(t=>t.added||0));
+const noteSeen=(k,l=TR[k])=>{SEEN[k]=Math.max(SEEN[k]||0,maxAdded(l))};
+// サーバーにだけある組のうち、画面が最後に受けたより後に足された組（save_trials と同じ規則。それ以前の組は画面が × で消したもの）
+const newer=(k,l)=>(l||[]).filter(u=>(u.added||0)>(SEEN[k]||0)&&!(TR[k]||[]).some(v=>same(v,u.from,u.to)));
 Object.keys(TR).forEach(noteSeen);
 const CUR={};  // 鍵 → 微調整中の組 {from,to}
 let SEL=sessionStorage.getItem('beatcut-join-sel:'+D.base)||null;
@@ -181,8 +183,8 @@ return`${s0?s0.index+' '+s0.label:'bar '+a} → ${s1?s1.index+' '+s1.label:'bar 
 
 // ---------- 編集の保存と、つなぎ目の履歴の保存 ----------
 function putTrials(k){saveQueue.put(trURL(k),trBody(k),j=>{if(!j||!j.trials)return;
-// サーバーにだけある組（画面がまだ知らない、後から足された組）を末尾に足す
-const add=j.trials.filter(t=>!(TR[k]||[]).some(u=>same(u,t.from,t.to)));if(add.length){TR[k]=[...(TR[k]||[]),...add];noteSeen(k);saveQueue.known(trURL(k),trBody(k));changed()}})}
+// 画面がまだ知らない、後から足された組を末尾に足す
+const add=newer(k,j.trials);if(add.length){TR[k]=[...(TR[k]||[]),...add];noteSeen(k,j.trials);saveQueue.known(trURL(k),trBody(k));changed()}})}
 function setTrials(k,list){TR[k]=list;noteSeen(k);saveQueue.known(trURL(k),trBody(k))}
 function editChanged(){saveQueue.put(editURL,editBody());const old=KEYS;KEYS=interiorKeys(EDIT.remove);
 KEYS.filter(k=>!old.includes(k)&&!(TR[k]&&TR[k].length)).forEach(suggest);
@@ -278,12 +280,12 @@ const s=el('div','side'),v=el('div','val'),inp=el('input');inp.type='number';inp
 inp.onchange=()=>{const x=+inp.value;if(Number.isFinite(x)){c[f]=Math.round(x*1e6)/1e6;renderTune()}};
 const lab=el('span',null,`bar ${num(c[f])}`);lab.title=fmt(pos(c[f]));v.append(el('b',null,title),lab);
 const bs=el('div','btns');STEPS.forEach(([t,d])=>{const b=el('button',null,t);b.onclick=()=>{c[f]=Math.round((c[f]+d/BPB)*1e6)/1e6;renderTune()};bs.append(b)});
-const z=el('button',null,'小節の頭');z.title='いちばん近い小節の頭へ';z.onclick=()=>{c[f]=Math.round(c[f]);renderTune()};bs.append(z);
+const z=el('button',null,'小節の頭');const edge=+k.split('-')[f==='from'?0:1];z.title=`おおまかな範囲の境（bar ${num(edge)}）へ戻す`;z.onclick=()=>{c[f]=edge;renderTune()};bs.append(z);
 const r=el('div','row');r.append('値',inp,el('span','hint',`（小節。${fmt(pos(c[f]))}）`));s.append(v,bs,r,el('span','hint',note));sides.append(s)});
 box.append(sides);
 const go=el('div','row'),gb=el('button','pri big',BUSY?'作っています…':'▶ この組で作って聴く');gb.disabled=BUSY;gb.onclick=()=>listen(k,c.from,c.to);
 go.append(gb,el('span','hint','下書き全体をこの組でつなぎ、つなぎ目の 4 秒前から鳴らす（数秒）。聴いた組は下の履歴に入る'));box.append(go);
-const lm=el('div','hint');lm.id='lmsg';box.append(lm);
+const lm=el('div','hint',BUSY?'作っています…':'');lm.id='lmsg';box.append(lm);
 const lp=el('div');lp.id='lplay';lp.hidden=!LP.url||LP.key!==k;const pb=el('button',null,la.paused?'▶ もう一度':'❚❚ 停止');pb.id='lpb';pb.onclick=()=>{if(la.paused){stopPlay();la.currentTime=0;la.play()}else la.pause()};
 const bar=el('div','lbar'),lj=el('div','lj'),lh=el('div','lh');lh.id='lh';lj.id='lj';bar.append(lj,lh);bar.onclick=e=>{const r=bar.getBoundingClientRect();if(la.duration){stopPlay();la.currentTime=la.duration*(e.clientX-r.left)/r.width;la.play()}};
 const lt=el('span','hint pair');lt.id='lt';lp.append(pb,el('span','pair',LP.pair||''),bar,lt);box.append(lp);if(LP.warn&&LP.key===k)lm.innerHTML='',lm.append(el('span','warn','⚠ '+LP.warn));
@@ -318,11 +320,13 @@ if(!(0<f&&f<t&&t<LAST)){showErr(lm(),`組 ${num(f)} → ${num(t)} はつなげ�
 stopAll();BUSY=true;renderTune();lm().textContent='作っています…';const url=trURL(k);
 try{
 // 編集と履歴の未送信分を送り切ってから、この鍵の履歴を送り済みとみなす（試聴が足した組と、古い保存が入れ違わない）
-await saveQueue.drain();const snap=JSON.stringify(TR[k]||[]);await saveQueue.claim(url,trBody(k));
+await saveQueue.drain();await saveQueue.claim(url,trBody(k));
 let r,j;try{r=await fetch(D.base+'api/listen',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:k,from:f,to:t})});j=await r.json().catch(()=>({}))}catch(e){throw new Error('サーバーに繋がりません')}
 if(!r.ok||j.error)throw new Error(j.error||'HTTP '+r.status);
-// 待っている間に画面で並べ替え・メモを変えていたら、その並びに新しい組だけ足して保存する
-if(JSON.stringify(TR[k]||[])===snap)setTrials(k,j.trials);else{const add=j.trials.filter(u=>!(TR[k]||[]).some(v=>same(v,u.from,u.to)));TR[k]=[...(TR[k]||[]),...add];noteSeen(k);putTrials(k)}
+// 画面の並び（待っている間の並べ替え・メモ・×を含む。claim で捨てた未送信分もここにある）に、試聴が足した新しい組だけを足す。
+// サーバーの並びと違えば保存し直す
+TR[k]=[...(TR[k]||[]),...newer(k,j.trials)];noteSeen(k,j.trials);
+if(JSON.stringify(TR[k])===JSON.stringify(j.trials))saveQueue.known(url,trBody(k));else{saveQueue.release(url);putTrials(k)}
 addMade(madeSig(actualRemove(EDIT.remove,{...TR,[k]:[{from:f,to:t}]}),k));
 Object.assign(LP,{url:D.base+j.url,key:k,offset:j.offset,pair:`${num(f)} → ${num(t)}`,warn:(j.warnings||[]).join('、')});
 BUSY=false;changed();la.src=LP.url;la.volume=+$('vol').value;la.currentTime=0;la.play().catch(()=>{})}
@@ -376,8 +380,8 @@ const x=el('button',null,'×');x.onclick=()=>{row.remove();muteChanged()};row._v
 row.append(S,'bar',A,'〜',B,x);$('mu').append(row)}
 EDIT.mute.forEach(m=>{const[n,rg]=m.split(':');const[a,b]=(rg||'').split('-');addMu(n,a,b)});
 $('addmu').onclick=()=>addMu('guitar','','');
-$('search').checked=EDIT.search;$('trim').checked=EDIT.trim;$('xfade').value=EDIT.xfade_ms;
-$('search').onchange=()=>{EDIT.search=$('search').checked;editChanged()};$('trim').onchange=()=>{EDIT.trim=$('trim').checked;editChanged()};
+$('trim').checked=EDIT.trim;$('xfade').value=EDIT.xfade_ms;
+$('trim').onchange=()=>{EDIT.trim=$('trim').checked;editChanged()};
 $('xfade').onchange=()=>{const v=+$('xfade').value;if(Number.isFinite(v)&&v>=0){EDIT.xfade_ms=v;editChanged()}};
 
 // ---------- 描画 ----------
