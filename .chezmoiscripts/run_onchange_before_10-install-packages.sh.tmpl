@@ -48,12 +48,17 @@ FORMULAE=(
 	sqlite
 	# パッケージ / バージョンマネージャ
 	aqua
+	# aqua で入れる sheldon の配布バイナリ（aarch64-apple-darwin）が Homebrew の openssl@4 を動的リンクする
+	# （/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib）。無いと sheldon が起動せず compinit が走らない
+	openssl@4
 	# aqua 補助: .pkg/.dmg 形式パッケージ(aws-cli 等)の展開に必要
 	unar
 	# メディア
 	ffmpeg
-	# DVD-Video の作成: dvd-video が ffmpeg で作った MPEG-2 を VIDEO_TS にまとめる（ISO 化と書き込みは標準の hdiutil）
+	# DVD-Video の作成: dvd-video が ffmpeg で作った MPEG-2 を dvdauthor で VIDEO_TS にまとめ、
+	# cdrtools の mkisofs -dvd-video で家庭用プレーヤーが読める並びの ISO にする（書き込みは標準の hdiutil）
 	dvdauthor
+	cdrtools
 	# CD の取り込み: spindle-agent（aqua。Apple Silicon のみ配布）が呼ぶ cd-paranoia と flac
 	libcdio-paranoia
 	flac
@@ -158,8 +163,10 @@ PORTS=(
 	unar
 	# メディア
 	ffmpeg
-	# DVD-Video の作成: dvd-video が ffmpeg で作った MPEG-2 を VIDEO_TS にまとめる（ISO 化と書き込みは標準の hdiutil）
+	# DVD-Video の作成: dvd-video が ffmpeg で作った MPEG-2 を dvdauthor で VIDEO_TS にまとめ、
+	# cdrtools の mkisofs -dvd-video で家庭用プレーヤーが読める並びの ISO にする（書き込みは標準の hdiutil）
 	dvdauthor
+	cdrtools
 	# SD カードのアーカイブ: sd-archive のセクタイメージ化 / organize-media の撮影日取得
 	ddrescue
 	exiftool
@@ -260,11 +267,18 @@ DNF_PACKAGES=(
 	file
 )
 
+# ブラウザ起動: mo / gh などは xdg-open を探してブラウザを開く。SSH 先ではデスクトップ環境が
+# 無いので xdg-open は $BROWSER (= portfwd-open) を呼び、手元 PC のブラウザが開く。無いと
+# 何も言わずに開かない。推奨パッケージは X11 ツール一式なので入れない (別行にしているのはそのため)。
+BROWSER_OPENER_PACKAGES=(xdg-utils)
+
 if command -v apt-get >/dev/null 2>&1; then
 	sudo apt-get update
 	sudo apt-get install -y "${APT_PACKAGES[@]}"
+	sudo apt-get install -y --no-install-recommends "${BROWSER_OPENER_PACKAGES[@]}"
 elif command -v dnf >/dev/null 2>&1; then
 	sudo dnf install -y "${DNF_PACKAGES[@]}"
+	sudo dnf install -y --setopt=install_weak_deps=False "${BROWSER_OPENER_PACKAGES[@]}"
 fi
 
 # 作業場所はユーザごとの一時ディレクトリ。/tmp の固定名は、別ユーザが残したファイルがあると

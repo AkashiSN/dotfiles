@@ -20,10 +20,10 @@
 | dji_workflow（DJI 取り込み → Immich） | [dji-cheatsheet.md](dji-cheatsheet.md) | `dot_local/bin/dji_workflow.py` |
 | pdf-booklet（小判型の冊子の試し刷り用・入稿用 PDF） | [pdf-booklet-cheatsheet.md](pdf-booklet-cheatsheet.md) | `dot_local/bin/pdf-booklet.py` / `private_dot_claude/skills/canva-booklet/SKILL.md` |
 | sd-archive（SD カードのイメージ化 → 撮影日別整理） | [sd-archive-cheatsheet.md](sd-archive-cheatsheet.md) | `dot_local/bin/sd-archive` / `organize-media` / `dot_local/libexec/sd-archive/block-automount.swift` |
-| dvd-video（動画 → DVD-Video の ISO → DVD-R） | [dvd-cheatsheet.md](dvd-cheatsheet.md) | `dot_local/bin/dvd-video` / `.chezmoiscripts/run_onchange_before_10-install-packages.sh.tmpl`（dvdauthor） |
+| dvd-video（動画 → DVD-Video の ISO → DVD-R） | [dvd-cheatsheet.md](dvd-cheatsheet.md) | `dot_local/bin/dvd-video` / `dot_local/libexec/dvd-video/check-iso.py` / `.chezmoiscripts/run_onchange_before_10-install-packages.sh.tmpl`（dvdauthor / cdrtools） |
 | immich-export（Immich → 外付けディスク） | [immich-export-cheatsheet.md](immich-export-cheatsheet.md) | `dot_local/bin/immich-export` |
 | immich-api（Immich を API で操作。Claude 用 Skill 付き） | [immich-api-cheatsheet.md](immich-api-cheatsheet.md) | `dot_local/bin/immich-api` / `dot_local/libexec/immich-api/` / `private_dot_claude/skills/immich/SKILL.md` |
-| song-sections（曲の構成解析 → セクションを削除してつなぐ / 映像の切り替え点） | [song-sections-cheatsheet.md](song-sections-cheatsheet.md) | `dot_local/bin/song-sections` / `dot_local/libexec/song-sections/page.html` / `private_dot_claude/skills/song-sections/SKILL.md` |
+| beatcut（曲のプロジェクト: 構成解析 → セクションを削除してつなぐ / 拍と音ハメのマーカーを Resolve へ） | [beatcut-cheatsheet.md](beatcut-cheatsheet.md) | `dot_local/bin/beatcut` / `dot_local/libexec/beatcut/**` / `private_dot_claude/skills/beatcut/SKILL.md` |
 | agmsg（エージェント間メッセージ） | [agmsg-cheatsheet.md](agmsg-cheatsheet.md) | `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl`（herdr ペインでの codex↔claude 相互レビュー） / `dot_local/bin/executable_codex-monitor.sh` |
 | コード知識グラフ（CodeGraph / graphify） | [knowledge-graph-cheatsheet.md](knowledge-graph-cheatsheet.md) | `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl` / `private_dot_claude/modify_settings.json.tmpl` / `modify_CLAUDE.md` |
 | Claude Code の設定（plugin / compact 対策 / statusLine / worktree / スキル） | [claude-code-cheatsheet.md](claude-code-cheatsheet.md) | `private_dot_claude/modify_settings.json.tmpl` / `private_dot_claude/hooks/statusline.sh` / `compact-recovery.sh` / `userpromptsubmit-compact-*.sh` / `worktree-enter-reminder.sh` / `private_dot_claude/skills/{compact-prep,git-commit,gh-pr-create}/SKILL.md` |

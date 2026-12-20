@@ -228,7 +228,7 @@ printf '{"tool_input":{"command":"git worktree add -b foo x"},"cwd":"/tmp/wt-tes
 | `git-commit` | 変更からコミットメッセージを作ってコミットし、確認のうえ push する（`/git-commit`）。デフォルトブランチ上ならブランチを切る |
 | `canva-booklet` | Canva で 1 ページずつ作った小冊子を 1 つのデザインに結合し、Canva の画面から「トリムマークと塗り足し」付きで書き出してもらった PDF を `pdf-booklet.py` で単ページ・試し刷り用・入稿用の PDF にまとめて変換する（`/canva-booklet <フォルダ名> [左綴じ|右綴じ] [単ページ] [試し刷り] [入稿]`）。選択肢（綴じ方向・作る PDF・色・フラット化の有無など）は AskUserQuestion で聞く。[pdf-booklet チートシート](pdf-booklet-cheatsheet.md) |
 | `immich` | 自分の Immich を `immich-api` で操作する（アルバム・重複・スタック・撮影日時・Takeout の修復）。`private_dot_claude/skills/immich/SKILL.md`（`~/.claude/skills/immich/` へ展開）。[immich-api チートシート](immich-api-cheatsheet.md) |
-| `song-sections` | 曲の構成（Aメロ / サビ …）を `song-sections analyze` で解析して確認用 HTML を見せ、指定したセクションを `song-sections cut` で削除してつなぐ（`/song-sections <曲> [消したいセクション]`）。Claude は音を聴けないので、ユーザに聴いてもらいながら、聴いた感想ごとの直し方（言葉の切れ目で止める、`--mute` で語尾の小節の楽器を抜く など）で詰める。[song-sections チートシート](song-sections-cheatsheet.md) |
+| `beatcut` | 曲ごとのプロジェクト（`<曲名>.beatcut/`）を `beatcut 曲` で開いて構成（Aメロ / サビ …）を `beatcut analyze` で確かめ、指定したセクションを `beatcut cut` で削除してつなぐ。映像の切り替え点（拍のマーカー + 手で選んだ音ハメのマーカー）を版ごとに Resolve へ打つ（`/beatcut <曲> [消したいセクション]`）。Claude は音を聴けないので、ユーザに聴いてもらいながら、聴いた感想ごとの直し方（言葉の切れ目で止める、`--mute` で語尾の小節の楽器を抜く など）で詰める。[beatcut チートシート](beatcut-cheatsheet.md) |
 | `gh-pr-create` | draft の PR を作る。同じブランチの OPEN な PR があれば説明を更新する（`/gh-pr-create [base]`）。base の省略時はリポジトリの規約、なければデフォルトブランチ |
 
 `git-commit` / `gh-pr-create` はどのリポジトリでも使えるよう、書き方を固定していない。対象リポジトリの
