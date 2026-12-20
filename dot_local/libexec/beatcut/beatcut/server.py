@@ -42,6 +42,10 @@ PAGE = Path(__file__).resolve().parent.parent / "page.html"
 START = Path(__file__).resolve().parent.parent / "start.html"
 # タブのアイコン（アプリのアイコンと同じ波形）。どの画面も /favicon.svg を指す
 FAVICON = Path(__file__).resolve().parent.parent / "favicon.svg"
+# つなぐ画面（骨組みは join.html）と、画面で共有する JavaScript（common.js。自動保存・エラー表示・波形）
+JOIN = Path(__file__).resolve().parent.parent / "join.html"
+COMMON = Path(__file__).resolve().parent.parent / "common.js"
+JOIN_TAB = "__join__"  # project.json の last_tab に入れる、つなぐ画面の印（タブのキーとは重ならない）
 AUDIO_TYPES = {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}
 API_VERSION = 1  # アプリ（app/main.swift の probe）も同じ値を見る
 
@@ -106,7 +110,9 @@ if(D.analysis.status==='queued'||D.analysis.status==='running'){
 
 
 def tab_url(base: str, key: str) -> str:
-    """プロジェクトの下（base は /p/<id>/）のタブの URL."""
+    """プロジェクトの下（base は /p/<id>/）のタブの URL。JOIN_TAB ならつなぐ画面."""
+    if key == JOIN_TAB:
+        return base + "join/"
     return base + ("o/" if not key else f"v/{quote(key)}/")
 
 
@@ -116,8 +122,8 @@ def _fill(template: str, title: str, data: dict) -> str:
         "__DATA__", json.dumps(data, ensure_ascii=False).replace("<", "\\u003c"))
 
 
-def _render(payload: dict) -> str:
-    return _fill(PAGE.read_text(encoding="utf-8"), payload["name"], payload)
+def _render(payload: dict, template: Path = PAGE) -> str:
+    return _fill(template.read_text(encoding="utf-8"), payload["name"], payload)
 
 
 def _gone_page(msg: str) -> str:
@@ -179,8 +185,8 @@ class App:
         return not key or key in self.project.snapshot().get("cuts", {})
 
     def opens(self, key: str) -> bool:
-        """タブを開けるか（保存した版は、記録があってファイルも残っているとき）."""
-        return self.has(key) and self.file(key).is_file()
+        """タブを開けるか（つなぐ画面はいつでも。保存した版は、記録があってファイルも残っているとき）."""
+        return key == JOIN_TAB or self.has(key) and self.file(key).is_file()
 
     def file(self, key: str) -> Path:
         return self.project.song if not key else self.project.root / self.project.snapshot()["cuts"][key]["file"]
@@ -841,6 +847,8 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
             try:
                 if path == "/":
                     self._html(200, START.read_text(encoding="utf-8"))
+                elif path == "/common.js":
+                    self._send(200, COMMON.read_bytes(), "application/javascript; charset=utf-8")
                 elif path == "/favicon.svg":
                     self._send(200, FAVICON.read_bytes(), "image/svg+xml")
                 elif path == "/api/status":
@@ -900,10 +908,25 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                     self._text(404, f"開けません: {e}")
                     return
                 self._file(f, "audio/flac")
+            elif m := re.fullmatch(r"/join(/|/index\.html)?", path):
+                self._get_join(pid, app, m.group(1))
             elif t := self._tab(path):
                 self._get_tab(pid, app, *t)
             else:
                 self._text(404, "not found")
+
+        def _get_join(self, pid, app: App, sub):
+            if sub is None:  # 画面の中の相対パスが解決できるよう、/ で終わる形へ
+                self._redirect(301, self.path.split("?")[0] + "/")
+                return
+            st = hub.analysis_state(pid)
+            if st["status"] != "ready":  # タブと同じ、解析の状態の画面
+                name = app.project.root.name
+                self._html(200, _fill(STATUS_PAGE, name, dict(id=pid, name=name, analysis=st)))
+                return
+            page = _render(dict(app.join_payload(), name=app.project.song.stem), JOIN)
+            app.project.update(lambda s: s.__setitem__("last_tab", JOIN_TAB))
+            self._html(200, page)
 
         def _get_tab(self, pid, app: App, key, sub):
             if not app.has(key):

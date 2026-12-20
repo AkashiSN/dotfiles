@@ -1,0 +1,26 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<title>__TITLE__ をつなぐ</title>
+<style>
+:root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#ededed;--mut:#9a9a9a;--line:#2c2c2c;--acc:#fb923c;--card:#1f1f1f}}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"Hiragino Sans",sans-serif}
+main{max-width:1200px;margin:0 auto;padding:28px 24px 60px}
+a{color:var(--acc)}
+.ptop{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin:0 0 6px}.ptop b{font-size:17px}.mut{color:var(--mut);font-size:12px}
+#saveSt{margin-left:auto}#saveSt.err,.err{color:#dc2626}
+.modes{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:0 0 14px}
+.mode{padding:6px 14px;border:1px solid var(--line);border-bottom:none;border-radius:8px 8px 0 0;font-size:13px;color:var(--mut);text-decoration:none}
+.mode:hover{color:var(--fg)}.mode.on{color:var(--fg);background:var(--card);font-weight:600}
+</style>
+<main>
+<div class="ptop"><a href="/" class="mut" title="最近のプロジェクトの一覧">← プロジェクト一覧へ</a><b id="pname">__TITLE__</b><span class="mut" id="saveSt">変更は自動で保存</span></div>
+<nav class="modes"><span class="mode on">つなぐ</span><a class="mode" href="../o/">マーカー</a></nav>
+<div id="app"></div>
+</main>
+<script src="/common.js"></script>
+<script>
+const D=__DATA__;
+</script>
+</html>

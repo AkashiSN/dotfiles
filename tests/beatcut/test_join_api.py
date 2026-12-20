@@ -1,4 +1,7 @@
 import json
+import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -7,7 +10,8 @@ import soundfile as sf
 
 import fixture
 from beatcut.project import Project
-from beatcut.server import App
+from beatcut.registry import Registry
+from beatcut.server import App, Hub, make_server
 
 EDIT = {"remove": ["8-12"], "mute": [], "search": True, "trim": True, "xfade_ms": 20.0}
 
@@ -199,3 +203,40 @@ def test_http_routes(app):
         assert post(s, b + "api/restore", {"key": Path(v["path"]).stem})["edit"]["remove"] == ["8-12"]
     finally:
         stop(s)
+
+
+def test_last_tab_url_points_to_join_screen(app):
+    app.project.update(lambda s: s.__setitem__("last_tab", "__join__"))
+    assert app.last_tab_url().endswith("/join/")
+    app.project.update(lambda s: s.__setitem__("last_tab", ""))
+    assert app.last_tab_url().endswith("/o/")
+
+
+def test_join_screen_and_common_js_are_served(tmp_path):
+    hub = Hub(Registry())
+    srv = make_server(0, hub)
+    base = hub.open(fixture.make_project(tmp_path, seconds=60.0), "").removesuffix("o/")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        with urllib.request.urlopen(root + base + "join/") as r:
+            page = r.read().decode()
+            assert r.status == 200 and "<title>" in page and "common.js" in page
+        with urllib.request.urlopen(root + "/common.js") as r:
+            assert r.status == 200 and "javascript" in r.headers["Content-Type"]
+            assert "saveQueue" in r.read().decode()
+        pid = base.split("/")[2]
+        assert hub.app(pid).project.snapshot()["last_tab"] == "__join__"
+        with urllib.request.urlopen(root + base + "o/") as r:  # タブを開けばそのキーへ戻る
+            r.read()
+        assert hub.app(pid).project.snapshot()["last_tab"] == ""
+        with urllib.request.urlopen(root + base) as r:
+            assert r.url.endswith("/o/")
+        hub.app(pid).project.update(lambda s: s.__setitem__("last_tab", "__join__"))
+        with urllib.request.urlopen(root + base) as r:
+            assert r.url.endswith("/join/")
+        with urllib.request.urlopen(root + base + "join") as r:
+            assert r.url.endswith("/join/")
+    finally:
+        srv.shutdown()
+        srv.server_close()
