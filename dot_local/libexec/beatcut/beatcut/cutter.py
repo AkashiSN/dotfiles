@@ -624,10 +624,12 @@ def place_by_hash(src: Path, d: Path, stem: str):
 # --------------------------------------------------------------------------------------
 # 切った版は解析し直さず、元の曲の解析（拍・小節の頭・音ハメの候補・セクション）を切った版の時刻へ移す。
 # 元の曲のどこを使っているかは、保存したときに project.json の cuts に残す。
-def save_cut(project: Project, wav: Path, settings: dict, keep, head_cut: float, joins: list) -> tuple[Path, bool]:
+def save_cut(project: Project, wav: Path, settings: dict, keep, head_cut: float, joins: list, *,
+             label: str | None = None, pairs: list[dict] | None = None) -> tuple[Path, bool]:
     """つないだ音 wav を cuts/<設定の名前>_<中身のハッシュ>.wav に置き、元の曲との対応を project.json に残す.
 
     keep は元の曲で残した区間（秒）の並びで、切った版ではこの順に続き、頭の無音 head_cut 秒が削られている。
+    label は版の名前、pairs はつなぎ目の鍵ごとに選んだ組（[{"key","from","to"}]）で、None なら記録に足さない。
     同じ中身のファイルが既にあれば書かない。（置いたパス, 書いたか）を返す。
     """
     stem = default_name(project.song.stem, settings["remove"], settings.get("mute") or [], settings.get("search", True),
@@ -639,6 +641,10 @@ def save_cut(project: Project, wav: Path, settings: dict, keep, head_cut: float,
                 xfade_ms=float(settings.get("xfade_ms", 20.0)),
                 keep=[[float(a), float(b)] for a, b in keep], head_cut=float(head_cut),
                 joins=[{k: float(j[k]) for k in ("t_out", "bar_from", "bar_to", "t_from", "t_to")} for j in joins])
+    if label is not None:
+        info["label"] = label
+    if pairs is not None:
+        info["pairs"] = pairs
     project.update(lambda s: s.setdefault("cuts", {}).__setitem__(dst.stem, info))
     return dst, written
 

@@ -21,6 +21,18 @@ def _save(p, tmp_path, remove, name="cut.wav"):
     return save_cut(p, wav, _settings(remove), keep, c.head_cut, joins)
 
 
+def test_save_cut_records_label_and_pairs(tmp_path):
+    p = fixture.make_project(tmp_path)
+    c = Cutter(p)
+    out, joins, keep = c.render(["8-12"])
+    wav = tmp_path / "cut.wav"
+    c.write(out, wav)
+    pairs = [{"key": "8-12", "from": 8, "to": 12}]
+    dst, _ = save_cut(p, wav, _settings(["8-12"]), keep, c.head_cut, joins, label="映像用", pairs=pairs)
+    info = p.snapshot()["cuts"][dst.stem]
+    assert info["label"] == "映像用" and info["pairs"] == pairs
+
+
 def test_render_is_reproducible_from_project_files(tmp_path):
     p = fixture.make_project(tmp_path)
     a, _, _ = Cutter(p).render(["8-12"])
