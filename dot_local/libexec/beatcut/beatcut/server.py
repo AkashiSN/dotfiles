@@ -262,10 +262,9 @@ class App:
         st = self.marker_state(key)
         summary = self.summary()
         view = summary.pop("view").get(key, {})
+        summary.pop("edit"), summary.pop("previews")  # 切る設定と試聴はつなぐ画面の payload が持つ
         p.update(key=key, name=key or self.project.song.stem, src="audio", base=self.base, project=summary,
                  markers=dict(st.to_dict(), state_hash=state_hash(self.data(key), st)), view=view)
-        if not key:
-            p.update(edit=summary["edit"], previews=summary["previews"])
         return p
 
     # 自動保存の順番 ----------------------------------------------------------------------
