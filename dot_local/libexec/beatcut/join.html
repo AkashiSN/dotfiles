@@ -156,7 +156,7 @@ const maxAdded=l=>Math.max(0,...(l||[]).map(t=>t.added||0));
 const noteSeen=(k,l=TR[k])=>{SEEN[k]=Math.max(SEEN[k]||0,maxAdded(l))};
 // サーバーにだけある組のうち、画面が最後に受けたより後に足された組（save_trials と同じ規則。それ以前の組は画面が × で消したもの）
 const newer=(k,l)=>(l||[]).filter(u=>(u.added||0)>(SEEN[k]||0)&&!(TR[k]||[]).some(v=>same(v,u.from,u.to)));
-Object.keys(TR).forEach(noteSeen);
+Object.keys(TR).forEach(k=>noteSeen(k));
 const CUR={};  // 鍵 → 微調整中の組 {from,to}
 let SEL=sessionStorage.getItem('beatcut-join-sel:'+D.base)||null;
 let KEYS=interiorKeys(EDIT.remove);
