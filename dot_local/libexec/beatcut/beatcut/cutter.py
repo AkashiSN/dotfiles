@@ -1,4 +1,4 @@
-"""削除範囲を指定して曲をつなぐ（Cutter）と、切った版の保存・元の曲の解析の移し替え.
+"""削除範囲を指定して曲をつなぐ（Cutter）と、書き出した曲の保存・元の曲の解析の移し替え.
 
 Cutter はプロジェクトの中のファイル（曲・凍結した解析・分離音・特徴量・つなぎ目の決定）だけを読むので、
 プロジェクトを別の場所・別の Mac へ運んでも、同じ設定なら同じ音を作る。
@@ -16,7 +16,7 @@ from .project import Project, ProjectError, file_sha1, project_lock, write_json_
 # --------------------------------------------------------------------------------------
 # 24bit の書き出し
 # --------------------------------------------------------------------------------------
-# 版の音（previews/ の FLAC と cuts/ の WAV）は、ここで一度だけ 24bit の整数に丸めてから書く。libsndfile に
+# 書き出す音（previews/ の FLAC と cuts/ の WAV）は、ここで一度だけ 24bit の整数に丸めてから書く。libsndfile に
 # 浮動小数のまま渡すと FLAC と WAV で丸め方が違い、同じ音でも経路によってバイト列（と名前のハッシュ）が変わる。
 PCM24_SCALE = 2 ** 23
 
@@ -540,7 +540,7 @@ class Cutter:
                 out[:, :fi] *= np.linspace(0, 1, fi)
                 out[:, out.shape[1] - fo:] *= np.linspace(1, 0, fo)
         self.trimmed = (round(head_cut, 3), round(tail_cut, 3))
-        self.head_cut = head_cut  # 丸めない値（切った版と元の曲の時刻の対応に使う）
+        self.head_cut = head_cut  # 丸めない値（書き出した曲と元の曲の時刻の対応に使う）
 
         # つなぎ目の前後 0.5 秒で、隣り合うサンプルの差がいちばん大きい所を、元の曲の同じ音の所と比べる。
         # 元の曲より大きく、しかも曲の中で普通に出てくる差（打撃音の立ち上がりなど）も超えていれば、
@@ -620,16 +620,16 @@ def place_by_hash(src: Path, d: Path, stem: str):
     raise ValueError(f"{dst} が別の中身で既にあります")
 
 # --------------------------------------------------------------------------------------
-# 切った版（cuts/ に保存したファイル）と、その拍・音ハメ
+# 書き出した曲（cuts/ に保存したファイル）と、その拍・音ハメ
 # --------------------------------------------------------------------------------------
-# 切った版は解析し直さず、元の曲の解析（拍・小節の頭・音ハメの候補・セクション）を切った版の時刻へ移す。
+# 書き出した曲は解析し直さず、元の曲の解析（拍・小節の頭・音ハメの候補・セクション）を書き出した曲の時刻へ移す。
 # 元の曲のどこを使っているかは、保存したときに project.json の cuts に残す。
 def save_cut(project: Project, wav: Path, settings: dict, keep, head_cut: float, joins: list, *,
              label: str | None = None, pairs: list[dict] | None = None) -> tuple[Path, bool]:
     """つないだ音 wav を cuts/<設定の名前>_<中身のハッシュ>.wav に置き、元の曲との対応を project.json に残す.
 
-    keep は元の曲で残した区間（秒）の並びで、切った版ではこの順に続き、頭の無音 head_cut 秒が削られている。
-    label は版の名前、pairs はつなぎ目の鍵ごとに選んだ組（[{"key","from","to"}]）で、None なら記録に足さない。
+    keep は元の曲で残した区間（秒）の並びで、書き出した曲ではこの順に続き、頭の無音 head_cut 秒が削られている。
+    label は書き出した曲の名前、pairs はつなぎ目の鍵ごとに選んだ組（[{"key","from","to"}]）で、None なら記録に足さない。
     同じ中身のファイルが既にあれば書かない。（置いたパス, 書いたか）を返す。
     """
     stem = default_name(project.song.stem, settings["remove"], settings.get("mute") or [], settings.get("search", True),
@@ -663,20 +663,20 @@ def _bar_at(downbeats, t):
 
 
 def time_map(project: Project, key: str):
-    """切った版 cuts/<key> について（保存情報, 残した区間, 切った版の長さ, 区間の検索, 時刻の写し）を返す.
+    """書き出した曲 cuts/<key> について（保存情報, 残した区間, 書き出した曲の長さ, 区間の検索, 時刻の写し）を返す.
 
-    残した区間は (元の曲での頭, 終わり, 切った版でのその頭の時刻)。seg_of(t) は元の曲の t を含む区間の
-    (頭, 切った版でのその頭の時刻) で、削った所か切った版の外なら None。m(t) は t を切った版の秒へ写す（同じ条件で None）。
+    残した区間は (元の曲での頭, 終わり, 書き出した曲でのその頭の時刻)。seg_of(t) は元の曲の t を含む区間の
+    (頭, 書き出した曲でのその頭の時刻) で、削った所か書き出した曲の外なら None。m(t) は t を書き出した曲の秒へ写す（同じ条件で None）。
     """
     import soundfile as sf
 
     try:
         info = project.state["cuts"][key]
     except KeyError:
-        raise ProjectError(f"{key} はこのプロジェクトに保存した版ではありません") from None
+        raise ProjectError(f"{key} はこのプロジェクトに書き出した曲ではありません") from None
     f = project.root / info["file"]
     if not f.is_file():
-        raise ProjectError(f"保存した版 {key} のファイルがありません: {info['file']}")
+        raise ProjectError(f"書き出した曲 {key} のファイルがありません: {info['file']}")
     dur = sf.info(str(f)).duration
     segs, o = [], -info["head_cut"]
     for a, b in info["keep"]:
@@ -697,9 +697,9 @@ def time_map(project: Project, key: str):
 
 
 def cut_data(project: Project, key: str) -> dict:
-    """元の曲の解析を、切った版 cuts/<key> の時刻へ移す（曲の解析と同じ形に cut_from を足したもの）.
+    """元の曲の解析を、書き出した曲 cuts/<key> の時刻へ移す（曲の解析と同じ形に cut_from を足したもの）.
 
-    小節番号は切った版の頭から数え直す。cut_from には、つなぎ目（切った版の秒）と、元の曲の全体マップ用の
+    小節番号は書き出した曲の頭から数え直す。cut_from には、つなぎ目（書き出した曲の秒）と、元の曲の全体マップ用の
     orig（長さ・セクション・波形・削った所）と、つなぎ目ごとのラベル用の cut_joins を入れる。
     """
     import numpy as np
@@ -717,7 +717,7 @@ def cut_data(project: Project, key: str) -> dict:
             # 立ち上がりが残した区間の頭より前なら（つなぎ目の直後の拍）、そこは前の区間の音なので頭に寄せる
             att.append(round(max(s[1] + max(at, s[0]) - s[0], 0.0), 4))
     hits = [dict(h, t=u) for h in src["hits"] if (u := m(h["t"])) is not None]
-    db, dbi = [], []  # 切った版の小節の頭と、元の曲の小節番号
+    db, dbi = [], []  # 書き出した曲の小節の頭と、元の曲の小節番号
     for i, t in enumerate(src["downbeats"]):
         u = m(t)
         if u is not None and (not db or u > db[-1] + 0.05):

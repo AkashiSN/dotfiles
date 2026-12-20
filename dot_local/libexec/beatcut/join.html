@@ -1,6 +1,6 @@
 <!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<title>__TITLE__ をつなぐ</title>
+<title>__TITLE__ をカット</title>
 <style>
 :root{--bg:#fbfaf7;--fg:#1d1d1f;--mut:#6e6e73;--line:#e3e1dc;--acc:#c2410c;--card:#fff;--cut:rgba(220,38,38,.16);--mute:rgba(37,99,235,.2);--warn:#b45309;--ok:#15803d;--todo:#ea580c;--top:#f0fdf4;--selbg:#fff7ed}
 @media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#ededed;--mut:#9a9a9a;--line:#2c2c2c;--acc:#fb923c;--card:#1f1f1f;--cut:rgba(248,113,113,.2);--mute:rgba(96,165,250,.25);--warn:#fbbf24;--top:#12301d;--selbg:#2a1a0e}}
@@ -44,7 +44,11 @@ canvas{display:block;width:100%;height:80px}
 .bars span{position:absolute;transform:translateX(-50%)}
 .head{position:absolute;top:0;bottom:0;width:2px;background:var(--acc);pointer-events:none}
 .ov{position:absolute;top:0;bottom:0;pointer-events:none}
-.ov.cut{background:var(--cut)}.ov.mute{background:var(--mute)}.ov.sel{background:rgba(127,127,127,.25)}
+.ov.cut{background:var(--cut)}.ov.mute{background:var(--mute)}.ov.sel{background:rgba(127,127,127,.25)}.ov.sel.keep{background:rgba(22,163,74,.25)}
+.ov.cut .cx{display:none;position:absolute;top:4px;right:4px;pointer-events:auto;width:22px;height:22px;padding:0;border-radius:11px;font-size:13px;line-height:18px;z-index:3}
+.ov.cut.hot .cx{display:block}
+.ov.tune{border:2px dashed var(--acc);box-sizing:border-box;z-index:1}
+#jnew{margin-top:10px}#jnew .side{margin-top:6px}
 .dot{position:absolute;top:-12px;transform:translateX(-50%);width:24px;height:24px;border-radius:12px;border:2px solid var(--card);color:#fff;font-size:12px;font-weight:700;padding:0;z-index:2;line-height:20px}
 .dot.ok,.jrow .n.ok{background:var(--ok)}.dot.todo,.jrow .n.todo{background:var(--todo)}
 .dot.sel{box-shadow:0 0 0 2px var(--acc)}
@@ -53,6 +57,7 @@ canvas{display:block;width:100%;height:80px}
 #tune{flex:999 1 640px;min-width:0;border:2px solid var(--acc);display:flex;flex-direction:column;gap:14px}
 .jrow{display:flex;align-items:center;gap:10px;text-align:left;padding:8px 12px;border-radius:10px;width:100%;margin-top:6px}
 .jrow.sel{border:2px solid var(--acc);background:var(--selbg)}
+.jrow.edge{border:1px dashed var(--line);color:var(--mut);box-sizing:border-box}.jrow .n.edge{background:var(--mut)}
 .jrow .n{width:24px;height:24px;border-radius:12px;color:#fff;font-size:12px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;flex:none}
 .jrow .t{flex:1;display:flex;flex-direction:column;min-width:0}.jrow b,.pair{font-variant-numeric:tabular-nums}
 .ver{display:flex;flex-direction:column;gap:2px;padding:8px 0;border-bottom:1px solid var(--line);min-width:0}.ver:last-child{border-bottom:none}
@@ -79,33 +84,33 @@ details.card{margin-top:16px}details summary{cursor:pointer}
 </style>
 <main>
 <div class="ptop"><a href="/" class="mut" title="最近のプロジェクトの一覧">← プロジェクト一覧へ</a><b id="pname">__TITLE__</b><span class="mut" id="saveSt">変更は自動で保存</span></div>
-<nav class="modes"><span class="mode on">つなぐ</span><a class="mode" href="../o/">マーカー</a><span class="sp"></span>
-<span class="draft" id="draft"></span><button class="out" id="saveVer" title="下書きのとおり曲全体をつないで cuts/ に保存する">版に保存…</button></nav>
+<nav class="modes"><span class="mode on">カット</span><a class="mode" href="../o/">マーカー</a><span class="sp"></span>
+<span class="draft" id="draft"></span><button class="out" id="saveVer" title="下書きのとおり曲全体をつないで cuts/ に保存する">曲を書き出す…</button></nav>
 <div class="hint" id="verMsg" style="text-align:right;margin:-8px 0 8px"></div>
-<div class="ctl"><button class="dark big" id="ppSkip">▶ 飛ばして再生</button><button class="big" id="ppOrig">元の曲で再生</button>
+<div class="ctl"><button class="dark big" id="ppSkip">▶ カットして再生</button><button class="big" id="ppOrig">元の曲で再生</button>
 <span id="now" class="pair">0:00.0 / bar 0</span>
-<span class="hint">構成と音程を確かめる用。つなぎ目は仮の切り替えで、すぐ鳴る。帯をクリックで 残す / 飛ばす</span>
+<span class="hint">構成と音程を確かめる用。つなぎ目は仮の切り替えで、すぐ鳴る。帯をクリックで 残す / カット</span>
 <span style="margin-left:auto">表示</span><button id="zout" title="縮小">−</button><button id="zin" title="拡大">＋</button><button id="zfit">全体</button><span class="hint" id="zl">×1</span>
 <label>音量 <input type="range" id="vol" min="0" max="1" step="0.01" value="0.8" style="vertical-align:middle;width:100px"></label></div>
 <section class="card" aria-label="全体">
 <div id="scroller"><div id="wrap">
 <div class="wv"><canvas id="cv"></canvas><div id="ovs"></div><div id="dots"></div></div>
 <div class="bars" id="bars"></div>
-<div class="lname">セクション（allin1 の推定。クリックで残す / 飛ばす、▶ で再生）</div><div class="band" id="sec"></div>
-<div class="lname">4 小節ごとのフレーズ（同じ文字 = 似たメロディと和音。クリックで残す / 飛ばす）</div><div class="band" id="phr"></div>
+<div class="lname">セクション（allin1 の推定。クリックで残す / カット、▶ で再生）</div><div class="band" id="sec"></div>
+<div class="lname">4 小節ごとのフレーズ（同じ文字 = 似たメロディと和音。クリックで残す / カット）</div><div class="band" id="phr"></div>
 <div class="lname">歌の量（分離した歌の音量）</div><div class="band" id="vox"></div>
 <div class="head" id="head"></div>
 </div></div>
-<div style="display:flex;justify-content:space-between;gap:12px" class="hint"><span id="hover">波形: クリックでそこから再生、ドラッグで飛ばす範囲を足す（小節単位。option で半小節）</span><span>斜線の赤 = 飛ばす所。● = つなぎ目（緑 = 1 位の組で作ってある、オレンジ = まだ）</span><span>⌘ / ctrl + スクロールで拡大縮小</span></div>
+<div style="display:flex;justify-content:space-between;gap:12px" class="hint"><span id="hover">波形: クリックでそこから再生、ドラッグでカット範囲を足す、shift + ドラッグで残す側へ戻す（小節単位。option で半小節）</span><span>斜線の赤 = カット範囲（乗せると出る × で丸ごと残す）。点線の枠 = 選んだカット範囲の入力中の位置。● = カット範囲の番号（緑 = 1 位のカット位置で作ってある、オレンジ = まだ）</span><span>⌘ / ctrl + スクロールで拡大縮小</span></div>
 </section>
 <div class="cols">
 <div class="lcol">
-<section class="card" aria-label="つなぎ目の一覧"><b>つなぎ目</b><div id="jlist"></div></section>
-<section class="card" aria-label="保存した版"><b>保存した版</b><div id="vlist"></div></section>
+<section class="card" aria-label="カット範囲の一覧"><b>カット範囲</b><div id="jlist"></div><div id="jnew"></div></section>
+<section class="card" aria-label="書き出した曲"><b>書き出した曲</b><div id="vlist"></div></section>
 </div>
-<section class="card" id="tune" aria-label="つなぎ目の微調整"></section>
+<section class="card" id="tune" aria-label="カット範囲の微調整"></section>
 </div>
-<details class="card" id="adv"><summary><b>詳細設定</b> <span class="hint">（楽器を消す・前後の無音・クロスフェード。変えるとつなぎ目はすべて「まだ」に戻る）</span></summary>
+<details class="card" id="adv"><summary><b>詳細設定</b> <span class="hint">（楽器を消す・前後の無音・クロスフェード。変えるとカット範囲はすべて「まだ」に戻る）</span></summary>
 <div style="margin-top:10px"><b>楽器を消す</b> <span class="hint">（その小節の間だけ。語尾を残してソロを抜くときなど）</span><div id="mu"></div><button id="addmu">＋ 追加</button></div>
 <div class="row" style="margin-top:12px">
 <label><input type="checkbox" id="trim"> 前後の無音を削る</label>
@@ -150,7 +155,7 @@ function keptSegs(){const out=[];let t=0;cutTimes(actualRemove(EDIT.remove,TR)).
 
 // ---------- 状態 ----------
 const EDIT={remove:[...(D.edit.remove||[])],mute:[...(D.edit.mute||[])],search:D.edit.search,trim:D.edit.trim!==false,xfade_ms:D.edit.xfade_ms??20};
-const TR=JSON.parse(JSON.stringify(D.trials||{}));  // 鍵 → 試した組（気に入った順）
+const TR=JSON.parse(JSON.stringify(D.trials||{}));  // 鍵 → 試したカット位置（気に入った順）
 const SEEN={};  // 鍵 → 画面が最後に受けた履歴の added の最大（api/trials の seen）
 const maxAdded=l=>Math.max(0,...(l||[]).map(t=>t.added||0));
 const noteSeen=(k,l=TR[k])=>{SEEN[k]=Math.max(SEEN[k]||0,maxAdded(l))};
@@ -193,17 +198,17 @@ if(!KEYS.includes(SEL)){const nw=KEYS.find(k=>!old.includes(k));SEL=nw||KEYS[0]|
 async function suggest(k){if(SUGG.has(k))return;SUGG.add(k);renderJoins();
 try{await saveQueue.drain();const r=await fetch(D.base+'api/suggest',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:k})});
 const j=await r.json().catch(()=>({}));if(!r.ok||j.error)throw new Error(j.error||'HTTP '+r.status);
-if(!(TR[k]&&TR[k].length))setTrials(k,j.trials);changed()}catch(e){SUGG.delete(k);renderJoins();showErr($('verMsg'),`つなぎ目 ${k} の自動の組を探せませんでした: ${e.message}`)}}
+if(!(TR[k]&&TR[k].length))setTrials(k,j.trials);changed()}catch(e){SUGG.delete(k);renderJoins();showErr($('verMsg'),`カット範囲 ${k} の自動のカット位置を探せませんでした: ${e.message}`)}}
 // 範囲・1 位の組が変わったら、全体と一覧と微調整を描き直し、再生中なら今の位置から予約し直す
 function changed(){renderAll();if(PL.mode==='skip')reschedule()}
 
 // ---------- 全体（波形・帯・つなぎ目の丸） ----------
 const TOG=[];
 function block(el,t0,t1,txt,col,bars,play){const d=document.createElement('div');d.style.left=pct(t0);d.style.width=`calc(${pct(t1-t0)} - 2px)`;d.style.background=col;d.title=`${txt} (${fmt(t0)}–${fmt(t1)})`;
-if(bars){const pl=document.createElement('span');pl.className='pl';pl.textContent='▶';pl.title='ここから再生（飛ばす所なら元の曲で）';pl.onclick=e=>{e.stopPropagation();play()};d.append(pl,txt);d.title+=`・bar ${bars[0]}–${bars[1]}。クリックで残す / 飛ばすを切り替え`;d.onclick=()=>toggle(bars[0],bars[1]);TOG.push({d,b0:bars[0],b1:bars[1]})}
+if(bars){const pl=document.createElement('span');pl.className='pl';pl.textContent='▶';pl.title='ここから再生（カット範囲なら元の曲で）';pl.onclick=e=>{e.stopPropagation();play()};d.append(pl,txt);d.title+=`・bar ${bars[0]}–${bars[1]}。クリックで残す / カットを切り替え`;d.onclick=()=>toggle(bars[0],bars[1]);TOG.push({d,b0:bars[0],b1:bars[1]})}
 else{d.textContent=txt;d.onclick=play}el.appendChild(d)}
 const secT=s=>{if(!(s.bar1>s.bar0))return[s.start,s.end];const last=s.index===D.sections.length-1;return[s.index===0?0:pos(s.bar0),last?Math.max(pos(s.bar1),s.end):pos(s.bar1)]};
-// 帯の ▶: 飛ばす所なら元の曲で、残す所なら飛ばして再生で、その位置から
+// 帯の ▶: カット範囲なら元の曲で、残す所ならカットして再生で、その位置から
 const playAt=t=>{const skipped=cutTimes(actualRemove(EDIT.remove,TR)).some(([a,b])=>a<=t+1e-3&&t<b-1e-3);startPlay(skipped?'orig':'skip',t)};
 D.sections.forEach(s=>{const[t0,t1]=secT(s);block($('sec'),t0,t1,`${s.index} ${s.label}`,COL[s.label]||'#e5e7eb',s.bar1>s.bar0?[s.bar0,s.bar1]:null,()=>playAt(t0))});
 const gi={};
@@ -221,51 +226,100 @@ barLabels();draw();addEventListener('resize',draw);
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change',draw);
 // 帯のクリック: その範囲が全部飛ばす所なら残し、そうでなければ飛ばす所に足す（page.html の toggle と同じ規則）
 function setRanges(m){EDIT.remove=m.map(([x,y])=>rkey(x,y));editChanged()}
-function toggle(a,b){let iv=parseRanges(EDIT.remove);if(iv.some(([x,y])=>x<=a&&b<=y)){const out=[];iv.forEach(([x,y])=>{if(y<=a||x>=b)out.push([x,y]);else{if(x<a)out.push([x,a]);if(y>b)out.push([b,y])}});iv=out}else iv.push([a,b]);
+// 飛ばす範囲の並びから a〜b を削った並び（はみ出す範囲は残りの部分だけにする）
+const without=(iv,a,b)=>{const out=[];iv.forEach(([x,y])=>{if(y<=a||x>=b)out.push([x,y]);else{if(x<a)out.push([x,a]);if(y>b)out.push([b,y])}});return out};
+function toggle(a,b){let iv=parseRanges(EDIT.remove);if(iv.some(([x,y])=>x<=a&&b<=y))iv=without(iv,a,b);else iv.push([a,b]);
 setRanges(parseRanges(remStr(iv)))}
-// 波形: クリックでそこから再生、ドラッグで飛ばす範囲を足す（小節単位。option を押しながらで半小節単位）
+// 波形: クリックでそこから再生、ドラッグで飛ばす範囲を足す、shift を押しながらのドラッグで残す側へ戻す（小節単位。option を押しながらで半小節単位）
 let drag=null;
-cv.addEventListener('mousedown',e=>{const r=cv.getBoundingClientRect();drag={x:e.clientX,t:T*(e.clientX-r.left)/r.width,half:e.altKey}});
+cv.addEventListener('mousedown',e=>{const r=cv.getBoundingClientRect();drag={x:e.clientX,t:T*(e.clientX-r.left)/r.width,half:e.altKey,keep:e.shiftKey}});
 addEventListener('mousemove',e=>{if(!drag||Math.abs(e.clientX-drag.x)<6)return;const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;let s=$('selov');
-if(!s){s=document.createElement('div');s.id='selov';s.className='ov sel';$('ovs').appendChild(s)}const h=drag.half||e.altKey,a=pos(barAt(Math.min(t,drag.t),h)),b=pos(barAt(Math.max(t,drag.t),h));s.style.left=pct(a);s.style.width=pct(b-a)});
+if(!s){s=document.createElement('div');s.id='selov';s.className='ov sel';$('ovs').appendChild(s)}s.classList.toggle('keep',drag.keep||e.shiftKey);
+const h=drag.half||e.altKey,a=pos(barAt(Math.min(t,drag.t),h)),b=pos(barAt(Math.max(t,drag.t),h));s.style.left=pct(a);s.style.width=pct(b-a)});
 addEventListener('mouseup',e=>{if(!drag)return;const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;const s=$('selov');if(s)s.remove();
-if(Math.abs(e.clientX-drag.x)<6)playAt(drag.t);else{const h=drag.half||e.altKey,a=barAt(Math.min(t,drag.t),h),b=barAt(Math.max(t,drag.t),h);if(b>a)setRanges(parseRanges([...EDIT.remove,rkey(a,b)]))}drag=null});
+if(Math.abs(e.clientX-drag.x)<6)playAt(drag.t);else{const h=drag.half||e.altKey,a=barAt(Math.min(t,drag.t),h),b=barAt(Math.max(t,drag.t),h);
+if(b>a)setRanges(drag.keep||e.shiftKey?without(parseRanges(EDIT.remove),a,b):parseRanges([...EDIT.remove,rkey(a,b)]))}drag=null});
 cv.addEventListener('mousemove',e=>{const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;$('hover').textContent=`カーソル ${fmt(t)} ・ bar ${barExact(t).toFixed(2)}`});
+// カーソルの下の飛ばす範囲に × を出す（× の上へ動かしても消えないよう、波形の枠全体で見る）
+const wv=cv.parentElement;
+wv.addEventListener('mousemove',e=>{const r=cv.getBoundingClientRect();const t=T*(e.clientX-r.left)/r.width;
+$('ovs').querySelectorAll('.ov.cut').forEach(d=>d.classList.toggle('hot',!drag&&d._t0<=t&&t<=d._t1))});
+wv.addEventListener('mouseleave',()=>$('ovs').querySelectorAll('.ov.cut.hot').forEach(d=>d.classList.remove('hot')));
 function renderOverview(){const iv=parseRanges(EDIT.remove);TOG.forEach(t=>{const full=iv.some(([x,y])=>x<=t.b0&&t.b1<=y);t.d.classList.toggle('off',full);t.d.classList.toggle('part',!full&&iv.some(([x,y])=>x<t.b1&&y>t.b0))});
 const el=$('ovs');el.querySelectorAll('.ov:not(.sel)').forEach(d=>d.remove());
-cutTimes(actualRemove(EDIT.remove,TR)).forEach(([a,b])=>{const d=document.createElement('div');d.className='ov cut';d.style.left=pct(a);d.style.width=pct(b-a);d.title=`飛ばす ${fmt(a)}–${fmt(b)}`;el.appendChild(d)});
+// 飛ばす範囲ごとに、実際に切る所を描き、× でその範囲を丸ごと残す側へ戻せるようにする
+parseRanges(EDIT.remove).forEach(([x,y])=>{const[a,b]=cutTimes(actualRemove([rkey(x,y)],TR))[0];const d=document.createElement('div');d.className='ov cut';d.style.left=pct(a);d.style.width=pct(b-a);d.title=`カット ${fmt(a)}–${fmt(b)}`;d._t0=a;d._t1=b;
+const x0=document.createElement('button');x0.className='cx';x0.textContent='×';x0.title=`カットをやめる（bar ${num(x)}–${num(y)} を残す）`;x0.setAttribute('aria-label',x0.title);
+x0.onclick=()=>setRanges(parseRanges(EDIT.remove).filter(([p,q])=>!(p===x&&q===y)));d.append(x0);el.appendChild(d)});
 EDIT.mute.forEach(m=>{const[n,rg]=m.split(':');const[a,b]=(rg||'').split('-').map(Number);if(!(b>a))return;const d=document.createElement('div');d.className='ov mute';d.style.left=pct(pos(a));d.style.width=pct(pos(b)-pos(a));d.title=n+' を消す';el.appendChild(d)});
-const dots=$('dots');dots.innerHTML='';KEYS.forEach((k,i)=>{const p=topOf(k),b=document.createElement('button');b.className='dot '+(isMade(k)?'ok':'todo')+(k===SEL?' sel':'');b.style.left=pct(pos(p.from));b.textContent=i+1;
-b.title=`つなぎ目 ${i+1}：${names(k)}（${num(p.from)} → ${num(p.to)}。${isMade(k)?'1 位の組で作ってある':'まだ作っていない'}）`;b.setAttribute('aria-label',`つなぎ目 ${i+1}`);b.onclick=()=>select(k);dots.appendChild(b)})}
+const dots=$('dots');dots.innerHTML='';KEYS.forEach(k=>{const i=noOf(k)-1,p=topOf(k),b=document.createElement('button');b.className='dot '+(isMade(k)?'ok':'todo')+(k===SEL?' sel':'');b.style.left=pct(pos(p.from));b.textContent=i+1;
+b.title=`カット ${i+1}：${names(k)}（${num(p.from)} → ${num(p.to)}。${isMade(k)?'1 位のカット位置で作ってある':'まだ作っていない'}）`;b.setAttribute('aria-label',`カット ${i+1}`);b.onclick=()=>select(k);dots.appendChild(b)});
+drawTuneOv()}
+// 点線の枠: 新規作成の入力中ならその値、そうでなければ選んだつなぎ目の微調整中の組。数値欄と同じ値をいつも示す
+function drawTuneOv(){const c=NEW||(SEL&&KEYS.includes(SEL)?curOf(SEL):null);let d=$('tuneov');
+if(!c||!(c.to>c.from)){if(d)d.remove();return}
+if(!d){d=document.createElement('div');d.id='tuneov';d.className='ov tune'}if(!d.parentNode)$('ovs').append(d);
+const a=pos(c.from),b=pos(c.to);d.style.left=pct(a);d.style.width=pct(b-a);d.title=`${NEW?'追加するカット範囲':'微調整中のカット位置'} bar ${num(c.from)} → ${num(c.to)}（${fmt(a)}–${fmt(b)}）`}
 function renderDraft(){const kept=keptSegs().reduce((s,[a,b])=>s+b-a,0);$('draft').textContent=`下書き（自動で保存）· ${mmss(kept)}（元 ${mmss(T)}）`}
 
 // ---------- つなぎ目の一覧 ----------
 function select(k){SEL=k;sessionStorage.setItem('beatcut-join-sel:'+D.base,k||'');renderJoins();renderOverview();renderTune()}
-function renderJoins(){const el=$('jlist');el.innerHTML='';if(!KEYS.length){const p=document.createElement('div');p.className='hint';p.textContent='まだありません。上の帯をクリックして飛ばすセクションを選ぶと、つなぎ目ができる';el.append(p);return}
-KEYS.forEach((k,i)=>{const p=topOf(k),n=(TR[k]||[]).length,b=document.createElement('button');b.className='jrow'+(k===SEL?' sel':'');b.onclick=()=>select(k);
-const d=document.createElement('span');d.className='n '+(isMade(k)?'ok':'todo');d.textContent=i+1;const t=document.createElement('span');t.className='t';
-const bb=document.createElement('b');bb.textContent=`${num(p.from)} → ${num(p.to)}`;const s=document.createElement('span');s.className='hint';
-s.textContent=`${names(k)} · `+(n?`試した ${n} 組`:SUGG.has(k)?'自動の組を探しています…':'まだ組がない');t.append(bb,s);b.append(d,t);el.append(b)})}
+// カット範囲の並び（曲の頭・終わりの範囲も含む）と、その番号（一覧・波形の ●・微調整の見出しで同じ番号を使う）
+const cutList=()=>parseRanges(EDIT.remove).map(([a,b])=>({a,b,k:rkey(a,b),joint:isJoint(a,b)}));
+const noOf=k=>cutList().findIndex(c=>c.k===k)+1;
+function renderJoins(){const el=$('jlist');el.innerHTML='';const cl=cutList();if(!cl.length){const p=document.createElement('div');p.className='hint';p.textContent='まだありません。上の帯をクリックしてカットするセクションを選ぶか、「＋ カット範囲を数値で追加」で小節を入れる';el.append(p);return}
+cl.forEach(({a,b:e,k,joint},i)=>{const d=document.createElement('span');d.textContent=i+1;const t=document.createElement('span');t.className='t';
+const bb=document.createElement('b');const s=document.createElement('span');s.className='hint';t.append(bb,s);
+// 曲の頭・終わりの範囲は前後をつながないので、微調整はなく、選べない行にする
+if(!joint){const r=document.createElement('div');r.className='jrow edge';d.className='n edge';bb.textContent=`${num(a)} → ${num(e)}`;
+s.textContent=(a<=0?'曲の頭をカット':'曲の終わりをカット')+' · つなぎ目がないので微調整はない';r.append(d,t);el.append(r);return}
+const p=topOf(k),n=(TR[k]||[]).length,b=document.createElement('button');b.className='jrow'+(k===SEL?' sel':'');b.onclick=()=>select(k);
+d.className='n '+(isMade(k)?'ok':'todo');bb.textContent=`${num(p.from)} → ${num(p.to)}`;
+s.textContent=`${names(k)} · `+(n?`試した ${n} 位置`:SUGG.has(k)?'自動のカット位置を探しています…':'まだカット位置がない');b.append(d,t);el.append(b)})}
 
-// ---------- 保存した版 ----------
+// ---------- 飛ばす範囲を数値で追加（飛ばし始めと飛ばし終わりを小節の数値で入れる。その範囲のつなぎ目ができる） ----------
+// 一覧の描き直しで入力中の欄が消えないよう、一覧とは別の #jnew に、開く・閉じるときだけ描く
+let NEW=null;  // 入力中の {from,to}（数として読めない欄は NaN）。閉じているときは null
+function renderNew(){const box=$('jnew');box.innerHTML='';
+if(!NEW){const b=el('button',null,'＋ カット範囲を数値で追加');b.title='カット開始とカット終了を小節の数値で入れて、その間をカットする';
+b.onclick=()=>{NEW={from:NaN,to:NaN};renderNew();drawTuneOv();box.querySelector('input').focus()};box.append(b);return}
+box.append(el('b',null,'カット範囲を追加'));
+[['from','カット開始（ここまで残す）'],['to','カット終了（ここから残す）']].forEach(([f,title])=>{const r=el('div','row side'),inp=el('input'),lab=el('span','hint pair');
+inp.type='number';inp.step='any';inp.min='0';inp.max=String(LAST);inp.style.width='96px';inp.setAttribute('aria-label',title+'（小節）');if(Number.isFinite(NEW[f]))inp.value=num(NEW[f]);
+const show=()=>{lab.textContent=Number.isFinite(NEW[f])?`bar ${num(NEW[f])}（${fmt(pos(NEW[f]))}）`:''};
+inp.oninput=()=>{NEW[f]=inp.value===''?NaN:Math.round(+inp.value*1e6)/1e6;show();drawTuneOv()};show();
+inp.onkeydown=e=>{if(e.key==='Enter')add.click();else if(e.key==='Escape')cancel.click()};
+r.append(el('span',null,title),inp,lab);box.append(r)});
+const msg=el('div','hint'),acts=el('div','row'),add=el('button','pri','追加'),cancel=el('button',null,'やめる');
+add.onclick=()=>{const f=NEW.from,t=NEW.to;
+if(!(Number.isFinite(f)&&Number.isFinite(t)&&0<f&&f<t&&t<LAST)){showErr(msg,`小節 0〜${LAST} の内側で、カット開始がカット終了より前になるように入れる`);return}
+// 接する・重なる範囲は 1 つにまとまって別のつなぎ目になるので受けない
+const hit=parseRanges(EDIT.remove).find(([x,y])=>x<=t&&f<=y);
+if(hit){showErr(msg,`カット範囲 bar ${num(hit[0])}–${num(hit[1])} と重なるか接しています（その範囲を × で残す側へ戻すか、離れた所を入れる）`);return}
+const k=rkey(f,t);TR[k]=[{from:f,to:t,memo:'手入力',auto:false,added:0},...(TR[k]||[]).filter(u=>!same(u,f,t))];noteSeen(k);putTrials(k);
+CUR[k]={from:f,to:t};NEW=null;renderNew();setRanges(parseRanges([...EDIT.remove,k]));select(k)};
+cancel.onclick=()=>{NEW=null;renderNew();drawTuneOv()};
+acts.append(add,cancel);box.append(acts,msg)}
+
+// ---------- 書き出した曲 ----------
 const VERS=[...(D.versions||[])];
-function renderVersions(){const el=$('vlist');el.innerHTML='';if(!VERS.length){el.innerHTML='<div class="hint">まだありません（見出しの「版に保存…」で残す）</div>';return}
+function renderVersions(){const el=$('vlist');el.innerHTML='';if(!VERS.length){el.innerHTML='<div class="hint">まだありません（見出しの「曲を書き出す…」で残す）</div>';return}
 VERS.forEach(v=>{const d=document.createElement('div');d.className='ver';const n=document.createElement('span');n.className='vn';n.textContent=`${v.label||v.key}`+(v.duration?` ${mmss(v.duration)}`:'');
-const m=document.createElement('span');m.className='hint';m.textContent=v.pairs&&v.pairs.length?v.pairs.map(p=>`${num(p.from)} → ${num(p.to)}`).join(' · '):`飛ばす ${(v.remove||[]).join(', ')||'なし'}`;
-const acts=document.createElement('span');acts.className='acts';const r=document.createElement('button');r.textContent='下書きに戻す';r.title='この版の飛ばす所・楽器を消す・各つなぎ目の組を下書きに入れる（版の組は履歴の 1 位になる）';r.onclick=()=>restore(v,r);
+const m=document.createElement('span');m.className='hint';m.textContent=v.pairs&&v.pairs.length?v.pairs.map(p=>`${num(p.from)} → ${num(p.to)}`).join(' · '):`カット ${(v.remove||[]).join(', ')||'なし'}`;
+const acts=document.createElement('span');acts.className='acts';const r=document.createElement('button');r.textContent='下書きに戻す';r.title='この曲のカット範囲・楽器を消す・各カット位置を下書きに入れる（書き出しに使ったカット位置は履歴の 1 位になる）';r.onclick=()=>restore(v,r);
 const a=document.createElement('a');a.href=D.base+'v/'+encodeURIComponent(v.key)+'/';a.textContent='マーカーを打つ →';acts.append(r,a);d.append(n,m,acts);el.append(d)})}
-async function restore(v,btn){if(!confirm(`「${v.label||v.key}」の設定を下書きに入れます（今の飛ばす所と詳細設定は置き換わる。試した組の履歴は残る）`))return;btn.disabled=true;
+async function restore(v,btn){if(!confirm(`「${v.label||v.key}」の設定を下書きに入れます（今のカット範囲と詳細設定は置き換わる。試したカット位置の履歴は残る）`))return;btn.disabled=true;
 try{await saveQueue.drain();const r=await fetch(D.base+'api/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:v.key})});const j=await r.json().catch(()=>({}));
 if(!r.ok||j.error)throw new Error(j.error||'HTTP '+r.status);stopAll();location.reload()}catch(e){btn.disabled=false;showErr($('verMsg'),'下書きに戻せませんでした: '+e.message)}}
-$('saveVer').onclick=async()=>{const label=prompt('版の名前（空ならファイル名のまま）','');if(label===null)return;const b=$('saveVer');b.disabled=true;$('verMsg').textContent='下書きのとおり曲全体をつないで保存しています…';
+$('saveVer').onclick=async()=>{const label=prompt('書き出す曲の名前（空ならファイル名のまま）','');if(label===null)return;const b=$('saveVer');b.disabled=true;$('verMsg').textContent='下書きのとおり曲全体をつないで保存しています…';
 try{await saveQueue.drain();const r=await fetch(D.base+'api/version',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label})});const j=await r.json().catch(()=>({}));
 if(!r.ok||j.error)throw new Error(j.error||'HTTP '+r.status);const key=decodeURIComponent(j.tab.replace(/\/$/,'').split('/').pop());
-// サーバーが版に保存した組と、自動の組を足した各つなぎ目の履歴を画面にも反映してから、版の行を作る
+// サーバーが書き出しに使った組と、自動の組を足した各つなぎ目の履歴を画面にも反映してから、書き出した曲の行を作る
 Object.entries(j.trials||{}).forEach(([k,l])=>{const add=newer(k,l);if(add.length){TR[k]=[...(TR[k]||[]),...add];noteSeen(k,l);saveQueue.known(trURL(k),trBody(k))}});changed();
 const kept=keptSegs().reduce((s,[a,b])=>s+b-a,0),pairs=j.pairs||KEYS.map(k=>({key:k,...topOf(k)})),old=VERS.findIndex(v=>v.key===key);
 const v={key,label:label||key,duration:kept,pairs,remove:remStr(actualRemove(EDIT.remove,TR))};if(old>=0)VERS[old]=v;else VERS.push(v);renderVersions();
 const m=$('verMsg');m.textContent=(j.written?'保存しました: ':'同じ中身のファイルがあるので書き出しませんでした: ')+j.path+' ';const a=document.createElement('a');a.href=j.tab;a.textContent='マーカーを打つ →';m.append(a)}
-catch(e){showErr($('verMsg'),'版に保存できませんでした: '+e.message)}b.disabled=false};
+catch(e){showErr($('verMsg'),'曲を書き出せませんでした: '+e.message)}b.disabled=false};
 
 // ---------- 微調整（選んだつなぎ目） ----------
 const el=(tag,cls,txt)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e};
@@ -279,31 +333,33 @@ $('tune').addEventListener('compositionstart',()=>{COMPOSING=true});
 $('tune').addEventListener('compositionend',()=>{COMPOSING=false;setTimeout(()=>{if(TUNE_DIRTY&&!COMPOSING)renderTune()},0)});
 function renderTune(){if(COMPOSING){TUNE_DIRTY=true;return}TUNE_DIRTY=false;
 const ae=document.activeElement,keep=ae&&ae.matches&&ae.matches('#tune .memo input')?{p:ae.dataset.pair,s:ae.selectionStart,e:ae.selectionEnd,d:ae.selectionDirection}:null;
-renderTuneBody();
+renderTuneBody();drawTuneOv();
 if(keep){const n=[...document.querySelectorAll('#tune .memo input')].find(i=>i.dataset.pair===keep.p);
 if(n){n.focus();try{n.setSelectionRange(keep.s,keep.e,keep.d)}catch(e){}}}}
 function renderTuneBody(){const box=$('tune');box.innerHTML='';const k=SEL;
-if(!k){box.append(el('b',null,'つなぎ目の微調整'),el('div','hint','つなぎ目がまだありません。上の帯をクリックして飛ばすセクションを選ぶ'));return}
-const i=KEYS.indexOf(k),c=curOf(k);
-const h=el('div');h.style.cssText='display:flex;align-items:baseline;gap:12px;flex-wrap:wrap';const hb=el('b',null,`つなぎ目 ${i+1}：${names(k)}`);hb.style.fontSize='16px';h.append(hb,el('span','hint',`おおまかな範囲 bar ${k.replace('-','–')}`));box.append(h);
+if(!k){box.append(el('b',null,'カット範囲の微調整'),el('div','hint','微調整できるカット範囲がまだありません。上の帯をクリックしてカットするセクションを選ぶ'));return}
+const i=noOf(k)-1,c=curOf(k);
+const h=el('div');h.style.cssText='display:flex;align-items:baseline;gap:12px;flex-wrap:wrap';const hb=el('b',null,`カット ${i+1}：${names(k)}`);hb.style.fontSize='16px';h.append(hb,el('span','hint',`おおまかな範囲 bar ${k.replace('-','–')}`));box.append(h);
 const sides=el('div','sides');
-[['from','前側の終わり','ここまで残す。歌は声の切れ目で先に止める'],['to','後ろ側の始まり',`ここから残す。½ 拍 = 8 分音符 1 つ（${num(0.5/BPB)} 小節）`]].forEach(([f,title,note])=>{
+[['from','カット開始','ここまで残す。歌は声の切れ目で先に止める'],['to','カット終了',`ここから残す。½ 拍 = 8 分音符 1 つ（${num(0.5/BPB)} 小節）`]].forEach(([f,title,note])=>{
 const s=el('div','side'),v=el('div','val'),inp=el('input');inp.type='number';inp.step='any';inp.value=num(c[f]);inp.style.width='96px';inp.setAttribute('aria-label',title+'（小節）');
-inp.onchange=()=>{const x=+inp.value;if(Number.isFinite(x)){c[f]=Math.round(x*1e6)/1e6;renderTune()}};
-const lab=el('span',null,`bar ${num(c[f])}`);lab.title=fmt(pos(c[f]));v.append(el('b',null,title),lab);
+// 打つたびに、見出しの bar・秒・波形の点線の枠を同じ値にする（欄を描き直すと入力中の焦点が外れるので、確定したときだけ全体を描き直す）
+inp.oninput=()=>{const x=+inp.value;if(inp.value===''||!Number.isFinite(x))return;c[f]=Math.round(x*1e6)/1e6;lab.textContent=`bar ${num(c[f])}`;lab.title=fmt(pos(c[f]));tm.textContent=`（小節。${fmt(pos(c[f]))}）`;drawTuneOv()};
+inp.onchange=()=>renderTune();
+const lab=el('span',null,`bar ${num(c[f])}`);lab.title=fmt(pos(c[f]));v.append(el('b',null,title),lab);const tm=el('span','hint',`（小節。${fmt(pos(c[f]))}）`);
 const bs=el('div','btns');STEPS.forEach(([t,d])=>{const b=el('button',null,t);b.onclick=()=>{c[f]=Math.round((c[f]+d/BPB)*1e6)/1e6;renderTune()};bs.append(b)});
 const z=el('button',null,'小節の頭');const edge=+k.split('-')[f==='from'?0:1];z.title=`おおまかな範囲の境（bar ${num(edge)}）へ戻す`;z.onclick=()=>{c[f]=edge;renderTune()};bs.append(z);
-const r=el('div','row');r.append('値',inp,el('span','hint',`（小節。${fmt(pos(c[f]))}）`));s.append(v,bs,r,el('span','hint',note));sides.append(s)});
+const r=el('div','row');r.append('値',inp,tm);s.append(v,bs,r,el('span','hint',note));sides.append(s)});
 box.append(sides);
-const go=el('div','row'),gb=el('button','pri big',BUSY?'作っています…':'▶ この組で作って聴く');gb.disabled=BUSY;gb.onclick=()=>listen(k,c.from,c.to);
-go.append(gb,el('span','hint','下書き全体をこの組でつなぎ、つなぎ目の 4 秒前から鳴らす（数秒）。聴いた組は下の履歴に入る'));box.append(go);
+const go=el('div','row'),gb=el('button','pri big',BUSY?'作っています…':'▶ このカット位置で作って聴く');gb.disabled=BUSY;gb.onclick=()=>listen(k,c.from,c.to);
+go.append(gb,el('span','hint','下書き全体をこのカット位置でつなぎ、つなぎ目の 4 秒前から鳴らす（数秒）。聴いた位置は下の履歴に入る'));box.append(go);
 const lm=el('div','hint',BUSY?'作っています…':'');lm.id='lmsg';box.append(lm);
 const lp=el('div');lp.id='lplay';lp.hidden=!LP.url||LP.key!==k;const pb=el('button',null,la.paused?'▶ もう一度':'❚❚ 停止');pb.id='lpb';pb.onclick=()=>{if(la.paused){stopPlay();la.currentTime=0;la.play()}else la.pause()};
 const bar=el('div','lbar'),lj=el('div','lj'),lh=el('div','lh');lh.id='lh';lj.id='lj';bar.append(lj,lh);bar.onclick=e=>{const r=bar.getBoundingClientRect();if(la.duration){stopPlay();la.currentTime=la.duration*(e.clientX-r.left)/r.width;la.play()}};
 const lt=el('span','hint pair');lt.id='lt';lp.append(pb,el('span','pair',LP.pair||''),bar,lt);box.append(lp);if(LP.warn&&LP.key===k)lm.innerHTML='',lm.append(el('span','warn','⚠ '+LP.warn));
-// 試した組
-const hs=el('div','hist'),hh=el('div');hh.style.cssText='display:flex;align-items:baseline;gap:10px;flex-wrap:wrap';hh.append(el('b',null,'試した組'),el('span','hint','気に入った順。⋮⋮ をドラッグ（または ↑↓）で並べ替え、1 位をこのつなぎ目に使う'));hs.append(hh);
-const list=TR[k]||[];if(!list.length)hs.append(el('div','hint',SUGG.has(k)?'自動の組を探しています…':'まだありません'));
+// 試したカット位置
+const hs=el('div','hist'),hh=el('div');hh.style.cssText='display:flex;align-items:baseline;gap:10px;flex-wrap:wrap';hh.append(el('b',null,'試したカット位置'),el('span','hint','気に入った順。⋮⋮ をドラッグ（または ↑↓）で並べ替え、1 位をこのカット範囲に使う'));hs.append(hh);
+const list=TR[k]||[];if(!list.length)hs.append(el('div','hint',SUGG.has(k)?'自動のカット位置を探しています…':'まだありません'));
 list.forEach((t,j)=>hs.append(trow(k,t,j,list.length,c)));box.append(hs)}
 let DRAG=null;
 function moveTrial(k,from,to){const l=[...TR[k]];if(to<0||to>=l.length||from===to)return;l.splice(to,0,l.splice(from,1)[0]);TR[k]=l;putTrials(k);changed()}
@@ -328,7 +384,7 @@ function focusRow(j,label){const r=document.querySelectorAll('#tune .trow')[j];i
 // ---------- 作って聴く ----------
 const la=$('la');const LP={url:null,key:null,offset:0,pair:'',warn:''};
 async function listen(k,f,t){if(BUSY)return;const lm=()=>$('lmsg');
-if(!(0<f&&f<t&&t<LAST)){showErr(lm(),`組 ${num(f)} → ${num(t)} はつなげません: 小節 0〜${LAST} の内側で、前が後ろより先になるように`);return}
+if(!(0<f&&f<t&&t<LAST)){showErr(lm(),`カット位置 ${num(f)} → ${num(t)} はつなげません: 小節 0〜${LAST} の内側で、前が後ろより先になるように`);return}
 stopAll();BUSY=true;renderTune();lm().textContent='作っています…';const url=trURL(k);
 try{
 // 編集と履歴の未送信分を送り切ってから、この鍵の履歴を送り済みとみなす（試聴が足した組と、古い保存が入れ違わない）
@@ -348,7 +404,7 @@ la.addEventListener('play',()=>{const b=$('lpb');if(b)b.textContent='❚❚ 停�
 function tickListen(){const lh=$('lh'),lt=$('lt'),lj=$('lj');if(!lh||!la.duration)return;lj.style.left=(100*LP.offset/la.duration)+'%';lh.style.left=(100*la.currentTime/la.duration)+'%';
 const d=la.currentTime-LP.offset;lt.textContent=d<0?`つなぎ目まで ${(-d).toFixed(1)} 秒`:`つなぎ目から ${d.toFixed(1)} 秒`}
 
-// ---------- 飛ばして再生（Web Audio で残す区間を切れ目なく予約する） ----------
+// ---------- カットして再生（Web Audio で残す区間を切れ目なく予約する） ----------
 const LOOK=0.02;  // 予約の先読み（秒）。ゲインの立ち上がりが過去にならないようにする
 const XF=0.005;  // 区間の切り替えのクロスフェード（秒）
 let AC=null,BUF=null,LOADING=null,MASTER=null;
@@ -372,7 +428,7 @@ const at=AC.currentTime+LOOK;if(PL.mode)fadeOut(PL.src);PL.mode=mode;let s=from?
 function reschedule(){if(!PL.mode||!AC)return;const s=songNow(),old=PL.src;schedule(s,AC.currentTime+LOOK);fadeOut(old)}
 function stopPlay(){if(!PL.mode)return;PL.pos=songNow();fadeOut(PL.src);PL.src=[];PL.tl=[];PL.mode=null;playBtns()}
 function stopAll(){stopPlay();la.pause()}
-function playBtns(){$('ppSkip').textContent=PL.mode==='skip'?'❚❚ 停止':'▶ 飛ばして再生';$('ppOrig').textContent=PL.mode==='orig'?'❚❚ 停止':'元の曲で再生'}
+function playBtns(){$('ppSkip').textContent=PL.mode==='skip'?'❚❚ 停止':'▶ カットして再生';$('ppOrig').textContent=PL.mode==='orig'?'❚❚ 停止':'元の曲で再生'}
 $('ppSkip').onclick=()=>PL.mode==='skip'?stopPlay():startPlay('skip');
 $('ppOrig').onclick=()=>PL.mode==='orig'?stopPlay():startPlay('orig');
 la.addEventListener('play',stopPlay);
@@ -400,7 +456,7 @@ $('xfade').onchange=()=>{const v=+$('xfade').value;if(Number.isFinite(v)&&v>=0){
 // ---------- 描画 ----------
 function renderAll(){renderOverview();renderDraft();renderJoins();renderTune()}
 if(!KEYS.includes(SEL))SEL=KEYS[0]||null;
-renderVersions();renderAll();
+renderVersions();renderNew();renderAll();
 // 開いたときに履歴の空いたつなぎ目があれば、自動の組を入れてもらう
 KEYS.filter(k=>!(TR[k]&&TR[k].length)).forEach(suggest);
 </script>

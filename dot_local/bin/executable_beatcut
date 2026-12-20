@@ -14,16 +14,16 @@
 #   "numpy>=1.26",
 # ]
 # ///
-"""曲の構成（イントロ / Aメロ / サビ …）を解析し、指定したセクションを違和感なく削除し、映像の切り替え点を打つ.
+"""曲の構成（イントロ / Aメロ / サビ …）を解析し、指定したセクションを違和感なくカットし、映像の切り替え点を打つ.
 
-曲ごとに、曲の隣の <曲名>.beatcut/ へ解析・切った版・マーカーの状態を自動で保存する（曲はコピーして入れる）。
-どのコマンドも、引数に曲・プロジェクト（<曲名>.beatcut）・保存した版（<曲名>.beatcut/cuts/x.wav）を取る。
+曲ごとに、曲の隣の <曲名>.beatcut/ へ解析・書き出した曲・マーカーの状態を自動で保存する（曲はコピーして入れる）。
+どのコマンドも、引数に曲・プロジェクト（<曲名>.beatcut）・書き出した曲（<曲名>.beatcut/cuts/x.wav）を取る。
 
 （引数が曲だけ）  解析が無ければ解析し、ローカルのサーバーで画面を開く。ポートで beatcut のサーバーが動いていれば
            新しく起動せず、そのサーバーで開く（解析もそのサーバーが行う）。
 serve    プロジェクトを指定せずにサーバーを起動し、開始画面を開く。
 analyze  解析（凍結済みなら読むだけ）して、セクションとフレーズを一覧する。
-cut      小節の範囲を指定して削除し、つないだ音声を <プロジェクト>/cuts/ へ保存する。つなぎ目ごとに
+cut      小節の範囲を指定してカットし、つないだ音声を <プロジェクト>/cuts/ へ書き出す。つなぎ目ごとに
            - 前後の小節の頭どうしで、和音と音色がいちばん似ている組を前後 1 小節から選ぶ
            - 伴奏（元の音 − 歌）は小節の頭の直前で短くクロスフェードする
            - 歌（BS-RoFormer で分離）は、前側を小節の頭までの声の途切れ目か言葉の切れ目で止め、
@@ -38,7 +38,7 @@ beats    映像の切り替え点（拍のマーカーと、画面で選んだ�
   beatcut song.flac                                     # 解析 → 画面を開く
   beatcut serve                                         # サーバーだけ起動 → 開始画面
   beatcut cut song.flac --remove 8-16 --remove 48-56   # → song.beatcut/cuts/song_削除8-16_48-56_<ハッシュ>.wav
-  beatcut song.beatcut/cuts/song_削除8-16_48-56_<ハッシュ>.wav  # その版のタブを開く
+  beatcut song.beatcut/cuts/song_削除8-16_48-56_<ハッシュ>.wav  # その書き出した曲のタブを開く
   beatcut beats song.flac --resolve                     # 画面で決めたマーカーを Resolve のクリップへ
     （小節番号は画面・analyze の bar。範囲は「始まり-終わり」で終わりは含まない）
 """
@@ -167,7 +167,7 @@ def analyze(args):
 def _analyze(args, on_stage):
     """曲のプロジェクト（<曲名>.beatcut/）を開き（無ければ作り）、解析を analysis/ に置く。そろっていれば計算し直さない.
 
-    保存した版を渡したときは、元の曲の解析を版の時刻へ移したものを一覧する。
+    書き出した曲を渡したときは、元の曲の解析をその曲の時刻へ移したものを一覧する。
     --progress は段階に入るたびに標準出力へ {"stage": キー} を 1 行ずつ書き、一覧は出さない（サーバーの作業プロセス用）。
     --stems MODEL は解析済みのプロジェクトに、その分離音だけを足す。
     """
@@ -211,7 +211,7 @@ def cut(args):
     try:
         p, tab, is_version = resolve_input(args.song)
         if is_version:
-            sys.exit(f"保存した版 {Path(args.song).name} からは切れません。元の曲（{p.song.name}）か"
+            sys.exit(f"書き出した曲 {Path(args.song).name} からは切れません。元の曲（{p.song.name}）か"
                      f"プロジェクト（{p.root.name}）を渡してください")
         run_into(p)
         c = Cutter(p)
@@ -259,7 +259,7 @@ def beats_cmd(args):
         if args.tab is not None:
             tab = args.tab
         if tab and tab not in p.state.get("cuts", {}):
-            sys.exit(f"{p.root.name} に版 {tab} はありません")
+            sys.exit(f"{p.root.name} に書き出した曲 {tab} はありません")
         run_into(p)
         data = _tab_data(p, tab)
         st = load_state(p, tab)
@@ -295,7 +295,7 @@ def main(argv=None):
         argv.insert(0, "open")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = p.add_subparsers(dest="cmd", required=True)
-    inp = "曲 / プロジェクト（<曲名>.beatcut）/ 保存した版（<曲名>.beatcut/cuts/x.wav）"
+    inp = "曲 / プロジェクト（<曲名>.beatcut）/ 書き出した曲（<曲名>.beatcut/cuts/x.wav）"
     o = sp.add_parser("open", help="解析が無ければ解析して、画面（ローカルのサーバー）を開く。「beatcut 曲」と同じ"
                                    "（ポートで beatcut のサーバーが動いていれば、そのサーバーで開く）")
     o.add_argument("song", metavar="INPUT", help=inp)
@@ -314,10 +314,10 @@ def main(argv=None):
     a.add_argument("--stems", metavar="MODEL", choices=sorted(MODEL_STEMS),
                    help="解析済みのプロジェクトに、この分離音（htdemucs_6s など）だけを作る")
     a.set_defaults(fn=analyze)
-    c = sp.add_parser("cut", help="小節の範囲を削除してつなぎ、プロジェクトの cuts/ に保存する")
-    c.add_argument("song", metavar="INPUT", help="曲 / プロジェクト（保存した版は不可。元の曲から切る）")
+    c = sp.add_parser("cut", help="小節の範囲をカットしてつなぎ、プロジェクトの cuts/ に書き出す")
+    c.add_argument("song", metavar="INPUT", help="曲 / プロジェクト（書き出した曲は不可。元の曲から切る）")
     c.add_argument("--remove", action="append", default=[], metavar="BAR0-BAR1",
-                   help="削除する小節（終わりは含まない）。40.5 のように半端も可（3 拍目の頭）。複数指定可")
+                   help="カットする小節（終わりは含まない）。40.5 のように半端も可（3 拍目の頭）。複数指定可")
     c.add_argument("-o", "--output", metavar="FILE",
                    help="cuts/ へ保存して記録したうえで、ここへもコピーを置く（ディレクトリならその中に保存と同じ名前で）")
     c.add_argument("--no-search", dest="search", action="store_false",
@@ -330,7 +330,7 @@ def main(argv=None):
     c.set_defaults(fn=cut)
     b = sp.add_parser("beats", help="画面で決めたマーカーの状態を、Resolve のマーカー EDL と CSV に書き出す（--resolve で Resolve へ直接）")
     b.add_argument("song", metavar="INPUT", help=inp)
-    b.add_argument("--tab", metavar="STEM", help="対象の版（cuts/ の <stem>）。省略すると、版を渡したならその版、プロジェクトなら最後に見ていた版、曲なら元の曲")
+    b.add_argument("--tab", metavar="STEM", help="対象の書き出した曲（cuts/ の <stem>）。省略すると、書き出した曲を渡したならその曲、プロジェクトなら最後に見ていたタブ、曲なら元の曲")
     b.add_argument("--fps", type=fps_of, help="タイムラインのフレームレート（省くと画面でそのタブに選んだ値。無ければ 23.976）")
     b.add_argument("--start", help="曲のクリップを置いたタイムラインの位置（省くと画面でそのタブに入れた値。無ければ 01:00:00:00）")
     b.add_argument("--offset", type=float,
