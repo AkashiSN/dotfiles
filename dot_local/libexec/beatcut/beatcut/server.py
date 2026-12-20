@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import html
 import io
 import json
@@ -17,20 +18,21 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TextIO
 from urllib.parse import quote, unquote
 
-from . import analysis
+from . import analysis, draft
 from .analysis import _peaks_of
-from .cutter import Cutter, cut_data, default_name, flac_to_wav, save_cut
+from .cutter import JOIN_METHOD, Cutter, _parse_ranges, cut_data, default_name, flac_to_wav, save_cut
 from .markers import (INTERVALS, MarkerState, apply_resolve, export, fps_of, load_state, merged, save_state,
                       state_hash, to_frames)
 from .jobs import JobQueue, reap_leftovers
 from .picker import KINDS, NoPicker, PickerBusy, default_picker
-from .project import Project, ProjectError, enclosing_project, file_sha1, resolve_input
+from .project import Project, ProjectError, enclosing_project, file_sha1, resolve_input, write_json_atomic
 from .registry import Registry
 
 # 画面の HTML（CSS と JavaScript も含む）。chezmoi で ~/.local/libexec/beatcut/page.html に置く。
@@ -40,6 +42,10 @@ PAGE = Path(__file__).resolve().parent.parent / "page.html"
 START = Path(__file__).resolve().parent.parent / "start.html"
 # タブのアイコン（アプリのアイコンと同じ波形）。どの画面も /favicon.svg を指す
 FAVICON = Path(__file__).resolve().parent.parent / "favicon.svg"
+# つなぐ画面（骨組みは join.html）と、画面で共有する JavaScript（common.js。自動保存・エラー表示・波形）
+JOIN = Path(__file__).resolve().parent.parent / "join.html"
+COMMON = Path(__file__).resolve().parent.parent / "common.js"
+JOIN_TAB = "__join__"  # project.json の last_tab に入れる、つなぐ画面の印（タブのキーとは重ならない）
 AUDIO_TYPES = {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}
 API_VERSION = 1  # アプリ（app/main.swift の probe）も同じ値を見る
 
@@ -104,7 +110,9 @@ if(D.analysis.status==='queued'||D.analysis.status==='running'){
 
 
 def tab_url(base: str, key: str) -> str:
-    """プロジェクトの下（base は /p/<id>/）のタブの URL."""
+    """プロジェクトの下（base は /p/<id>/）のタブの URL。JOIN_TAB ならつなぐ画面."""
+    if key == JOIN_TAB:
+        return base + "join/"
     return base + ("o/" if not key else f"v/{quote(key)}/")
 
 
@@ -114,8 +122,8 @@ def _fill(template: str, title: str, data: dict) -> str:
         "__DATA__", json.dumps(data, ensure_ascii=False).replace("<", "\\u003c"))
 
 
-def _render(payload: dict) -> str:
-    return _fill(PAGE.read_text(encoding="utf-8"), payload["name"], payload)
+def _render(payload: dict, template: Path = PAGE) -> str:
+    return _fill(template.read_text(encoding="utf-8"), payload["name"], payload)
 
 
 def _gone_page(msg: str) -> str:
@@ -134,6 +142,13 @@ def _settings(body: dict) -> dict:
     return dict(remove=[str(r) for r in remove if r], mute=[str(m) for m in mute if m],
                 search=bool(body.get("search", True)), trim=bool(body.get("trim", True)),
                 xfade_ms=float(body.get("xfade_ms", 20.0)))
+
+
+def _number(body: dict, name: str) -> float:
+    v = body.get(name)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError(f"{name} は数で指定してください")
+    return float(v)
 
 
 def _state(body) -> MarkerState:
@@ -170,8 +185,8 @@ class App:
         return not key or key in self.project.snapshot().get("cuts", {})
 
     def opens(self, key: str) -> bool:
-        """タブを開けるか（保存した版は、記録があってファイルも残っているとき）."""
-        return self.has(key) and self.file(key).is_file()
+        """タブを開けるか（つなぐ画面はいつでも。保存した版は、記録があってファイルも残っているとき）."""
+        return key == JOIN_TAB or self.has(key) and self.file(key).is_file()
 
     def file(self, key: str) -> Path:
         return self.project.song if not key else self.project.root / self.project.snapshot()["cuts"][key]["file"]
@@ -247,10 +262,9 @@ class App:
         st = self.marker_state(key)
         summary = self.summary()
         view = summary.pop("view").get(key, {})
+        summary.pop("edit"), summary.pop("previews")  # 切る設定と試聴はつなぐ画面の payload が持つ
         p.update(key=key, name=key or self.project.song.stem, src="audio", base=self.base, project=summary,
                  markers=dict(st.to_dict(), state_hash=state_hash(self.data(key), st)), view=view)
-        if not key:
-            p.update(edit=summary["edit"], previews=summary["previews"])
         return p
 
     # 自動保存の順番 ----------------------------------------------------------------------
@@ -368,6 +382,196 @@ class App:
             dst, written = save_cut(self.project, wav, p["settings"], p["keep"], p["head_cut"], p["joins"])
         print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"), file=sys.stderr)
         return dict(path=str(dst), written=written, tab=self.tab_url(dst.stem))
+
+    # つなぐ画面 ---------------------------------------------------------------------------
+    # 下書き = edit.remove（おおまかな範囲）のつなぎ目を、trials のその鍵の 1 位の組に置き換えたもの。
+    # 下書きは探索せず（search=False）にそのままつなぐ
+    def _last_bar(self) -> int:
+        return len(self.data("")["downbeats"]) - 1
+
+    def _listen_id(self, remove: list[str], edit: dict, key: str, fp: str) -> str:
+        """試聴の音の名前。同じ下書き（切る範囲・楽器・クロスフェード・無音・解析・選び方）とつなぎ目なら同じ."""
+        src = [remove, list(edit["mute"]), float(edit["xfade_ms"]), bool(edit["trim"]), fp, JOIN_METHOD, key]
+        return hashlib.sha1(json.dumps(src, ensure_ascii=False).encode()).hexdigest()
+
+    @property
+    def listen_dir(self) -> Path:
+        return self.project.previews_dir / "listen"
+
+    def join_payload(self) -> dict:
+        """つなぐ画面のデータ: 元の曲の解析と波形に、下書き・試した組・つなぎ目・保存した版を足したもの."""
+        import soundfile as sf
+
+        p = dict(self.data(""))
+        p.update(self.view(""))
+        s = self.project.snapshot()
+        edit, trials, last = s["edit"], s.get("trials", {}), self._last_bar()
+        keys = draft.interior_keys(edit["remove"], last)
+        # 1 位の組で作った試聴の音は、今の下書きそのものの音（下書きの範囲の並びで名前が決まる）
+        remove = draft.actual_remove(edit["remove"], trials, last)
+        fp = analysis.fingerprint(self.project) if any(trials.get(k) for k in keys) else ""
+        joins = [dict(key=k, made=bool(trials.get(k))
+                      and (self.listen_dir / f"{self._listen_id(remove, edit, k, fp)}.flac").is_file()) for k in keys]
+        versions = []
+        for k, info in s.get("cuts", {}).items():
+            try:
+                duration = sf.info(str(self.project.root / info["file"])).duration
+            except (OSError, RuntimeError):
+                duration = None
+            versions.append(dict(key=k, label=info.get("label", k), duration=duration, pairs=info.get("pairs"),
+                                 remove=info.get("remove", [])))
+        p.update(edit=edit, trials=trials, joins=joins, versions=versions, base=self.base)
+        return p
+
+    def save_trials(self, key: str, lst, seen: float = 0.0, page=None, seq=None) -> list | None:
+        """画面の並べ替え・メモ・削除を、鍵 key の履歴に書く。古い番号（in_order）なら書かずに None.
+
+        受けた並びに無い組のうち、画面が最後に受けた時刻 seen より後に listen / suggest が足したものは、
+        画面がまだ知らない組なので末尾に残す（seen 以前の組は画面が × で消したもの）。
+        """
+        lst = draft.clean_trials(lst)
+        seen = float(seen)
+
+        def write():
+            def fn(s):
+                cur = s.setdefault("trials", {}).get(key, [])
+                rest = [t for t in cur if t.get("added", 0.0) > seen
+                        and not any(draft._same(u, t["from"], t["to"]) for u in lst)]
+                s["trials"][key] = lst + rest
+            return self.project.update(fn)["trials"][key]
+
+        return self.in_order("trials:" + key, page, seq, write)
+
+    def suggest(self, key: str) -> list:
+        """鍵 key の履歴が空なら、探索した組を「自動で選んだ組」として 1 位に入れる。鍵の履歴を返す."""
+        s = self.project.snapshot()
+        if s.get("trials", {}).get(key):
+            return s["trials"][key]
+        with self.cut_lock:
+            frm, to = self.cutter().suggest(s["edit"]["remove"], key)
+
+        def fn(st):
+            tr = st.setdefault("trials", {})
+            if not tr.get(key):
+                tr[key] = draft.add_trial([], float(frm), float(to), memo="自動で選んだ組", auto=True,
+                                          added=time.time())
+        return self.project.update(fn)["trials"][key]
+
+    def _suggest_missing(self) -> None:
+        """今の下書きで履歴が空のつなぎ目に、探索した組を「自動で選んだ組」として入れる（suggest と同じ）."""
+        s = self.project.snapshot()
+        for k in draft.interior_keys(s["edit"]["remove"], self._last_bar()):
+            if not s.get("trials", {}).get(k):
+                self.suggest(k)
+
+    @staticmethod
+    def _draft(edit: dict, trials: dict, last: int) -> tuple[list[str], list[dict]]:
+        """下書きの（実際に切る範囲の並び, つなぎ目ごとの組 [{"key","from","to"}]）.
+
+        組が隣の範囲と接すると範囲が 1 つにまとまり、つなぎ目が減るので ValueError にする。
+        """
+        keys = draft.interior_keys(edit["remove"], last)
+        remove = draft.actual_remove(edit["remove"], trials, last)
+        spans = [(a, b) for a, b in _parse_ranges(remove) if draft._is_joint(a, b, last)]
+        if len(spans) != len(keys):
+            raise ValueError("つなげません: 選んだ組が隣の範囲と接して、範囲が 1 つにまとまります。組か範囲を変えてください")
+        return remove, [{"key": k, "from": float(a), "to": float(b)} for k, (a, b) in zip(keys, spans)]
+
+    def listen(self, key: str, frm: float, to: float) -> dict:
+        """下書きのつなぎ目 key だけを組 frm-to に置き換えてつなぎ、そのつなぎ目の前後 4 秒を試聴の音にする.
+
+        曲全体を版と同じ方法でつないでから切り出すので、同じ組の並びで保存した版のその部分とサンプル単位で同じ。
+        同じ下書きの音が既にあれば作らない。つなげなければ ValueError（履歴は変えない）。
+        """
+        frm, to = float(frm), float(to)
+        edit, last = self.project.snapshot()["edit"], self._last_bar()
+        if key not in draft.interior_keys(edit["remove"], last):
+            raise ValueError(f"つなぎ目 {key} は今の下書きにありません")
+        if not 0 < frm < to < last:
+            raise ValueError(f"組 {frm:g}-{to:g} はつなげません: 小節 0〜{last} の内側で、前が後ろより先になるように")
+        self._ensure_extra_stems(edit["mute"])
+        self._suggest_missing()
+        with self.cut_lock:
+            s = self.project.snapshot()
+            edit = s["edit"]
+            keys = draft.interior_keys(edit["remove"], last)
+            if key not in keys:
+                raise ValueError(f"つなぎ目 {key} は今の下書きにありません")
+            trials = dict(s.get("trials", {}), **{key: [{"from": frm, "to": to}]})
+            remove, _ = self._draft(edit, trials, last)
+            lid = self._listen_id(remove, edit, key, analysis.fingerprint(self.project))
+            dst, meta = self.listen_dir / f"{lid}.flac", self.listen_dir / f"{lid}.json"
+            if dst.is_file() and meta.is_file():
+                info = json.loads(meta.read_text(encoding="utf-8"))
+                os.utime(dst)  # 使った音を新しいものとして残す
+            else:
+                c = self.cutter()
+                out, joins, _ = c.render(remove, edit["mute"], False, edit["xfade_ms"], edit["trim"])
+                j = joins[keys.index(key)]
+                n = out.shape[1]
+                s0 = min(max(int(round((j["t_out"] - 4.0) * c.sr)), 0), n)
+                s1 = min(max(int(round((j["t_out"] + 4.0) * c.sr)), s0), n)
+                self._write_flac(c, out[:, s0:s1], dst)
+                info = dict(offset=j["t_out"] - s0 / c.sr, warnings=list(j.get("warnings", [])))
+                write_json_atomic(meta, info)
+                self._prune_listen()
+
+        def fn(st):
+            tr = st.setdefault("trials", {})
+            tr[key] = draft.add_trial(tr.get(key, []), frm, to, added=time.time())
+        trials = self.project.update(fn)["trials"][key]
+        return dict(url=f"listen/{lid}.flac", offset=info["offset"], trials=trials, warnings=info["warnings"])
+
+    def _prune_listen(self, keep: int = 50) -> None:
+        """試聴の音を新しい順に keep 個だけ残す."""
+        files = sorted(self.listen_dir.glob("*.flac"), key=lambda f: f.stat().st_mtime, reverse=True)
+        for f in files[keep:]:
+            f.unlink(missing_ok=True)
+            f.with_suffix(".json").unlink(missing_ok=True)
+
+    def listen_file(self, lid: str) -> Path:
+        f = self.listen_dir / f"{lid}.flac"
+        if not f.is_file():
+            raise ProjectError(f"試聴の音 {lid} はありません（もう一度「作って聴く」と作り直す）")
+        return f
+
+    def save_version(self, label: str) -> dict:
+        """今の下書きを探索せずにつなぎ、名前 label と各つなぎ目の組を付けて版に保存する."""
+        edit = self.project.snapshot()["edit"]
+        self._ensure_extra_stems(edit["mute"])
+        self._suggest_missing()
+        with self.cut_lock:
+            s = self.project.snapshot()
+            edit = s["edit"]
+            remove, pairs = self._draft(edit, s.get("trials", {}), self._last_bar())
+            if not remove and not edit["trim"]:
+                raise ValueError("削除する範囲がありません")
+            settings = dict(remove=remove, mute=list(edit["mute"]), search=False, trim=bool(edit["trim"]),
+                            xfade_ms=float(edit["xfade_ms"]))
+            c = self.cutter()
+            out, joins, keep = c.render(remove, settings["mute"], False, settings["xfade_ms"], settings["trim"])
+            with tempfile.TemporaryDirectory() as td:
+                wav = Path(td) / "cut.wav"
+                c.write(out, wav)
+                dst, written = save_cut(self.project, wav, settings, keep, c.head_cut, joins, label=str(label),
+                                        pairs=pairs)
+        print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"), file=sys.stderr)
+        trials = {p["key"]: s.get("trials", {}).get(p["key"], []) for p in pairs}  # 自動の組を足した分も含めた各つなぎ目の履歴
+        return dict(path=str(dst), written=written, tab=self.tab_url(dst.stem), pairs=pairs, trials=trials)
+
+    def restore(self, cut_key: str) -> dict:
+        """保存した版の下書きへ戻す: おおまかな範囲と詳細設定を版の値にし、版の組を各つなぎ目の 1 位にする."""
+        info = self.project.snapshot()["cuts"][cut_key]
+        rough, pairs = draft.restore(info, self._last_bar())
+
+        def fn(s):
+            s["edit"] = dict(remove=rough, mute=list(info.get("mute", [])), search=bool(info.get("search", True)),
+                             trim=bool(info.get("trim", True)), xfade_ms=float(info.get("xfade_ms", 20.0)))
+            tr = s.setdefault("trials", {})
+            for k, (a, b) in pairs.items():
+                tr[k] = draft.promote_trial(tr.get(k, []), float(a), float(b))
+        s = self.project.update(fn)
+        return dict(edit=s["edit"], trials=s["trials"])
 
 
 class ProjectGone(Exception):
@@ -643,6 +847,8 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
             try:
                 if path == "/":
                     self._html(200, START.read_text(encoding="utf-8"))
+                elif path == "/common.js":
+                    self._send(200, COMMON.read_bytes(), "application/javascript; charset=utf-8")
                 elif path == "/favicon.svg":
                     self._send(200, FAVICON.read_bytes(), "image/svg+xml")
                 elif path == "/api/status":
@@ -695,10 +901,32 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                     self._text(404, f"開けません: {e}")
                     return
                 self._file(f, "audio/flac")
+            elif m := re.fullmatch(r"/listen/([0-9a-f]{40})\.flac", path):
+                try:
+                    f = app.listen_file(m.group(1))
+                except ProjectError as e:
+                    self._text(404, f"開けません: {e}")
+                    return
+                self._file(f, "audio/flac")
+            elif m := re.fullmatch(r"/join(/|/index\.html)?", path):
+                self._get_join(pid, app, m.group(1))
             elif t := self._tab(path):
                 self._get_tab(pid, app, *t)
             else:
                 self._text(404, "not found")
+
+        def _get_join(self, pid, app: App, sub):
+            if sub is None:  # 画面の中の相対パスが解決できるよう、/ で終わる形へ
+                self._redirect(301, self.path.split("?")[0] + "/")
+                return
+            st = hub.analysis_state(pid)
+            if st["status"] != "ready":  # タブと同じ、解析の状態の画面
+                name = app.project.root.name
+                self._html(200, _fill(STATUS_PAGE, name, dict(id=pid, name=name, analysis=st)))
+                return
+            page = _render(dict(app.join_payload(), name=app.project.song.stem), JOIN)
+            app.project.update(lambda s: s.__setitem__("last_tab", JOIN_TAB))
+            self._html(200, page)
 
         def _get_tab(self, pid, app: App, key, sub):
             if not app.has(key):
@@ -796,6 +1024,21 @@ def make_server(port: int, hub: Hub, *, jobs=None, picker=None) -> ThreadingHTTP
                 self._json(app.make_preview(_settings(body)))
             elif path == "/api/save":
                 self._json(app.save_preview(str(body["id"])))
+            elif path == "/api/trials":  # 画面はつなぎ目ごとに ?k=<鍵> を付けて送る。鍵は本文から読む
+                order = self._order(body)
+                seen = body.get("seen", 0.0)
+                if isinstance(seen, bool) or not isinstance(seen, (int, float)):
+                    raise ValueError("seen は数で指定してください")
+                r = app.save_trials(str(body["key"]), body.get("trials"), seen, *order)
+                self._json(dict(trials=r) if r is not None else dict(stale=True))
+            elif path == "/api/suggest":
+                self._json(dict(trials=app.suggest(str(body["key"]))))
+            elif path == "/api/listen":
+                self._json(app.listen(str(body["key"]), _number(body, "from"), _number(body, "to")))
+            elif path == "/api/version":
+                self._json(app.save_version(str(body.get("label", ""))))
+            elif path == "/api/restore":
+                self._json(app.restore(str(body["key"])))
             elif path and (t := self._tab(path)) and app.has(t[0]):
                 self._post_tab(app, *t, body)
             else:

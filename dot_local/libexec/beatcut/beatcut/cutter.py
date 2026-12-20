@@ -87,6 +87,10 @@ def _mmss(t):
     return f"{int(t // 60)}:{t % 60:04.1f}"
 
 
+# つなぎ目の選び方の版。選び方を変えたら上げる（記録 joins.json のうち、版の違うものは使わずに選び直す）
+JOIN_METHOD = 2
+
+
 def joins_key(remove, search) -> str:
     """つなぎ目の決定（analysis/joins.json）のキー: 正規化した削除範囲と、前後 1 小節を探すか.
 
@@ -104,6 +108,7 @@ class Cutter:
     """プロジェクトの曲・分離音・特徴量を読み込んでおき、削除範囲を変えながら何度でもつなぎ直す."""
 
     def __init__(self, project: Project):
+        import librosa
         import numpy as np
         import soundfile as sf
 
@@ -131,6 +136,12 @@ class Cutter:
         with np.load(f) as z:
             self.C, self.Mz, self.vr = z["C"], z["Mz"], z["vr"]
             self.vref, self.jump_p9999 = float(z["vref"]), float(z["jump_p9999"])
+        # 声の途切れ目は BS-RoFormer の歌と Demucs の歌の大きいほうで見る。BS-RoFormer の分離は小さな音を無音にする
+        # ので、歌い出しの前の息や子音は Demucs の歌にだけ出る
+        self.hvoc = self.read_stem(stem_path(project, "htdemucs", "vocals"))
+        vh = librosa.feature.rms(y=librosa.resample(self.hvoc.mean(0), orig_sr=sr, target_sr=22050),
+                                 frame_length=1024, hop_length=128)[0]
+        self.vr = np.maximum(self.vr, np.pad(vh, (0, max(0, len(self.vr) - len(vh))))[: len(self.vr)])
         self.fingerprint = fingerprint(project)  # 読み込んだ解析の指紋（つなぎ目の記録と照らす）
 
     def read_stem(self, path):
@@ -224,46 +235,83 @@ class Cutter:
 
         # 伴奏 = 元の音 − 歌。分離の誤差も伴奏側に入るので、歌 + 伴奏 は元の音と完全に一致する
         inst = y - voc
+        # 歌を止めている間の伴奏 = 元の音 − Demucs の歌（BS-RoFormer が拾わない息や子音も除く）
+        acc = y - self.hvoc
 
-        last = len(db) - 1  # 最後の小節の終わり（曲の終わり）
-        ranges = _parse_ranges(remove)
-        # 曲の頭から・曲の終わりまでの削除は、つながずにそこから始める / そこで終える
-        if ranges and ranges[0][0] <= 0 and ranges[0][1] >= last:
-            raise ValueError("残る部分がありません")
-        start, end = 0.0, dur
-        if ranges and ranges[0][0] <= 0:
-            start = pos(ranges.pop(0)[1])
-        if ranges and ranges[-1][1] >= last:
-            end = pos(ranges.pop()[0])
-        if not start < end:
-            raise ValueError("残る部分がありません")
+        ranges, start, end = self._span(remove)
 
-        # つなぎ目の決定は、同じ削除範囲・探索の指定なら記録したものを使う（探索の計算は環境で僅かにずれうる）
-        key = joins_key(remove, search)
+        # つなぎ目の決定は、同じ削除範囲・探索の指定なら記録したものを使う（探索の計算は環境で僅かにずれうる）。
+        # 探索しないとき（search=False）は範囲ごとに記録し、ほかの範囲の有無で決定が変わらないようにする
         jp = _joins_path(self.project)
+        keys = ([joins_key([f"{_num(a)}-{_num(b)}"], False) for a, b in ranges] if not search
+                else [joins_key(remove, search)])
+        size = len(ranges) if search else 1
 
         def recorded():
             rec = json.loads(jp.read_text(encoding="utf-8")) if jp.is_file() else {}
-            rec = {k: v for k, v in rec.items() if v.get("analysis") == self.fingerprint}  # ほかの解析の記録は捨てる
-            c = rec.get(key, {}).get("chosen")
-            return rec, (c if c is not None and len(c) == len(ranges) else None)
+            # ほかの解析や、前の選び方の記録は捨てる
+            rec = {k: v for k, v in rec.items() if v.get("analysis") == self.fingerprint and v.get("method") == JOIN_METHOD}
+            got = []
+            for k in keys:
+                c = rec.get(k, {}).get("chosen")
+                got.append(c if c is not None and len(c) == size else None)
+            return rec, got
 
-        chosen = recorded()[1]
-        if chosen is None:
-            found = self._search(ranges, search, start, end)  # 探索は重いので、鍵の外で計算する
+        got = recorded()[1]
+        # 記録の無い鍵の分だけ探索する（探索は重いので、鍵の外で計算する）
+        found = {i: self._search(ranges if search else [ranges[i]], search, start, end)
+                 for i, c in enumerate(got) if c is None}
+        if found:
             with project_lock(self.project.root):  # ほかのキーの記録を取りこぼさないよう、読み直してから書く
-                rec, chosen = recorded()
-                if chosen is None:
-                    chosen = found
-                    rec[key] = dict(analysis=self.fingerprint, chosen=found)
-                    write_json_atomic(jp, rec)
+                rec, got = recorded()
+                for i, f in found.items():
+                    if got[i] is None:
+                        got[i] = f
+                        rec[keys[i]] = dict(analysis=self.fingerprint, method=JOIN_METHOD, chosen=f)
+                write_json_atomic(jp, rec)
+        chosen = got[0] if search else [g[0] for g in got]
+        if not search:
+            self._check_gaps(ranges, chosen, start, end)
 
         joins = []
         for c in chosen:
             joins.append(dict(bar_from=c["ia"], bar_to=c["ib"], t_from=c["ta"], t_to=c["tb"], score=round(c["score"], 3),
                               vocal_out=round(c["ra"], 3), vocal_in=round(c["rb"], 3),
                               vocal_level=round(c["vcost"], 3)))
-        return self._assemble(y, voc, inst, joins, start, end, xfade_ms, trim_silence)
+        return self._assemble(y, voc, inst, acc, joins, start, end, xfade_ms, trim_silence)
+
+    def _span(self, remove):
+        """削除範囲から、つなぐ範囲（曲の頭・終わりの削除を除く）と、残す部分の始まり・終わり（秒）を決める."""
+        last = len(self.db) - 1  # 最後の小節の終わり（曲の終わり）
+        ranges = _parse_ranges(remove)
+        # 曲の頭から・曲の終わりまでの削除は、つながずにそこから始める / そこで終える
+        if ranges and ranges[0][0] <= 0 and ranges[0][1] >= last:
+            raise ValueError("残る部分がありません")
+        start, end = 0.0, self.dur
+        if ranges and ranges[0][0] <= 0:
+            start = self.pos(ranges.pop(0)[1])
+        if ranges and ranges[-1][1] >= last:
+            end = self.pos(ranges.pop()[0])
+        if not start < end:
+            raise ValueError("残る部分がありません")
+        return ranges, start, end
+
+    def _check_gaps(self, ranges, chosen, start, end):
+        """記録から読んだつなぎ目が、今の残す部分に収まり、隣り合う合成区間が重ならない（間が 2W 以上ある）ことを確かめる."""
+        W = self.W
+        for i, c in enumerate(chosen):
+            if (i == 0 and c["ta"] - W < start) or (i == len(chosen) - 1 and c["tb"] + W > end) \
+                    or (i > 0 and c["ta"] - W < chosen[i - 1]["tb"] + W):
+                a, b = ranges[i]
+                raise ValueError(f"範囲 {a:g}-{b:g} はつなげません: 小節は 0〜{len(self.db) - 1} で、つなぎ目の前後には残す部分が "
+                                 f"{W:.1f} 秒ずつ（2 つのつなぎ目の間は {2 * W:.1f} 秒）要ります。範囲を広げて"
+                                 "曲の頭・終わりや隣の範囲とまとめるか、間を空けてください")
+
+    def suggest(self, remove, rng):
+        """remove 全体の頭・終わりの削り方の下で、範囲 rng を前後 1 小節から探した (ia, ib)（小節）を返す。記録はしない."""
+        _, start, end = self._span(remove)
+        found = self._search(_parse_ranges([rng]), True, start, end)[0]
+        return found["ia"], found["ib"]
 
     def _search(self, ranges, search, start, end):
         """削除範囲ごとのつなぎ目（前後 1 小節ずらした組から、和音・音色と歌の途切れ目でいちばん良いもの）を選ぶ.
@@ -310,7 +358,9 @@ class Cutter:
                     rb = vcands[k]
                     if rb < ra:
                         continue
-                    c = max(va, vB[k]) + 0.02 * (abs(ra) + abs(rb)) / beat + 0.03 * (rb - ra) / beat
+                    # 両側で切った所の声はどちらも聞こえるので足す（大きいほうだけだと、もう片側がそれより小さい
+                    # 範囲で、つなぎ目に近づける加点に負けて、消す言葉の立ち上がりまで寄ってしまう）
+                    c = va + vB[k] + 0.02 * (abs(ra) + abs(rb)) / beat + 0.03 * (rb - ra) / beat
                     if best is None or c < best[0]:
                         best = (c, float(ra), float(rb))
             return best
@@ -364,7 +414,7 @@ class Cutter:
         return [dict(ia=float(ia), ib=float(ib), ra=float(ra), rb=float(rb), ta=float(ta), tb=float(tb), score=float(sc),
                      vcost=float(vcost)) for _, sc, ia, ib, (vcost, ra, rb), ta, tb in chosen]
 
-    def _assemble(self, y, voc, inst, joins, start, end, xfade_ms, trim_silence):
+    def _assemble(self, y, voc, inst, acc, joins, start, end, xfade_ms, trim_silence):
         """つなぎ目の決定から、つないだ音とつなぎ目の情報（警告を含む）・残した区間を作る."""
         import numpy as np
 
@@ -438,8 +488,19 @@ class Cutter:
                 return A * gA + B * gB
 
             inst_r = -xfade_ms / 1000 * 0.5 - 0.005  # 小節の頭の打撃音の手前で終える
-            mixw = switch(inst, inst_r + xfade_ms / 2000, xf_inst) + switch_gap(voc, j["vocal_out"] - xf_voc / sr,
-                                                                                j["vocal_in"] + xf_voc / sr / 2, xf_voc)
+            ra, rb = j["vocal_out"], j["vocal_in"]
+            # 前側の歌を止めてから、伴奏が後ろ側へ切り替わる（後ろ側の歌が頭より後に入るときはその歌が入る）までの
+            # 伴奏は、元の音 − Demucs の歌にする。元の音 − BS-RoFormer の歌には、BS-RoFormer が拾わない息や子音（消す
+            # 部分の歌い出しの前の息など）が残る。切り替えは歌のフェードと同じ長さで、前側は歌のフェードと同じ所なので、
+            # 元の音から Demucs の歌を除く量が滑らかに変わる
+            inst_w = switch(inst, inst_r + xfade_ms / 2000, xf_inst)
+            acc_w = switch(acc, inst_r + xfade_ms / 2000, xf_inst)
+            idx = np.arange(inst_w.shape[1])
+            up = np.clip((idx - (nA + (ra - xf_voc / sr) * sr)) / xf_voc, 0, 1)
+            end = max(rb + xf_voc / sr / 2, inst_r + xfade_ms / 2000 + xf_voc / sr)
+            down = np.clip((nA + end * sr - idx) / xf_voc, 0, 1)
+            m = np.sin(0.5 * np.pi * np.minimum(up, down)) ** 2
+            mixw = inst_w * (1 - m) + acc_w * m + switch_gap(voc, ra - xf_voc / sr, rb + xf_voc / sr / 2, xf_voc)
             postB = seg(y, tb + W, k1)
             # 元の音 → 合成 → 元の音 の切り替えは、両者がほぼ同じ音なので短いフェードで聞こえない
             g = np.ones(mixw.shape[1])
@@ -563,10 +624,12 @@ def place_by_hash(src: Path, d: Path, stem: str):
 # --------------------------------------------------------------------------------------
 # 切った版は解析し直さず、元の曲の解析（拍・小節の頭・音ハメの候補・セクション）を切った版の時刻へ移す。
 # 元の曲のどこを使っているかは、保存したときに project.json の cuts に残す。
-def save_cut(project: Project, wav: Path, settings: dict, keep, head_cut: float, joins: list) -> tuple[Path, bool]:
+def save_cut(project: Project, wav: Path, settings: dict, keep, head_cut: float, joins: list, *,
+             label: str | None = None, pairs: list[dict] | None = None) -> tuple[Path, bool]:
     """つないだ音 wav を cuts/<設定の名前>_<中身のハッシュ>.wav に置き、元の曲との対応を project.json に残す.
 
     keep は元の曲で残した区間（秒）の並びで、切った版ではこの順に続き、頭の無音 head_cut 秒が削られている。
+    label は版の名前、pairs はつなぎ目の鍵ごとに選んだ組（[{"key","from","to"}]）で、None なら記録に足さない。
     同じ中身のファイルが既にあれば書かない。（置いたパス, 書いたか）を返す。
     """
     stem = default_name(project.song.stem, settings["remove"], settings.get("mute") or [], settings.get("search", True),
@@ -578,6 +641,10 @@ def save_cut(project: Project, wav: Path, settings: dict, keep, head_cut: float,
                 xfade_ms=float(settings.get("xfade_ms", 20.0)),
                 keep=[[float(a), float(b)] for a, b in keep], head_cut=float(head_cut),
                 joins=[{k: float(j[k]) for k in ("t_out", "bar_from", "bar_to", "t_from", "t_to")} for j in joins])
+    if label is not None:
+        info["label"] = label
+    if pairs is not None:
+        info["pairs"] = pairs
     project.update(lambda s: s.setdefault("cuts", {}).__setitem__(dst.stem, info))
     return dst, written
 

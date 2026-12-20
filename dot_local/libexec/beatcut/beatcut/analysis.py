@@ -375,21 +375,53 @@ def phrase_groups(project: Project, downbeats, section_bars, n_bars_per_phrase=4
 
 def _compute_analysis_json(project: Project, on_stage: Callable[[str], None] | None = None) -> dict:
     """analysis.json の中身（format と files を除く）を計算する."""
-    import numpy as np
     import soundfile as sf
 
     if on_stage:
         on_stage("structure")
     a1 = _allin1(project)
-    db = list(a1["downbeats"])
     dur = sf.info(str(project.song)).duration
+    d = _structure(project, a1, dur)
+    if on_stage:
+        on_stage("hits")
+    return dict(bpm=a1["bpm"], beats=a1["beats"], beat_positions=a1["beat_positions"],
+                attacks=_attacks(project, a1["beats"]), **d, hits=_hits(project, a1), duration=dur)
+
+
+def bar_heads(downbeats, dur: float, beat: float) -> list[float]:
+    """allin1 の小節の頭を、曲の終わり（dur）で閉じた並びにする.
+
+    allin1 は曲の終わりの数小節で拍を見失うことがあり、そのままだと最後の小節が終わりの部分ごと 1 つの長い
+    小節になって、セクションの境（サビと終わり）で切れない。最後の小節の頭から曲の終わりまでが 1.5 小節より
+    長ければ、直前の小節の長さ（最後の 8 小節の中央値）で小節の頭を補う。最後の小節は 0.5〜1.5 小節の長さで
+    曲の終わりまで伸ばす（0.5 秒に満たない端は小節にしない）。
+    """
+    import numpy as np
+
+    db = [float(t) for t in downbeats]
+    gaps = np.diff(db[-9:])
+    bar = float(np.median(gaps)) if len(gaps) else 4 * beat
+    while dur - db[-1] > 1.5 * bar:
+        db.append(db[-1] + bar)
     if db[-1] < dur - 0.5:
         db.append(dur)
+    return db
+
+
+def _structure(project: Project, a1: dict, dur: float) -> dict:
+    """allin1 の小節の頭とセクションから、小節（downbeats / bars）・セクション・フレーズを作る."""
+    import numpy as np
+
     beat = 60.0 / a1["bpm"]
+    db = bar_heads(a1["downbeats"], dur, beat)
 
     def bar_of(t):
-        """t 以降で最初の小節の頭。歌の食い込み（アウフタクト）で拍の途中から始まるセクションは次の小節に属する."""
-        return int(np.searchsorted(db, t - 0.25 * beat))
+        """t の属する小節の頭（セクションの境を小節の頭へ寄せる）.
+
+        小節の頭から 1 拍以内に始まるなら、その小節（歌い出しが拍より遅れただけ）。それより後なら、次の小節の頭の前から
+        食い込んでいる（アウフタクト）とみなして次の小節に属する.
+        """
+        return int(np.searchsorted(db, t - beat))
 
     sections = []
     for i, s in enumerate(a1["segments"]):
@@ -399,11 +431,7 @@ def _compute_analysis_json(project: Project, on_stage: Callable[[str], None] | N
     sec_bars = [(s["bar0"], s["bar1"]) for s in sections if s["bar1"] > s["bar0"]]
     phrases, vox = phrase_groups(project, db, sec_bars)
     bars = [dict(bar=i, start=db[i], end=db[i + 1], vox=round(vox[i], 3)) for i in range(len(db) - 1)]
-    if on_stage:
-        on_stage("hits")
-    return dict(bpm=a1["bpm"], beats=a1["beats"], beat_positions=a1["beat_positions"],
-                attacks=_attacks(project, a1["beats"]), downbeats=db, bars=bars, sections=sections, phrases=phrases,
-                hits=_hits(project, a1), duration=dur)
+    return dict(downbeats=db, bars=bars, sections=sections, phrases=phrases)
 
 
 HIT_KINDS = ("間のあと", "盛り上がり", "強打", "キメ", "歌い出し")
