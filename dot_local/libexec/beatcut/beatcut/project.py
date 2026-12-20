@@ -1,4 +1,4 @@
-"""プロジェクト: 曲のそばの <曲名>.beatcut/ に、曲のコピー・解析・切った版・状態（project.json）をまとめる.
+"""プロジェクト: 曲のそばの <曲名>.beatcut/ に、曲のコピー・解析・書き出した曲・状態（project.json）をまとめる.
 
 プロジェクトの中のパスはすべてプロジェクトのルートからの相対で持つので、フォルダごと動かしても開ける。
 """
@@ -242,14 +242,14 @@ def enclosing_project(path: Path) -> Path | None:
 
 
 def resolve_input(path: Path) -> tuple[Project, str, bool]:
-    """引数から（プロジェクト, タブ, 保存した版のファイルを渡されたか）を決める."""
+    """引数から（プロジェクト, タブ, 書き出した曲のファイルを渡されたか）を決める."""
     path = Path(path).resolve()
     p, tab = Project.for_input(path)
     cuts = p.state.get("cuts", {})
     if tab and tab not in cuts:
         if not path.is_dir():
-            raise ProjectError(f"{path.name} はこのプロジェクトに保存した版として記録されていません")
-        tab = ""  # 最後に見ていた版が無くなっていたら元の曲を開く
+            raise ProjectError(f"{path.name} はこのプロジェクトに書き出した曲として記録されていません")
+        tab = ""  # 最後に見ていた書き出した曲が無くなっていたら元の曲を開く
     elif tab and path.is_dir() and not (p.root / cuts[tab]["file"]).is_file():
-        tab = ""  # 最後に見ていた版のファイルが消えていても元の曲を開く
+        tab = ""  # 最後に見ていた書き出した曲のファイルが消えていても元の曲を開く
     return p, tab, bool(tab) and not path.is_dir()

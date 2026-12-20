@@ -1,4 +1,4 @@
-"""下書きの計算: おおまかな範囲（セクションの切り替え）と各つなぎ目の試した組から、実際に切る範囲を決める.
+"""下書きの計算: おおまかな範囲（セクションの切り替え）と各つなぎ目の試したカット位置から、実際に切る範囲を決める.
 
 どれも入出力を持たない純粋関数で、引数を書き換えず新しい値を返す。
 つなぎ目の鍵は、おおまかな範囲を cutter._num で書いた "12-20" の形。
@@ -57,11 +57,11 @@ def promote_trial(lst: list[dict], frm: float, to: float) -> list[dict]:
 def clean_trials(lst) -> list[dict]:
     """履歴の形を確かめて正規化する（from < to の数、memo は文字列、auto は真偽、added は数で無ければ 0.0）。違えば ValueError."""
     if not isinstance(lst, list):
-        raise ValueError("試した組は配列で渡してください")
+        raise ValueError("試したカット位置は配列で渡してください")
     out = []
     for t in lst:
         if not isinstance(t, dict):
-            raise ValueError("試した組はオブジェクトで渡してください")
+            raise ValueError("試したカット位置はオブジェクトで渡してください")
         frm, to = t.get("from"), t.get("to")
         if isinstance(frm, bool) or isinstance(to, bool) or not isinstance(frm, (int, float)) \
                 or not isinstance(to, (int, float)):
@@ -79,7 +79,7 @@ def clean_trials(lst) -> list[dict]:
 
 
 def restore(info: dict, last_bar: int) -> tuple[list[str], dict[str, tuple[float, float]]]:
-    """版の記録から（おおまかな範囲の並び, 鍵 → 組）を取り出す.
+    """書き出した曲の記録から（おおまかな範囲の並び, 鍵 → 組）を取り出す.
 
     記録に pairs があればそれを使い、無ければ joins の bar_from / bar_to を鍵にも組にもする。
     頭と終わりの範囲は記録の remove から取る。

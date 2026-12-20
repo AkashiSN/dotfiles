@@ -1,8 +1,8 @@
 """プロジェクトの画面とローカルの HTTP サーバー.
 
 1 つのサーバーで複数のプロジェクトを扱う。プロジェクトの画面・API・音声はすべて /p/<id>/ の下に置く（id は登録簿の
-短い id）。タブは元の曲（キー ""、/p/<id>/o/）と保存した版（キーは版の stem、/p/<id>/v/<stem>/）。
-画面で変えたもの（削除の編集・作った版・マーカーの状態・表示の状態・最後に開いたタブ）は、そのたびにプロジェクトへ保存する。
+短い id）。タブは元の曲（キー ""、/p/<id>/o/）と書き出した曲（キーはファイルの stem、/p/<id>/v/<stem>/）。
+画面で変えたもの（削除の編集・書き出した曲・マーカーの状態・表示の状態・最後に開いたタブ）は、そのたびにプロジェクトへ保存する。
 """
 
 from __future__ import annotations
@@ -42,10 +42,10 @@ PAGE = Path(__file__).resolve().parent.parent / "page.html"
 START = Path(__file__).resolve().parent.parent / "start.html"
 # タブのアイコン（アプリのアイコンと同じ波形）。どの画面も /favicon.svg を指す
 FAVICON = Path(__file__).resolve().parent.parent / "favicon.svg"
-# つなぐ画面（骨組みは join.html）と、画面で共有する JavaScript（common.js。自動保存・エラー表示・波形）
+# カット画面（骨組みは join.html）と、画面で共有する JavaScript（common.js。自動保存・エラー表示・波形）
 JOIN = Path(__file__).resolve().parent.parent / "join.html"
 COMMON = Path(__file__).resolve().parent.parent / "common.js"
-JOIN_TAB = "__join__"  # project.json の last_tab に入れる、つなぐ画面の印（タブのキーとは重ならない）
+JOIN_TAB = "__join__"  # project.json の last_tab に入れる、カット画面の印（タブのキーとは重ならない）
 AUDIO_TYPES = {"flac": "audio/flac", "wav": "audio/wav", "mp3": "audio/mpeg"}
 API_VERSION = 1  # アプリ（app/main.swift の probe）も同じ値を見る
 
@@ -110,7 +110,7 @@ if(D.analysis.status==='queued'||D.analysis.status==='running'){
 
 
 def tab_url(base: str, key: str) -> str:
-    """プロジェクトの下（base は /p/<id>/）のタブの URL。JOIN_TAB ならつなぐ画面."""
+    """プロジェクトの下（base は /p/<id>/）のタブの URL。JOIN_TAB ならカット画面."""
     if key == JOIN_TAB:
         return base + "join/"
     return base + ("o/" if not key else f"v/{quote(key)}/")
@@ -135,7 +135,7 @@ def _gone_page(msg: str) -> str:
 
 
 def _settings(body: dict) -> dict:
-    """画面の削除の編集（edit と版の設定に共通の形）を検めて正規化する."""
+    """画面の削除の編集（edit と書き出した曲の設定に共通の形）を検めて正規化する."""
     remove, mute = body.get("remove", []), body.get("mute", [])
     if not isinstance(remove, list) or not isinstance(mute, list):
         raise ValueError("remove / mute は文字列の並びで送ってください")
@@ -174,7 +174,7 @@ class App:
         self._views: dict[str, dict] = {}
         self._cutter: Cutter | None = None
         self.lock = threading.Lock()  # 解析の読み込みとキャッシュ
-        self.cut_lock = threading.Lock()  # つなぎ直しと版の番号
+        self.cut_lock = threading.Lock()  # つなぎ直しと書き出しの番号
         self.mlock = threading.RLock()  # マーカーの状態の読み直し〜保存（applied を取りこぼさない）
         self._seq_locks: dict[str, threading.Lock] = {}  # 宛先ごとの、自動保存の順番の確かめと書き込み
         self._seqs: dict[str, dict[str, int]] = {}  # 宛先ごとの、画面ごとの最後に書いた番号
@@ -185,7 +185,7 @@ class App:
         return not key or key in self.project.snapshot().get("cuts", {})
 
     def opens(self, key: str) -> bool:
-        """タブを開けるか（つなぐ画面はいつでも。保存した版は、記録があってファイルも残っているとき）."""
+        """タブを開けるか（カット画面はいつでも。書き出した曲は、記録があってファイルも残っているとき）."""
         return key == JOIN_TAB or self.has(key) and self.file(key).is_file()
 
     def file(self, key: str) -> Path:
@@ -198,7 +198,7 @@ class App:
             return self._data[key]
 
     def view(self, key: str) -> dict:
-        """タブの音の波形とスペクトログラム。元の曲は凍結した view.json、版はその音から作る."""
+        """タブの音の波形とスペクトログラム。元の曲は凍結した view.json、書き出した曲はその音から作る."""
         with self.lock:
             if key not in self._views:
                 self._views[key] = analysis.load_view(self.project) if not key else analysis.view_of(self.file(key))
@@ -210,17 +210,17 @@ class App:
         return self._cutter
 
     def marker_state(self, key: str) -> MarkerState:
-        """タブのマーカーの状態。初めて開いた版では最初の状態を書くので、マーカーの保存と同じ鍵の中で読む."""
+        """タブのマーカーの状態。初めて開いた書き出した曲では最初の状態を書くので、マーカーの保存と同じ鍵の中で読む."""
         with self.mlock:
             return load_state(self.project, key)
 
     def tab_summary(self, key: str) -> dict:
         """タブの見出しの中身。マーカーの本数は、画面で選んでいる fps（表示の状態。既定 23.976）で打つフレームの数.
 
-        まだ開いていない版のマーカーの状態は、元の曲から写したもの（保存はしない。写すのは版を初めて開いたとき）。
+        まだ開いていない書き出した曲のマーカーの状態は、元の曲から写したもの（保存はしない。写すのは書き出した曲を初めて開いたとき）。
         """
         if key and not self.file(key).is_file():
-            raise ProjectError(f"保存した版 {key} のファイルがありません")
+            raise ProjectError(f"書き出した曲 {key} のファイルがありません")
         d = self.data(key)
         with self.mlock:
             st = load_state(self.project, key, save=False)
@@ -230,7 +230,7 @@ class App:
                     markers=n, applied=st.applied is not None and st.applied == state_hash(d, st))
 
     def summary(self) -> dict:
-        """プロジェクトの見出しとタブの一覧。開けない版（ファイルを消したなど）は missing のタブにして、ほかのタブは出す."""
+        """プロジェクトの見出しとタブの一覧。開けない書き出した曲（ファイルを消したなど）は missing のタブにして、ほかのタブは出す."""
         s = self.project.snapshot()
         tabs = []
         for k in [""] + list(s.get("cuts", {})):
@@ -255,14 +255,14 @@ class App:
         return dict(p["card"], id=p["id"], url=f"{self.base}preview/{p['id']}.flac", settings=p["settings"])
 
     def payload(self, key: str) -> dict:
-        if key and not self.file(key).is_file():  # 読み込み済みの解析が残っていても、ファイルを消した版は開かない
-            raise ProjectError(f"保存した版 {key} のファイルがありません")
+        if key and not self.file(key).is_file():  # 読み込み済みの解析が残っていても、ファイルを消した書き出した曲は開かない
+            raise ProjectError(f"書き出した曲 {key} のファイルがありません")
         p = dict(self.data(key))
         p.update(self.view(key))
         st = self.marker_state(key)
         summary = self.summary()
         view = summary.pop("view").get(key, {})
-        summary.pop("edit"), summary.pop("previews")  # 切る設定と試聴はつなぐ画面の payload が持つ
+        summary.pop("edit"), summary.pop("previews")  # 切る設定と試聴はカット画面の payload が持つ
         p.update(key=key, name=key or self.project.song.stem, src="audio", base=self.base, project=summary,
                  markers=dict(st.to_dict(), state_hash=state_hash(self.data(key), st)), view=view)
         return p
@@ -303,9 +303,9 @@ class App:
             cur = load_state(self.project, key)
         return dict(r, state_hash=state_hash(self.data(key), cur), applied=cur.applied)
 
-    # 版 -------------------------------------------------------------------------------
+    # プレビュー -------------------------------------------------------------------------------
     def make_preview(self, settings: dict) -> dict:
-        """設定どおりにつなぎ、前の版と音が違えば previews/<id>.flac に置いて previews に記録する."""
+        """設定どおりにつなぎ、前のプレビューと音が違えば previews/<id>.flac に置いて previews に記録する."""
         if not settings["remove"] and not settings["trim"]:
             raise ValueError("削除する範囲がありません")
         self._ensure_extra_stems(settings["mute"])
@@ -321,7 +321,7 @@ class App:
             same = next((p["id"] for p in previews if p["hash"] == h), None)
             if same:
                 dst = self.project.previews_dir / f"{same}.flac"
-                if not dst.is_file():  # 音声を消した版は、同じ音（ハッシュが同じ）なので今つないだ音で置き直す
+                if not dst.is_file():  # 音声を消したプレビューは、同じ音（ハッシュが同じ）なので今つないだ音で置き直す
                     self._write_flac(c, out, dst)
                 return dict(same=same)
             pid = str(max((int(p["id"]) for p in previews), default=0) + 1)
@@ -359,18 +359,18 @@ class App:
         tmp.replace(dst)
 
     def preview_file(self, pid: str) -> Path:
-        """版の音声 previews/<id>.flac。消えていれば作り直し方を添えた ProjectError."""
+        """プレビューの音声 previews/<id>.flac。消えていれば作り直し方を添えた ProjectError."""
         self.preview(pid)
         f = self.project.previews_dir / f"{pid}.flac"
         if not f.is_file():
-            raise ProjectError(f"版 {pid} の音声がありません: previews/{pid}.flac"
+            raise ProjectError(f"プレビュー {pid} の音声がありません: previews/{pid}.flac"
                                "（同じ設定でもう一度「プレビューを作る」と置き直す）")
         return f
 
     def preview(self, pid: str) -> dict:
         p = next((p for p in self.project.snapshot().get("previews", []) if p["id"] == pid), None)
         if p is None:
-            raise KeyError(f"版 {pid} はありません")
+            raise KeyError(f"プレビュー {pid} はありません")
         return p
 
     def save_preview(self, pid: str) -> dict:
@@ -383,7 +383,7 @@ class App:
         print(f"保存: {dst}" + ("" if written else "（同じ中身のファイルがあるので書き出さなかった）"), file=sys.stderr)
         return dict(path=str(dst), written=written, tab=self.tab_url(dst.stem))
 
-    # つなぐ画面 ---------------------------------------------------------------------------
+    # カット画面 ---------------------------------------------------------------------------
     # 下書き = edit.remove（おおまかな範囲）のつなぎ目を、trials のその鍵の 1 位の組に置き換えたもの。
     # 下書きは探索せず（search=False）にそのままつなぐ
     def _last_bar(self) -> int:
@@ -399,7 +399,7 @@ class App:
         return self.project.previews_dir / "listen"
 
     def join_payload(self) -> dict:
-        """つなぐ画面のデータ: 元の曲の解析と波形に、下書き・試した組・つなぎ目・保存した版を足したもの."""
+        """カット画面のデータ: 元の曲の解析と波形に、下書き・試したカット位置・つなぎ目・書き出した曲を足したもの."""
         import soundfile as sf
 
         p = dict(self.data(""))
@@ -474,19 +474,19 @@ class App:
         remove = draft.actual_remove(edit["remove"], trials, last)
         spans = [(a, b) for a, b in _parse_ranges(remove) if draft._is_joint(a, b, last)]
         if len(spans) != len(keys):
-            raise ValueError("つなげません: 選んだ組が隣の範囲と接して、範囲が 1 つにまとまります。組か範囲を変えてください")
+            raise ValueError("つなげません: 選んだカット位置が隣のカット範囲と接して、範囲が 1 つにまとまります。カット位置か範囲を変えてください")
         return remove, [{"key": k, "from": float(a), "to": float(b)} for k, (a, b) in zip(keys, spans)]
 
     def listen(self, key: str, frm: float, to: float) -> dict:
         """下書きのつなぎ目 key だけを組 frm-to に置き換えてつなぎ、そのつなぎ目の前後 4 秒を試聴の音にする.
 
-        曲全体を版と同じ方法でつないでから切り出すので、同じ組の並びで保存した版のその部分とサンプル単位で同じ。
+        曲全体を書き出しと同じ方法でつないでから切り出すので、同じ組の並びで書き出した曲のその部分とサンプル単位で同じ。
         同じ下書きの音が既にあれば作らない。つなげなければ ValueError（履歴は変えない）。
         """
         frm, to = float(frm), float(to)
         edit, last = self.project.snapshot()["edit"], self._last_bar()
         if key not in draft.interior_keys(edit["remove"], last):
-            raise ValueError(f"つなぎ目 {key} は今の下書きにありません")
+            raise ValueError(f"カット範囲 {key} は今の下書きにありません")
         if not 0 < frm < to < last:
             raise ValueError(f"組 {frm:g}-{to:g} はつなげません: 小節 0〜{last} の内側で、前が後ろより先になるように")
         self._ensure_extra_stems(edit["mute"])
@@ -496,7 +496,7 @@ class App:
             edit = s["edit"]
             keys = draft.interior_keys(edit["remove"], last)
             if key not in keys:
-                raise ValueError(f"つなぎ目 {key} は今の下書きにありません")
+                raise ValueError(f"カット範囲 {key} は今の下書きにありません")
             trials = dict(s.get("trials", {}), **{key: [{"from": frm, "to": to}]})
             remove, _ = self._draft(edit, trials, last)
             lid = self._listen_id(remove, edit, key, analysis.fingerprint(self.project))
@@ -536,7 +536,7 @@ class App:
         return f
 
     def save_version(self, label: str) -> dict:
-        """今の下書きを探索せずにつなぎ、名前 label と各つなぎ目の組を付けて版に保存する."""
+        """今の下書きを探索せずにつなぎ、名前 label と各つなぎ目の組を付けて曲を書き出す."""
         edit = self.project.snapshot()["edit"]
         self._ensure_extra_stems(edit["mute"])
         self._suggest_missing()
@@ -560,7 +560,7 @@ class App:
         return dict(path=str(dst), written=written, tab=self.tab_url(dst.stem), pairs=pairs, trials=trials)
 
     def restore(self, cut_key: str) -> dict:
-        """保存した版の下書きへ戻す: おおまかな範囲と詳細設定を版の値にし、版の組を各つなぎ目の 1 位にする."""
+        """書き出した曲の下書きへ戻す: おおまかな範囲と詳細設定をその曲の値にし、書き出しに使った組を各つなぎ目の 1 位にする."""
         info = self.project.snapshot()["cuts"][cut_key]
         rough, pairs = draft.restore(info, self._last_bar())
 
@@ -673,7 +673,7 @@ class Hub:
         return dict(id=pid, url=app.tab_url(tab), analysis=st)
 
     def open_input(self, path: Path) -> dict:
-        """曲・プロジェクト・保存した版のパスを開く（resolve_input と同じ扱い）。要れば解析を待ち行列へ入れる."""
+        """曲・プロジェクト・書き出した曲のパスを開く（resolve_input と同じ扱い）。要れば解析を待ち行列へ入れる."""
         project, tab, _ = resolve_input(path)
         pid, app = self._register(project)
         return self._opened(pid, app, tab)

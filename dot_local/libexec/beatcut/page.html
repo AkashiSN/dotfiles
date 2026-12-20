@@ -51,14 +51,14 @@ a{color:var(--acc)}
 #picker kbd{font:11px ui-monospace,monospace;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;background:var(--card)}
 </style>
 <main>
-<div class="ptop" id="ptop"><a href="/" class="mut" title="最近のプロジェクトの一覧">← プロジェクト一覧へ</a><b id="pname">__TITLE__</b><span class="mut" id="psong"></span><span class="seg"><a id="goJoin" title="削除する範囲を決めてつなぐ画面">つなぐ</a><span class="on">マーカー</span></span><label class="mut">打つ版 <select id="verSel" title="マーカーを打つ曲（元の曲か、保存した版）"></select></label><span class="mut" id="saveSt">変更は自動で保存</span></div>
+<div class="ptop" id="ptop"><a href="/" class="mut" title="最近のプロジェクトの一覧">← プロジェクト一覧へ</a><b id="pname">__TITLE__</b><span class="mut" id="psong"></span><span class="seg"><a id="goJoin" title="カット範囲を決める画面">カット</a><span class="on">マーカー</span></span><label class="mut">打つ曲 <select id="verSel" title="マーカーを打つ曲（元の曲か、書き出した曲）"></select></label><span class="mut" id="saveSt">変更は自動で保存</span></div>
 <p class="sub" id="sub"></p>
 <div class="ctl"><button id="pp">▶ 再生</button><span id="now">0:00.0 / bar 0</span>
 <span style="margin-left:12px">表示</span><button id="zout" title="縮小">−</button><button id="zin" title="拡大">＋</button><button id="zfit">全体</button><span class="hint" id="zl">×1</span>
 <label style="margin-left:12px">音量 <input type="range" id="vol" min="0" max="1" step="0.01" value="0.8" style="vertical-align:middle;width:110px"></label>
 <span class="hint" id="hover"></span></div>
 <audio id="au" preload="auto"></audio>
-<div id="origp" hidden><div class="lname" id="olabel">元の曲（暗い所 = 削除した所。帯の色はセクション。クリックで元の曲のその所を聴く）</div>
+<div id="origp" hidden><div class="lname" id="olabel">元の曲（暗い所 = カットした所。帯の色はセクション。クリックで元の曲のその所を聴く）</div>
 <div class="wrap"><canvas id="omap"></canvas></div></div>
 <div id="scroller"><div class="wrap" id="wrap">
 <div class="lname" id="wlabel">波形（クリックでその位置から再生）</div><canvas id="cv"></canvas>
@@ -110,23 +110,23 @@ fps <select id="bFps"><option value="23.976" selected>23.976</option><option val
 <script>
 const D=__DATA__;
 addEventListener('pagehide',saveQueue.flush);addEventListener('beforeunload',saveQueue.flush);
-// このサーバーの中へのリンク（タブ・保存した版）をそのまま押したら、保存が終わるのを待ってから移る（移った先の画面が保存の
+// このサーバーの中へのリンク（タブ・書き出した曲）をそのまま押したら、保存が終わるのを待ってから移る（移った先の画面が保存の
 // 前の状態を読まない）。サーバーが応えないときは 5 秒で諦めて移る（残りは pagehide の flush が送る）。新しいタブで開くときは送り切るだけ
 document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href]');if(!a||a.origin!==location.origin||a.download)return;
 if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||(a.target&&a.target!=='_self')){saveQueue.flush();return}
 e.preventDefault();Promise.race([saveQueue.drain(),new Promise(r=>setTimeout(r,5000))]).then(()=>location.href=a.href)},true);
-// ---------- 見出し: つなぐ画面への切り替えと、打つ版の選択 ----------
+// ---------- 見出し: カット画面への切り替えと、打つ曲の選択 ----------
 $('goJoin').href=D.base+'join/';
 const verUrl=k=>k===''?D.base+'o/':D.base+'v/'+encodeURIComponent(k)+'/';
 function renderTabs(){const P=D.project;if(!P)return;
 const stem=P.tabs[0].label;$('pname').textContent=P.name;$('psong').textContent=`元の曲 ${P.song.split('/').pop()} ・ ${fmt(P.tabs[0].duration)}`;
 const sel=$('verSel');sel.innerHTML='';P.tabs.forEach(t=>{const short=!t.key?'元の曲':t.label.startsWith(stem+'_')?t.label.slice(stem.length+1):t.label;
 const o=document.createElement('option');o.value=t.key;o.title=t.label;
-// 開けない版（ファイルを消したなど）は選べない項目にして、そのことだけ出す
+// 開けない書き出した曲（ファイルを消したなど）は選べない項目にして、そのことだけ出す
 if(t.missing){o.disabled=true;o.textContent=short+'（ファイルがありません）'}
 else o.textContent=short+` ・ マーカー ${t.markers} 本`+(t.applied?' ・ Resolve 済':t.markers?' ・ 未反映':'');
 sel.append(o)});sel.value=D.key}
-// 版を選んだら、保存が終わるのを待ってからその版のマーカー画面へ移る（移った先が保存の前の状態を読まない）
+// 書き出した曲を選んだら、保存が終わるのを待ってからその曲のマーカー画面へ移る（移った先が保存の前の状態を読まない）
 $('verSel').onchange=e=>{const k=e.target.value;Promise.race([saveQueue.drain(),new Promise(r=>setTimeout(r,5000))]).then(()=>location.href=verUrl(k))};
 async function reloadProject(){try{D.project=await fetch(D.base+'api/project').then(x=>x.json());renderTabs()}catch(e){}}
 const au=$('au');au.src=D.src;
@@ -140,7 +140,7 @@ let CUTS=[],CUTT=[];  // 映像の切り替え点（曲のフレーム / 秒。t
 function pos(b){const i=Math.floor(b);if(i>=DB.length-1)return DB[DB.length-1];return DB[i]+(b-i)*(DB[i+1]-DB[i])}
 function barAt(t,half){let i=DB.findIndex(x=>x>t);if(i<0)i=DB.length;i-=1;if(i<0)return 0;const f=(t-DB[i])/((DB[i+1]||T)-DB[i]);return half?i+Math.round(f*2)/2:i+Math.round(f)}
 function barExact(t){let i=DB.findIndex(x=>x>t);if(i<0)i=DB.length;i-=1;if(i<0)return 0;return i+(t-DB[i])/((DB[i+1]||T)-DB[i])}
-$('sub').textContent=`${Math.round(D.bpm)} BPM ・ ${D.bars.length} 小節 ・ ${fmt(T)}`+(D.cut_from?` ・ ${D.cut_from.song} を切った版（削除 ${D.cut_from.remove.join(', ')||'なし'}${D.cut_from.mute.length?' ・ 楽器を消す '+D.cut_from.mute.join(', '):''}）。拍と音ハメの候補は元の曲の解析をこの版の時刻へ移したもの。小節番号はこの版の頭から数え直している。赤い線がつなぎ目`:'');
+$('sub').textContent=`${Math.round(D.bpm)} BPM ・ ${D.bars.length} 小節 ・ ${fmt(T)}`+(D.cut_from?` ・ ${D.cut_from.song} から書き出した曲（カット ${D.cut_from.remove.join(', ')||'なし'}${D.cut_from.mute.length?' ・ 楽器を消す '+D.cut_from.mute.join(', '):''}）。拍と音ハメの候補は元の曲の解析をこの曲の時刻へ移したもの。小節番号はこの曲の頭から数え直している。赤い線がつなぎ目`:'');
 function block(el,t0,t1,txt,col,cb){const d=document.createElement('div');d.style.left=pct(t0);d.style.width=`calc(${pct(t1-t0)} - 2px)`;d.style.background=col;d.title=txt+` (${fmt(t0)}–${fmt(t1)})`;
 d.textContent=txt;d.onclick=cb;el.appendChild(d)}
 // セクションは小節の頭で描く（削除も小節の頭で切るので揃う）。拍の途中からの歌い出しは説明に出す
@@ -395,7 +395,7 @@ if(au.readyState>=1)restoreView();else{let done=false;const once=()=>{if(!done){
 au.addEventListener('seeked',()=>saveView());au.addEventListener('pause',()=>saveView());
 $('bRes').hidden=$('bExp').hidden=false;
 
-// ---------- 切った版のタブ: 元の曲の全体マップ（削除した所を暗くする）と、つなぎ目ごとの削除した小節 ----------
+// ---------- 書き出した曲のタブ: 元の曲の全体マップ（削除した所を暗くする）と、つなぎ目ごとの削除した小節 ----------
 const OF=D.cut_from?.orig,oa=$('oa'),omap=$('omap');
 const barTxt=(a,b)=>`${+a}–${+b}`;
 function drawOrig(){const[c,w,h]=setupCv(omap);const fg=getComputedStyle(document.body).color,OT=OF.duration,x=t=>w*t/OT,SB=13;
@@ -406,19 +406,19 @@ c.globalAlpha=.45;c.fillStyle=fg;const P=OF.peaks,n=P.length,wy=SB+2,wh=h-wy-2;f
 // 削除した所: 暗くし（暗い地では地の色を重ね、明るい地では灰色を重ねる）、両端に赤い縁、真ん中に ✂ と小節
 const dark=matchMedia('(prefers-color-scheme:dark)').matches,bg=getComputedStyle(document.body).backgroundColor;OF.removed.forEach(([t0,t1,b0,b1])=>{const a=x(t0),b=x(t1);c.globalAlpha=dark?.72:.32;c.fillStyle=dark?bg:'#44403c';c.fillRect(a,0,b-a,h);
 c.globalAlpha=1;c.fillStyle='#dc2626';c.fillRect(a,0,1.5,h);c.fillRect(b-1.5,0,1.5,h);c.fillStyle=fg;c.font='11px -apple-system,sans-serif';c.textAlign='center';
-const full=`✂ 削除 bar ${barTxt(b0,b1)}`,txt=b1>b0&&c.measureText(full).width+8<b-a?full:c.measureText('✂ 削除').width+8<b-a?'✂ 削除':b-a>14?'✂':'';if(txt)c.fillText(txt,(a+b)/2,wy+wh/2+4);c.textAlign='left'});
+const full=`✂ カット bar ${barTxt(b0,b1)}`,txt=b1>b0&&c.measureText(full).width+8<b-a?full:c.measureText('✂ カット').width+8<b-a?'✂ カット':b-a>14?'✂':'';if(txt)c.fillText(txt,(a+b)/2,wy+wh/2+4);c.textAlign='left'});
 if(oa.currentSrc&&(oa.currentTime>0||!oa.paused)){c.globalAlpha=1;c.fillStyle=cssVar('--ph');c.fillRect(x(oa.currentTime)-1,0,2,h)}}
-if(OF){$('origp').hidden=false;$('wlabel').textContent='切った版の波形（クリックでその位置から再生。つなぎ目に ✂ と削除した小節）';
+if(OF){$('origp').hidden=false;$('wlabel').textContent='書き出した曲の波形（クリックでその位置から再生。つなぎ目に ✂ とカットした小節）';
 const oT=e=>{const r=omap.getBoundingClientRect();return OF.duration*Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))};
 omap.addEventListener('click',e=>{const t=oT(e);if(!oa.currentSrc){oa.src=D.base+'o/audio';oa.addEventListener('loadedmetadata',()=>play(oa,t),{once:true});oa.load()}else play(oa,t)});
-omap.addEventListener('mousemove',e=>{const t=oT(e),r=OF.removed.find(([a,b])=>a<=t&&t<b);$('hover').textContent=`元の曲 ${fmt(t)}`+(r?` ・ 削除した所（bar ${barTxt(r[2],r[3])}、${fmt(r[0])}–${fmt(r[1])}）`:'')});
+omap.addEventListener('mousemove',e=>{const t=oT(e),r=OF.removed.find(([a,b])=>a<=t&&t<b);$('hover').textContent=`元の曲 ${fmt(t)}`+(r?` ・ カットした所（bar ${barTxt(r[2],r[3])}、${fmt(r[0])}–${fmt(r[1])}）`:'')});
 omap.addEventListener('mouseleave',()=>$('hover').textContent='');
 ['play','pause','seeked'].forEach(ev=>oa.addEventListener(ev,drawOrig));
 (function otick(){if(!oa.paused)drawOrig();requestAnimationFrame(otick)})();
 drawOrig();addEventListener('resize',drawOrig);
-// つなぎ目のラベル（切った版の波形の上端。右端に近いものは線の左に出す）
+// つなぎ目のラベル（書き出した曲の波形の上端。右端に近いものは線の左に出す）
 (D.cut_from.cut_joins||[]).forEach(j=>{const d=document.createElement('div');d.className='jl'+(j.t_out>T*.75?' l':'');d.style.left=pct(j.t_out);
-d.textContent=`✂ bar ${barTxt(j.bar_from,j.bar_to)} を削除`;d.title=`元の曲 ${fmt(j.t_from)}–${fmt(j.t_to)}（${(j.t_to-j.t_from).toFixed(1)} 秒）`;$('joins').appendChild(d)});
+d.textContent=`✂ bar ${barTxt(j.bar_from,j.bar_to)} をカット`;d.title=`元の曲 ${fmt(j.t_from)}–${fmt(j.t_to)}（${(j.t_to-j.t_from).toFixed(1)} 秒）`;$('joins').appendChild(d)});
 // 波形の上端に合わせる（上の説明の折り返しで波形の位置が変わるので、wrap の大きさが変わるたびに置き直す）
 const placeJl=()=>{const y=cv.offsetTop+3+'px';document.querySelectorAll('.jl').forEach(d=>d.style.top=y)};placeJl();
 if(window.ResizeObserver)new ResizeObserver(placeJl).observe($('wrap'));addEventListener('resize',placeJl)}
