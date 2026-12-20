@@ -65,6 +65,8 @@
 #     手元 PC のブラウザ側で続く。
 #   - エラーと警告は stderr に出し、TTY があれば Enter 待ちで読める時間を作る
 #     (止めないと popup が閉じてしまい理由を読めない)。
+#   - **xdg-open が無いときは警告する (Linux)。** mo は xdg-open 経由でブラウザを開くので、
+#     無いと何も起きないまま popup が閉じる。
 #   - **$BROWSER が空のときは警告する。** popup は herdr サーバ起動時の環境を継承するため、
 #     portfwd 非対象のセッションでサーバを起動していると mo は起動するのにブラウザが開かない。
 #     一瞬で popup が閉じると原因不明になるので、その場で理由と URL を出す。
@@ -191,6 +193,15 @@ trap 'rm -f "$out"' EXIT
 if ! mo --port "$port" --target "$group" --open ${files[@]+"${files[@]}"} >"$out" 2>&1; then
 	die "mo を起動できませんでした:
 $(head -20 "$out")"
+fi
+
+# Linux の mo は xdg-open が無いとブラウザを開かず、エラーも出さずに終わる
+if [ "$(uname -s)" = Linux ] && ! command -v xdg-open >/dev/null 2>&1; then
+	printf 'herdr-mo: xdg-open が無いため、mo はブラウザを開けません。\n' >&2
+	printf '  mo 自体は起動しています: http://localhost:%s/%s\n' "$port" "$group" >&2
+	printf '  xdg-utils を入れてください (sudo apt-get install --no-install-recommends xdg-utils)。\n' >&2
+	pause
+	exit 0
 fi
 
 # shellcheck disable=SC2016  # メッセージ中の $BROWSER は変数名そのものを見せている
