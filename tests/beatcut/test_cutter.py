@@ -176,3 +176,27 @@ def test_breath_missed_by_roformer_is_not_left_before_the_join(tmp_path):
     got = out[:, i0 - s:i1 - s]
     without = y.T[:, i0:i1]  # 息を足す前の曲
     assert np.sqrt(np.mean((got - without) ** 2)) < 0.1 * np.sqrt(np.mean(breath[i0:i1] ** 2))
+
+
+def test_fixed_joins_are_recorded_per_range(tmp_path, monkeypatch):
+    p = fixture.make_project(tmp_path, seconds=60.0)
+    Cutter(p).render(["8-12", "20-24"], search=False)
+    rec = json.loads((p.analysis_dir / "joins.json").read_text())
+    assert joins_key(["8-12"], False) in rec and joins_key(["20-24"], False) in rec
+    c = Cutter(p)
+    monkeypatch.setattr(c, "_search", lambda *a, **k: pytest.fail("searched again"))
+    c.render(["8-12"], search=False)  # 別の組み合わせでも同じ範囲の記録を使う
+
+
+def test_fixed_join_audio_does_not_depend_on_other_joins(tmp_path):
+    p = fixture.make_project(tmp_path, seconds=60.0)
+    a, ja, _ = Cutter(p).render(["8-12"], search=False)
+    b, jb, _ = Cutter(p).render(["8-12", "20-24"], search=False)
+    i, w = int(round(ja[0]["t_out"] * fixture.SR)), 4 * fixture.SR
+    assert np.array_equal(a[:, i - w:i + w], b[:, i - w:i + w])
+
+
+def test_suggest_returns_pair_within_one_bar(tmp_path):
+    p = fixture.make_project(tmp_path, seconds=40.0)
+    ia, ib = Cutter(p).suggest(["8-12"], "8-12")
+    assert abs(ia - 8) <= 1 and abs(ib - 12) <= 1

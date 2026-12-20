@@ -238,39 +238,40 @@ class Cutter:
         # 歌を止めている間の伴奏 = 元の音 − Demucs の歌（BS-RoFormer が拾わない息や子音も除く）
         acc = y - self.hvoc
 
-        last = len(db) - 1  # 最後の小節の終わり（曲の終わり）
-        ranges = _parse_ranges(remove)
-        # 曲の頭から・曲の終わりまでの削除は、つながずにそこから始める / そこで終える
-        if ranges and ranges[0][0] <= 0 and ranges[0][1] >= last:
-            raise ValueError("残る部分がありません")
-        start, end = 0.0, dur
-        if ranges and ranges[0][0] <= 0:
-            start = pos(ranges.pop(0)[1])
-        if ranges and ranges[-1][1] >= last:
-            end = pos(ranges.pop()[0])
-        if not start < end:
-            raise ValueError("残る部分がありません")
+        ranges, start, end = self._span(remove)
 
-        # つなぎ目の決定は、同じ削除範囲・探索の指定なら記録したものを使う（探索の計算は環境で僅かにずれうる）
-        key = joins_key(remove, search)
+        # つなぎ目の決定は、同じ削除範囲・探索の指定なら記録したものを使う（探索の計算は環境で僅かにずれうる）。
+        # 探索しないとき（search=False）は範囲ごとに記録し、ほかの範囲の有無で決定が変わらないようにする
         jp = _joins_path(self.project)
+        keys = ([joins_key([f"{_num(a)}-{_num(b)}"], False) for a, b in ranges] if not search
+                else [joins_key(remove, search)])
+        size = len(ranges) if search else 1
 
         def recorded():
             rec = json.loads(jp.read_text(encoding="utf-8")) if jp.is_file() else {}
             # ほかの解析や、前の選び方の記録は捨てる
             rec = {k: v for k, v in rec.items() if v.get("analysis") == self.fingerprint and v.get("method") == JOIN_METHOD}
-            c = rec.get(key, {}).get("chosen")
-            return rec, (c if c is not None and len(c) == len(ranges) else None)
+            got = []
+            for k in keys:
+                c = rec.get(k, {}).get("chosen")
+                got.append(c if c is not None and len(c) == size else None)
+            return rec, got
 
-        chosen = recorded()[1]
-        if chosen is None:
-            found = self._search(ranges, search, start, end)  # 探索は重いので、鍵の外で計算する
+        got = recorded()[1]
+        # 記録の無い鍵の分だけ探索する（探索は重いので、鍵の外で計算する）
+        found = {i: self._search(ranges if search else [ranges[i]], search, start, end)
+                 for i, c in enumerate(got) if c is None}
+        if found:
             with project_lock(self.project.root):  # ほかのキーの記録を取りこぼさないよう、読み直してから書く
-                rec, chosen = recorded()
-                if chosen is None:
-                    chosen = found
-                    rec[key] = dict(analysis=self.fingerprint, method=JOIN_METHOD, chosen=found)
-                    write_json_atomic(jp, rec)
+                rec, got = recorded()
+                for i, f in found.items():
+                    if got[i] is None:
+                        got[i] = f
+                        rec[keys[i]] = dict(analysis=self.fingerprint, method=JOIN_METHOD, chosen=f)
+                write_json_atomic(jp, rec)
+        chosen = got[0] if search else [g[0] for g in got]
+        if not search:
+            self._check_gaps(ranges, chosen)
 
         joins = []
         for c in chosen:
@@ -278,6 +279,37 @@ class Cutter:
                               vocal_out=round(c["ra"], 3), vocal_in=round(c["rb"], 3),
                               vocal_level=round(c["vcost"], 3)))
         return self._assemble(y, voc, inst, acc, joins, start, end, xfade_ms, trim_silence)
+
+    def _span(self, remove):
+        """削除範囲から、つなぐ範囲（曲の頭・終わりの削除を除く）と、残す部分の始まり・終わり（秒）を決める."""
+        last = len(self.db) - 1  # 最後の小節の終わり（曲の終わり）
+        ranges = _parse_ranges(remove)
+        # 曲の頭から・曲の終わりまでの削除は、つながずにそこから始める / そこで終える
+        if ranges and ranges[0][0] <= 0 and ranges[0][1] >= last:
+            raise ValueError("残る部分がありません")
+        start, end = 0.0, self.dur
+        if ranges and ranges[0][0] <= 0:
+            start = self.pos(ranges.pop(0)[1])
+        if ranges and ranges[-1][1] >= last:
+            end = self.pos(ranges.pop()[0])
+        if not start < end:
+            raise ValueError("残る部分がありません")
+        return ranges, start, end
+
+    def _check_gaps(self, ranges, chosen):
+        """隣り合うつなぎ目の合成区間が重ならない（間が 2W 以上ある）ことを確かめる."""
+        for i in range(1, len(chosen)):
+            if chosen[i]["ta"] - self.W < chosen[i - 1]["tb"] + self.W:
+                a, b = ranges[i]
+                raise ValueError(f"範囲 {a:g}-{b:g} はつなげません: 小節は 0〜{len(self.db) - 1} で、つなぎ目の前後には残す部分が "
+                                 f"{self.W:.1f} 秒ずつ（2 つのつなぎ目の間は {2 * self.W:.1f} 秒）要ります。範囲を広げて"
+                                 "曲の頭・終わりや隣の範囲とまとめるか、間を空けてください")
+
+    def suggest(self, remove, rng):
+        """remove 全体の頭・終わりの削り方の下で、範囲 rng を前後 1 小節から探した (ia, ib)（小節）を返す。記録はしない."""
+        _, start, end = self._span(remove)
+        found = self._search(_parse_ranges([rng]), True, start, end)[0]
+        return found["ia"], found["ib"]
 
     def _search(self, ranges, search, start, end):
         """削除範囲ごとのつなぎ目（前後 1 小節ずらした組から、和音・音色と歌の途切れ目でいちばん良いもの）を選ぶ.
