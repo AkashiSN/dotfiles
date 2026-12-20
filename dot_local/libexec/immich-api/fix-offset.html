@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fix-offset の確認</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9; --panel: #ffffff; --fg: #1d2330; --muted: #5d6675; --line: #d8dce3;
+  --accent: #c2410c; --accent-bg: #fff1e8; --ok: #15803d; --ok-bg: #e7f6ec; --err: #b91c1c;
+  --btn: #eef0f4; --btn-on: #1d2330; --btn-on-fg: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171c; --panel: #1c2027; --fg: #e6e9ef; --muted: #9aa3b2; --line: #333a45;
+    --accent: #fb923c; --accent-bg: #2e1f14; --ok: #4ade80; --ok-bg: #15281c; --err: #f87171;
+    --btn: #2a3039; --btn-on: #e6e9ef; --btn-on-fg: #14171c;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+header { position: sticky; top: 0; z-index: 2; background: var(--panel); border-bottom: 1px solid var(--line); padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; }
+header h1 { font-size: 16px; margin: 0; }
+.counts { display: flex; gap: 14px; color: var(--muted); }
+.counts b { color: var(--fg); }
+.filters { display: flex; gap: 10px; align-items: center; margin-left: auto; }
+select, button { font: inherit; color: var(--fg); background: var(--btn); border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; }
+button { cursor: pointer; }
+button:disabled { opacity: .5; cursor: wait; }
+main { padding: 12px 16px 40px; }
+.empty { color: var(--muted); padding: 24px 0; }
+section.group { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin: 0 0 14px; padding: 10px 12px; }
+section.group.confirmed { border-color: var(--ok); }
+.ghead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 8px; }
+.ghead h2 { font-size: 15px; margin: 0; }
+.ghead .meta { color: var(--muted); }
+.ghead .state { color: var(--ok); font-weight: 600; }
+.ghead button.confirm { margin-left: auto; }
+section.group.confirmed button.confirm { background: var(--ok-bg); }
+.gerr { color: var(--err); margin: 0 0 6px; }
+.cards { display: flex; flex-wrap: wrap; gap: 8px; }
+.card { width: 168px; border: 1px solid var(--line); border-radius: 6px; padding: 6px; font-size: 12px; }
+.card.cand { border: 2px solid var(--accent); background: var(--accent-bg); }
+.card.excluded { opacity: .45; }
+.card .thumb { display: block; width: 100%; aspect-ratio: 4 / 3; background: var(--line); border-radius: 4px; overflow: hidden; }
+.card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.card .name { font-weight: 600; margin-top: 4px; word-break: break-all; }
+.card .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+.card .fixed { color: var(--accent); font-variant-numeric: tabular-nums; font-weight: 600; }
+.card .done { color: var(--ok); font-weight: 600; }
+.seg { display: flex; margin-top: 4px; }
+.seg button { flex: 1; padding: 2px 0; border-radius: 0; }
+.seg button:first-child { border-radius: 6px 0 0 6px; }
+.seg button:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+.seg button[aria-pressed="true"] { background: var(--btn-on); color: var(--btn-on-fg); }
+#more { height: 1px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>撮影時刻が 9 時間先の写真の確認</h1>
+  <div class="counts" id="counts"></div>
+  <div class="filters">
+    <label>カメラ <select id="f-camera"></select></label>
+    <label>年 <select id="f-year"></select></label>
+    <label><input type="checkbox" id="f-open"> 未確認だけ</label>
+  </div>
+</header>
+<main>
+  <div id="list"></div>
+  <div id="more"></div>
+</main>
+<script>
+"use strict";
+const D = __DATA__;
+const IMMICH = __IMMICH__;
+const CHUNK = 20;
+
+const excluded = new Set(D.excluded || []);
+const confirmed = new Set(D.confirmed || []);
+const written = new Set(D.written || []);
+const nCandidates = Object.values(D.assets).filter(a => a.candidate).length;
+
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k in e) e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids) if (k != null) e.append(k);
+  return e;
+}
+
+// ISO の時刻を日本時間の "YYYY-MM-DD HH:MM:SS" にする。
+function jst(iso) {
+  const t = new Date(iso);
+  if (isNaN(t)) return iso || "";
+  return new Date(t.getTime() + 9 * 3600e3).toISOString().slice(0, 19).replace("T", " ");
+}
+
+// key は "カメラ|番号の範囲|日付"。
+function parts(g) {
+  const p = g.key.split("|");
+  return {range: p[p.length - 2], date: p[p.length - 1]};
+}
+
+function renderCounts() {
+  const c = document.getElementById("counts");
+  c.replaceChildren(
+    el("span", {}, "候補 ", el("b", {}, String(nCandidates)), " 件"),
+    el("span", {}, "確認済み ", el("b", {}, String(confirmed.size)), " / " + D.groups.length + " まとまり"),
+    el("span", {}, "外した ", el("b", {}, String(excluded.size)), " 件"),
+    el("span", {}, "書いた ", el("b", {}, String(written.size)), " 件"));
+}
+
+async function post(path, body) {
+  const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  let j = {};
+  try { j = await r.json(); } catch (e) { /* 本文が JSON でないときは状態コードで伝える */ }
+  if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
+}
+
+function card(id, sec) {
+  const a = D.assets[id];
+  if (!a) return null;
+  const cls = ["card"];
+  if (a.candidate) cls.push("cand");
+  if (excluded.has(id)) cls.push("excluded");
+  const box = el("div", {class: cls.join(" ")},
+    el("a", {class: "thumb", href: IMMICH + "/photos/" + encodeURIComponent(id), target: "_blank", rel: "noopener", title: "Immich で開く"},
+      el("img", {src: "thumb/" + encodeURIComponent(id), loading: "lazy", alt: a.name})),
+    el("div", {class: "name"}, a.name),
+    el("div", {class: "t"}, "記録: " + jst(a.taken)));
+  if (!a.candidate) return box;
+  box.append(el("div", {class: "fixed"}, "直すと: " + jst(a.fixed)));
+  if (written.has(id)) {
+    box.append(el("div", {class: "done"}, "書いた"));
+    return box;
+  }
+  const fix = el("button", {type: "button"}, "直す");
+  const skip = el("button", {type: "button"}, "外す");
+  const paint = () => {
+    const off = excluded.has(id);
+    fix.setAttribute("aria-pressed", String(!off));
+    skip.setAttribute("aria-pressed", String(off));
+    box.classList.toggle("excluded", off);
+  };
+  const set = async (off) => {
+    if (excluded.has(id) === off) return;
+    fix.disabled = skip.disabled = true;
+    try {
+      await post("api/exclude", {id, excluded: off});
+      off ? excluded.add(id) : excluded.delete(id);
+      sec.error("");
+      renderCounts();
+    } catch (e) {
+      sec.error(a.name + " を変えられませんでした: " + e.message);
+    }
+    fix.disabled = skip.disabled = false;
+    paint();
+  };
+  fix.addEventListener("click", () => set(false));
+  skip.addEventListener("click", () => set(true));
+  paint();
+  box.append(el("div", {class: "seg"}, fix, skip));
+  return box;
+}
+
+function section(g) {
+  const p = parts(g);
+  const err = el("p", {class: "gerr", hidden: true});
+  const state = el("span", {class: "state"});
+  const btn = el("button", {type: "button", class: "confirm"});
+  const sec = el("section", {class: "group"});
+  sec.error = (msg) => { err.textContent = msg; err.hidden = !msg; };
+  const paint = () => {
+    const on = confirmed.has(g.key);
+    sec.classList.toggle("confirmed", on);
+    state.textContent = on ? "確認済み" : "";
+    btn.textContent = on ? "取り消す" : "確認済みにする";
+  };
+  btn.addEventListener("click", async () => {
+    const on = !confirmed.has(g.key);
+    btn.disabled = true;
+    try {
+      await post("api/confirm", {key: g.key, confirmed: on});
+      on ? confirmed.add(g.key) : confirmed.delete(g.key);
+      sec.error("");
+      renderCounts();
+    } catch (e) {
+      sec.error("確認済みを変えられませんでした: " + e.message);
+    }
+    btn.disabled = false;
+    paint();
+  });
+  paint();
+  sec.append(
+    el("div", {class: "ghead"},
+      el("h2", {}, g.camera),
+      el("span", {class: "meta"}, "番号 " + p.range + " ・ " + p.date + " ・ 候補 " + g.candidateIds.length + " 件"),
+      state, btn),
+    err);
+  const cards = el("div", {class: "cards"});
+  for (const id of g.neighborIds) cards.append(card(id, sec) || "");
+  sec.append(cards);
+  return sec;
+}
+
+// 絞り込みの選択肢。年は直したあとの日付（key の日付）で数える。
+function fillFilters() {
+  const cams = [...new Set(D.groups.map(g => g.camera))].sort();
+  const years = [...new Set(D.groups.map(g => parts(g).date.slice(0, 4)))].sort();
+  const fc = document.getElementById("f-camera");
+  const fy = document.getElementById("f-year");
+  fc.append(el("option", {value: ""}, "すべて"), ...cams.map(c => el("option", {value: c}, c)));
+  fy.append(el("option", {value: ""}, "すべて"), ...years.map(y => el("option", {value: y}, y)));
+  for (const f of [fc, fy, document.getElementById("f-open")]) f.addEventListener("change", refilter);
+}
+
+// まとまりが多いので、表示は CHUNK 個ずつ、末尾が見えたら続きを足す。
+let shown = [], next = 0;
+function refilter() {
+  const cam = document.getElementById("f-camera").value;
+  const year = document.getElementById("f-year").value;
+  const open = document.getElementById("f-open").checked;
+  shown = D.groups.filter(g => (!cam || g.camera === cam) && (!year || parts(g).date.startsWith(year)) && (!open || !confirmed.has(g.key)));
+  next = 0;
+  const list = document.getElementById("list");
+  list.replaceChildren();
+  if (!shown.length) list.append(el("p", {class: "empty"}, "表示するまとまりがありません。"));
+  more();
+}
+function more() {
+  const list = document.getElementById("list");
+  const end = Math.min(next + CHUNK, shown.length);
+  for (; next < end; next++) list.append(section(shown[next]));
+  // 足したあとも末尾が見えていれば、観察し直して続きを呼ぶ（観察を始めた時点の交差も通知される）。
+  if (next < shown.length) { sentinel.unobserve(moreEl); sentinel.observe(moreEl); }
+}
+
+const moreEl = document.getElementById("more");
+const sentinel = new IntersectionObserver((es) => { if (es.some(e => e.isIntersecting)) more(); }, {rootMargin: "800px"});
+sentinel.observe(moreEl);
+renderCounts();
+fillFilters();
+refilter();
+</script>
+</body>
+</html>

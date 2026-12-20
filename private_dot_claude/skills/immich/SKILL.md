@@ -71,6 +71,7 @@ immich-api DELETE /duplicates/<duplicateId>                                    #
 | `dupes resolve <duplicateId> --keep ID... [--date-from ID] [--apply]` / `dupes resolve --suggested [--apply]` | 残す以外をゴミ箱へ送る。**全資産が同じ名前（大文字小文字を区別しない）・同じ拡張子（JPEG は JPG と同じ）の組だけ**が対象。JPEG と RAW の組や連写は飛ばす。JPEG と RAW は `stack-raw` でスタックにする |
 | `set-time <ISO> --ids ID... [--apply]` / `set-time --from ID --ids ID... [--apply]` | 撮影日時を指定の瞬間にする（スタックの仲間も） |
 | `shift-time --by +1h30m (--ids ID... \| --album ID \| --taken-after/--taken-before ISO) [--apply]` | 撮影日時を一律にずらす（カメラの時計ずれ。全ライブラリ一括は不可） |
+| `fix-offset scan \| review [--port N] [--no-open] \| apply [--limit N] [--apply]` | 撮影時刻が 9 時間先に記録された写真（Canon など。iPhone は除く）を、前後の番号から見つけて確認ページで確かめ、確認済みのものだけ 9 時間戻す |
 | `takeout index [--host HOST] [--src DIR]` | NAS で Google Takeout の索引を作る・進捗を見る・回収する（何度でも叩く） |
 | `takeout fix [--index FILE] [--min-diff 24h] [--no-dates] [--no-geo] [--json] [--apply]` | Takeout の `.json` で撮影日時と位置を直す |
 
@@ -109,3 +110,8 @@ immich-api DELETE /duplicates/<duplicateId>                                    #
    確認が先だと持ち主に伝える。
 8. `dupes resolve --apply` で「未確認」の組や「解消された可能性があります」が出たら、叩き直す前に
    `immich-api dupes list` で残っている組を確かめる。
+9. **`fix-offset apply --apply` は、持ち主が確認ページ（`fix-offset review`）でまとまりを確認済みにしてから。**
+   初回は `--limit 1` で 1 件だけ書き、持ち主に Web で位置と情報欄を見てもらってから残りを書く。
+   値を書くので、途中で失敗したら同じコマンドを叩き直してよい（既に直った分は書かずに数える）。
+   「打ち切り: n 件」（失敗が 5 件続いた）が出たら、サーバの様子を見てから叩き直す。
+   確認ページの URL は実行ごとの秘密を含む（`http://127.0.0.1:8766/<秘密>/`）。CLI が出した URL をそのまま持ち主に渡す。
