@@ -41,7 +41,7 @@ Canva ガイドは書き出しで「トリムマークと塗り足し」を**オ
 ## 入稿用 PDF を作る
 
 ```sh
-pdf-booklet.py <フォルダ名>_印刷確認用-非フラット.pdf --trim A5 --spreads --marks --name <フォルダ名>_入稿用-<版> [--right-binding]
+pdf-booklet.py <フォルダ名>_印刷確認用-非フラット.pdf --trim A5 --spreads --marks --fit-bleed --name <フォルダ名>_入稿用-<版> [--right-binding]
 ```
 
 出力は `<フォルダ名>_入稿用-<版>-spreads.pdf`。各面は仕上がり 2 ページ分＋外周の塗り足し 3mm＋日本式トンボ

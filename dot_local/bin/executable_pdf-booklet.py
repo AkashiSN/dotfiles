@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pypdf>=5"]
+# dependencies = ["pypdf>=5", "pypdfium2>=4", "numpy>=1.26"]
 # ///
 """小さい判型の冊子 PDF を、印刷所に渡す入稿用 PDF にする.
 
@@ -26,6 +26,12 @@ TrimBox と BleedBox を持つが TrimBox が仕上がりより少し狭いの�
 作り足すことはしない。仕上がりの外の絵柄が `--bleed` の幅に足りないページがあれば、ページ番号を挙げて止まる。
 描画は「仕上がり＋塗り足し」でクリップするので、その外にある元の PDF のトンボは消える。
 
+`--fit-bleed` を付けると、各ページを描画して四辺それぞれで絵柄が仕上がり線の外に何 mm あるかを測り、足りない辺が
+あれば、反対の辺に余りがある範囲で仕上がり枠を絵柄の側へ寄せる（既定で最大 0.3mm）。Canva の書き出しは、絵柄が
+仕上がり線に対して 0.1〜0.2mm ずれていて、ある辺の塗り足しが 3mm にわずかに足りないことがある。そのまま切ると
+塗り足しの外端に細い白い線が残るので、それを防ぐ。測るのは仕上がり線のすぐ内側に絵柄がある部分だけで、端が白い辺は
+制約にしない。見開きは分ける前の 1 ページとして寄せる。
+
 トンボは `--marks` を付けたときだけ描き、ページはトンボより外まで広げる。見開き・面付けでは面全体の仕上がりに
 描く。形は Illustrator の「トリムマークを作成」（日本式）と同じ: 四隅は二重線（内トンボが仕上がり線、外トンボが
 その 3mm 外の線）で、各辺の中央に十字のセンタートンボ、色はレジストレーション。印刷所の自動チェック
@@ -37,9 +43,13 @@ TrimBox と BleedBox を持つが TrimBox が仕上がりより少し狭いの�
 from __future__ import annotations
 
 import argparse
+import io
+import math
 import sys
 from pathlib import Path
 
+import numpy as np
+import pypdfium2 as pdfium
 from pypdf import PageObject, PdfWriter, Transformation
 from pypdf.generic import (
     ArrayObject,
@@ -71,6 +81,14 @@ DEFAULT_BLEED = 3.0  # mm
 SPREAD_TOL = 0.02  # 見開きとみなす幅・高さの許容誤差（比率）
 BLEED_TOL = 0.05 * MM  # 塗り足しの幅の不足として扱わない誤差
 SIDES = ("left", "right", "bottom", "top")
+DEFAULT_FIT = 0.3  # mm。--fit-bleed で仕上がり枠を寄せる上限
+FIT_DPI = 600  # --fit-bleed で絵柄を測る解像度（1 画素 0.04mm）
+FIT_INSET = 0.5 * MM  # 絵柄があるかを見る線: 仕上がり線のこれだけ内側
+FIT_WHITE = 250  # これより明るい画素は白（絵柄の外）
+FIT_INK = 230  # これ以下の画素は絵柄
+FIT_MIN_SHARE = 0.01  # 辺の長さに対して絵柄のある部分がこれ未満なら、その辺は測らない
+FIT_PERCENTILE = 1  # 辺の各列の絵柄の幅のうち、この百分位を辺の幅とする（細い線のかすれを拾わない）
+SIDE_JA = {"left": "左", "right": "右", "bottom": "下", "top": "上"}
 
 # 配置するページ: 元ページと、仕上がり枠の上書き（見開きを分けた半分。None なら元の枠）
 Trim = tuple[float, float, float, float]
@@ -169,6 +187,112 @@ def set_trim(pages: list[PageObject], size: tuple[float, float]) -> tuple[list[s
                     del page[NameObject(name)]
         page.trimbox = RectangleObject([cx - half_w, cy - half_h, cx + half_w, cy + half_h])
     return warnings, widened
+
+
+def art_extents(lum: np.ndarray, page: PageObject, scale: float) -> dict[str, float | None]:
+    """描画した page（lum は CropBox を描いた明るさの配列）で、四辺それぞれ絵柄が仕上がり線の外に何 pt あるか.
+
+    辺ごとに、仕上がり線の FIT_INSET 内側の線で絵柄がある列だけを見て、仕上がり線から外へ白になるまでの
+    画素数を数え、その FIT_PERCENTILE 百分位を辺の幅とする。絵柄のある列が FIT_MIN_SHARE 未満の辺は None。
+    """
+    crop = page.cropbox
+    cx0, cy1 = float(crop.left), float(crop.top)
+    x0, y0, x1, y1 = page_trim(page)
+
+    def col(x: float) -> float:
+        return (x - cx0) * scale
+
+    def row(y: float) -> float:
+        return (cy1 - y) * scale
+
+    inset = FIT_INSET * scale
+    c0, c1 = math.ceil(col(x0) + inset), math.floor(col(x1) - inset)
+    r0, r1 = math.ceil(row(y1) + inset), math.floor(row(y0) - inset)
+    if c1 <= c0 or r1 <= r0:
+        return dict.fromkeys(SIDES)
+    # 辺ごとに、外へ向かう画素の並び（仕上がり線のすぐ外から CropBox の端まで）と、内側の線
+    top, bottom = math.floor(row(y1)) - 1, math.ceil(row(y0))
+    left, right = math.floor(col(x0)) - 1, math.ceil(col(x1))
+    strips = {
+        "top": (lum[top::-1, c0:c1] if top >= 0 else lum[0:0, c0:c1], lum[round(row(y1) + inset), c0:c1]),
+        "bottom": (lum[bottom:, c0:c1], lum[round(row(y0) - inset), c0:c1]),
+        "left": (lum[r0:r1, left::-1].T if left >= 0 else lum[r0:r1, 0:0].T, lum[r0:r1, round(col(x0) + inset)]),
+        "right": (lum[r0:r1, right:].T, lum[r0:r1, round(col(x1) - inset)]),
+    }
+    extents: dict[str, float | None] = {}
+    for side, (out, inside) in strips.items():
+        ink = inside <= FIT_INK
+        if ink.mean() < FIT_MIN_SHARE:
+            extents[side] = None
+            continue
+        sub = out[:, ink] > FIT_WHITE
+        if sub.shape[0] == 0:
+            extents[side] = 0.0
+            continue
+        # 列ごとに最初の白い画素の位置（白が無ければ CropBox の端まで絵柄）
+        first = np.where(sub.any(axis=0), sub.argmax(axis=0), sub.shape[0])
+        extents[side] = float(np.percentile(first, FIT_PERCENTILE)) / scale
+    return extents
+
+
+def axis_shift(
+    low: float | None, high: float | None, room_low: float, room_high: float, want: float, limit: float
+) -> float | None:
+    """1 つの軸で仕上がり枠を動かす量 d（高い側＝右・上へ動かす向きが正）を返す. 寄せきれなければ None.
+
+    low / high は軸の低い側・高い側で絵柄が仕上がり線の外にある幅（None は制約なし）、room_* は仕上がり線から
+    CropBox の端までの幅。枠を d 動かすと、低い側の幅は d 増え、高い側は d 減る。両側とも want 以上になる
+    d のうち、絶対値が最小のものを選ぶ。
+    """
+    lo = max(want - room_low, -math.inf if low is None else want - low)
+    hi = min(room_high - want, math.inf if high is None else high - want)
+    if lo > hi:
+        return None
+    d = 0.0 if lo <= 0 <= hi else (lo if lo > 0 else hi)
+    return d if abs(d) <= limit else None
+
+
+def fit_bleed(doc: bytes, pages: list[PageObject], bleed_want: float, limit: float) -> tuple[list[str], list[str]]:
+    """各ページの仕上がり枠を、四辺とも絵柄が bleed_want 以上外にあるよう、最大 limit pt まで寄せる.
+
+    doc は pages を持つ PDF のバイト列（描画に使う）。寄せたページは TrimBox を動かし、BleedBox があれば
+    同じだけ動かす（BleedBox の外に絵柄が無いことは描画で測っている）。戻り値は寄せた内容と、寄せきれなかった警告。
+    """
+    scale = FIT_DPI / 72
+    want = bleed_want + 1 / scale  # 1 画素の余裕（測った幅は画素単位で丸まる）
+    pdf = pdfium.PdfDocument(doc)
+    done: list[str] = []
+    warnings: list[str] = []
+    for no, page in enumerate(pages, 1):
+        img = pdf[no - 1].render(scale=scale).to_numpy()
+        lum = np.asarray(img)[..., :3].min(axis=2)
+        ext = art_extents(lum, page, scale)
+        x0, y0, x1, y1 = page_trim(page)
+        crop = page.cropbox
+        px0, py0, px1, py1 = (float(v) for v in (crop.left, crop.bottom, crop.right, crop.top))
+        dx = axis_shift(ext["left"], ext["right"], x0 - px0, px1 - x1, want, limit)
+        dy = axis_shift(ext["bottom"], ext["top"], y0 - py0, py1 - y1, want, limit)
+        for d, pair in ((dx, ("left", "right")), (dy, ("bottom", "top"))):
+            if d is None:
+                short = [f"{SIDE_JA[s]} {ext[s] / MM:.2f}mm" for s in pair if ext[s] is not None and ext[s] < want]
+                warnings.append(
+                    f"注意: {no} ページ目は絵柄が仕上がり線の外に足りず、{limit / MM:g}mm 以内に寄せても塗り足しに"
+                    f"届かない（{'、'.join(short)}）。塗り足しの外端に白い線が残る"
+                )
+        sx, sy = dx or 0.0, dy or 0.0
+        if sx == 0 and sy == 0:
+            continue
+        for name in ("/TrimBox", "/BleedBox"):
+            if box_has(page, name):
+                b = [float(v) for v in page[NameObject(name)]]
+                page[NameObject(name)] = RectangleObject([b[0] + sx, b[1] + sy, b[2] + sx, b[3] + sy])
+        moves = []
+        if sx:
+            moves.append(f"{'右' if sx > 0 else '左'} {abs(sx) / MM:.2f}mm")
+        if sy:
+            moves.append(f"{'上' if sy > 0 else '下'} {abs(sy) / MM:.2f}mm")
+        done.append(f"{no} ページ目 {'・'.join(moves)}")
+    return done, warnings
 
 
 def split_spreads(pages: list[PageObject], right_binding: bool) -> tuple[list[Item], list[int]]:
@@ -590,6 +714,16 @@ def main() -> None:
         help=f"塗り足しの幅 mm（既定 {DEFAULT_BLEED:g}）。元の PDF の仕上がりの外の絵柄をこの幅まで使う。足りなければ止まる。0 で付けない",
     )
     ap.add_argument(
+        "--fit-bleed",
+        type=float,
+        nargs="?",
+        const=DEFAULT_FIT,
+        default=None,
+        metavar="MM",
+        help="各ページを描画して絵柄が仕上がり線の外に何 mm あるかを測り、塗り足しの幅に足りない辺があれば、"
+        f"仕上がり枠を絵柄の側へ最大 MM（既定 {DEFAULT_FIT:g}）まで寄せる。端が白い辺は制約にしない",
+    )
+    ap.add_argument(
         "--marks",
         action="store_true",
         help="トンボ（Illustrator の日本式と同じ形、レジストレーション色）を描く。ページはトンボより外まで広げる",
@@ -623,7 +757,8 @@ def main() -> None:
     name = args.name or f"{src.stem}-submit"
 
     # 回転の正規化で元ページの内容を書き換えるので、writer に属したページとして読む
-    source_pages = list(PdfWriter(clone_from=src).pages)
+    source = PdfWriter(clone_from=src)
+    source_pages = list(source.pages)
     if args.trim is not None:
         warnings, widened = set_trim(source_pages, args.trim)
         for warning in warnings:
@@ -633,6 +768,17 @@ def main() -> None:
                 f"元の TrimBox より広げて仕上がりサイズにした: {', '.join(map(str, widened))} ページ目（元 PDF）",
                 file=sys.stderr,
             )
+    if args.fit_bleed is not None and args.bleed > 0:
+        for page in source_pages:
+            if page.rotation:
+                page.transfer_rotation_to_content()
+        buf = io.BytesIO()
+        source.write(buf)
+        done, warnings = fit_bleed(buf.getvalue(), source_pages, args.bleed * MM, args.fit_bleed * MM)
+        for warning in warnings:
+            print(warning, file=sys.stderr)
+        if done:
+            print(f"絵柄に合わせて仕上がり枠を寄せた（元 PDF）: {'、'.join(done)}", file=sys.stderr)
     if args.spreads:
         spreads_submit(args, source_pages, marks, outdir / f"{name}-spreads.pdf")
         return
