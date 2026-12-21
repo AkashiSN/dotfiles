@@ -21,7 +21,10 @@
 入稿用（`--submit`）: 印刷所に渡す PDF (`<名前>-submit.pdf`。`--name` を付けると `<name>.pdf`)。各ページを冊子の仕上がりサイズ＋四辺の
 塗り足しのページにする（大きい用紙への配置はしない）。見開きを分けたページの折り目側の塗り足しには、
 もう半分の絵柄がそのまま入る。`--impose` で中綴じの順に 2 ページずつ並べた面付け
-(`<名前>-submit-imposed.pdf`、`--name` では `<name>-imposed.pdf`) にする。トンボは `--marks` を付けたときだけ描く。
+(`<名前>-submit-imposed.pdf`、`--name` では `<name>-imposed.pdf`) にする。`--spreads` では見開き（ページ順）
+(`<名前>-submit-spreads.pdf`、`--name` では `<name>-spreads.pdf`) にする: 1 面目が 裏表紙｜表紙（右綴じは
+表紙｜裏表紙）、続けて 2｜3、4｜5 … とページ順に 2 ページずつ並べ、元から見開きのページは分けずに 1 面にする。
+トンボは `--marks` を付けたときだけ描く。
 元ページは Form XObject としてそのまま使うので、画像の再圧縮や解像度の低下は起きない。
 
 仕上がりサイズは TrimBox から取る。TrimBox が無ければ CropBox を仕上がりとみなす。`--trim A5` を付けると、
@@ -367,10 +370,19 @@ def place_submit(
     return finish(writer, page, ops)
 
 
-def mark_ops(x0: float, y0: float, x1: float, y1: float, bleed: float, sides: list[tuple[float, int]]) -> list[str]:
+def mark_ops(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    bleed: float,
+    sides: list[tuple[float, int]],
+    folds: tuple[float, ...] = (),
+) -> list[str]:
     """トンボ（仕上がり線の延長）を描く PDF オペレータ.
 
-    天地には常に描き、左右は sides に挙げた辺（(x 座標, 外向き ±1)）にだけ描く。
+    天地には常に描き、左右は sides に挙げた辺（(x 座標, 外向き ±1)）にだけ描く。folds の x 座標
+    （見開きの折り目）には、天地に縦線だけを描く。
     """
     g = bleed + MARK_GAP
     ops = [f"q {MARK_WIDTH} w 0 0 0 1 K"]
@@ -381,19 +393,37 @@ def mark_ops(x0: float, y0: float, x1: float, y1: float, bleed: float, sides: li
     for fore, s in sides:
         for y in (y0, y1):
             line(fore + s * g, y, fore + s * (g + MARK_LEN), y)
-    for x in (x0, x1):
+    for x in (x0, x1, *folds):
         line(x, y0 - g, x, y0 - g - MARK_LEN)
         line(x, y1 + g, x, y1 + g + MARK_LEN)
     ops.append("Q")
     return ops
 
 
-def impose(placed: list[PageObject], size: tuple[float, float], right_binding: bool) -> PdfWriter:
-    """配置済みページを中綴じの順に 2 ページずつ用紙 1 面へ並べる.
+def pair_sheet(writer: PdfWriter, left: PageObject, right: PageObject, size: tuple[float, float]) -> None:
+    """配置済みの 2 ページを、折り目で突き合わせて用紙 1 面に並べる.
 
     用紙の TrimBox / BleedBox は左右のページの枠を合わせたものにする（入稿用の面付けで使う）。
     """
     pw, ph = size
+    sheet = writer.add_blank_page(width=2 * pw, height=ph)
+    boxes: dict[str, list[float]] = {}
+    for src, shift in ((left, 0.0), (right, pw)):
+        sheet.merge_transformed_page(src, Transformation().translate(shift, 0))
+        for name in ("/TrimBox", "/BleedBox"):
+            if name in src:
+                b = [float(v) for v in src[name]]
+                b = [b[0] + shift, b[1], b[2] + shift, b[3]]
+                cur = boxes.get(name)
+                boxes[name] = (
+                    b if cur is None else [min(cur[0], b[0]), min(cur[1], b[1]), max(cur[2], b[2]), max(cur[3], b[3])]
+                )
+    for name, b in boxes.items():
+        sheet[NameObject(name)] = RectangleObject(b)
+
+
+def impose(placed: list[PageObject], size: tuple[float, float], right_binding: bool) -> PdfWriter:
+    """配置済みページを中綴じの順（刷る用紙の並び。印刷所の言う「ページ組」）に 2 ページずつ用紙 1 面へ並べる."""
     n = len(placed)
     writer = PdfWriter()
     for k in range(n // 4):
@@ -401,24 +431,70 @@ def impose(placed: list[PageObject], size: tuple[float, float], right_binding: b
         for left, right in ((n - 2 * k, 1 + 2 * k), (2 + 2 * k, n - 1 - 2 * k)):
             if right_binding:
                 left, right = right, left
-            sheet = writer.add_blank_page(width=2 * pw, height=ph)
-            boxes: dict[str, list[float]] = {}
-            for no, shift in ((left, 0.0), (right, pw)):
-                src = placed[no - 1]
-                sheet.merge_transformed_page(src, Transformation().translate(shift, 0))
-                for name in ("/TrimBox", "/BleedBox"):
-                    if name in src:
-                        b = [float(v) for v in src[name]]
-                        b = [b[0] + shift, b[1], b[2] + shift, b[3]]
-                        cur = boxes.get(name)
-                        boxes[name] = (
-                            b
-                            if cur is None
-                            else [min(cur[0], b[0]), min(cur[1], b[1]), max(cur[2], b[2]), max(cur[3], b[3])]
-                        )
-            for name, b in boxes.items():
-                sheet[NameObject(name)] = RectangleObject(b)
+            pair_sheet(writer, placed[left - 1], placed[right - 1], size)
     return writer
+
+
+def is_spread(page: PageObject, single_w: float) -> bool:
+    """仕上がりの幅が単ページの約 2 倍なら見開きとみなす."""
+    x0, _, x1, _ = page_trim(page)
+    return abs((x1 - x0) - 2 * single_w) <= 2 * single_w * SPREAD_TOL
+
+
+def spread_sheets(units: list[Item], single_w: float, right_binding: bool) -> list[tuple[str, Item, Item]]:
+    """見開き（ページ順）の面の並びを決める.
+
+    1 面目は表紙と裏表紙（左綴じなら 裏表紙｜表紙）、続けて 2｜3、4｜5 … とページ順に並べる。元から
+    見開きのページはそのまま 1 面にする（("spread", 元ページ, None)）。単ページ 2 枚の面は
+    ("pair", 左, 右)。白ページ（None）は単ページとして数える。並びが合わない（表紙や裏表紙が見開き、
+    見開きが奇数ページから始まる、単ページが相手なしで残る）ときは理由を挙げて止まる。
+    """
+
+    def width(u: Item) -> int:
+        return 2 if u is not None and is_spread(u[0], single_w) else 1
+
+    if len(units) < 2 or width(units[0]) == 2 or width(units[-1]) == 2:
+        sys.exit("見開き（ページ順）: 表紙と裏表紙は単ページで、2 つ以上のページが要る")
+
+    def ordered(even: Item, odd: Item) -> tuple[str, Item, Item]:
+        # 左綴じは偶数ページが左、右綴じは偶数ページが右
+        return ("pair", odd, even) if right_binding else ("pair", even, odd)
+
+    # 2 ページ目から 2 ページずつ進むので、各面の若いほうは常に偶数ページ
+    sheets = [ordered(units[-1], units[0])]
+    no, i, middle = 2, 1, len(units) - 1
+    while i < middle:
+        if width(units[i]) == 2:
+            sheets.append(("spread", units[i], None))
+            no, i = no + 2, i + 1
+        elif i + 1 < middle and width(units[i + 1]) == 1:
+            sheets.append(ordered(units[i], units[i + 1]))
+            no, i = no + 2, i + 2
+        elif i + 1 < middle:
+            sys.exit(f"見開き（ページ順）: {no + 1}〜{no + 2} ページの見開きが奇数ページから始まる")
+        else:
+            sys.exit(f"見開き（ページ順）: {no} ページ目の単ページが、組になる相手が無い")
+    return sheets
+
+
+def place_spread(
+    writer: PdfWriter,
+    item: tuple[PageObject, Trim | None],
+    size: tuple[float, float],
+    marks: bool,
+    bleed_want: float,
+    forms: dict[int, IndirectObject],
+) -> PageObject:
+    """元から見開きのページを分けずに、単ページ 2 枚分（size の 2 倍幅）の面へ置く. 塗り足しは四辺に付ける."""
+    pw, ph = size
+    page = writer.add_blank_page(width=2 * pw, height=ph)
+    (tx0, ty0, tx1, ty1), _ = trim_and_bleed(*item)
+    tw, th = tx1 - tx0, ty1 - ty0
+    modes, bleed = bleed_modes(item[0], item[1], bleed_want, None)
+    (x0, y0, x1, y1), ops = draw_src(writer, page, item, (pw - tw / 2, (ph - th) / 2), modes, bleed, forms)
+    if marks:
+        ops += mark_ops(x0, y0, x1, y1, bleed, [(x0, -1), (x1, 1)], folds=(pw,))
+    return finish(writer, page, ops)
 
 
 def size_tag(w: float, h: float) -> str:
@@ -427,6 +503,51 @@ def size_tag(w: float, h: float) -> str:
         if {round(w / MM), round(h / MM)} == {sw, sh}:
             return k.lower()
     return f"{w / MM:.0f}x{h / MM:.0f}"
+
+
+def exit_short_bleed(short: list[str], bleed_mm: float, note: str) -> None:
+    sys.exit(
+        f"仕上がりの外の絵柄が塗り足し {bleed_mm:g}mm に足りない（{note}）: {'、'.join(short)}\n"
+        "Canva なら「PDF（印刷）」で「トリムマークと塗り足し」をオンにして書き出し、--trim で仕上がりサイズを"
+        "指定する。塗り足しを付けない出力は --bleed 0"
+    )
+
+
+def spreads_submit(args: argparse.Namespace, source_pages: list[PageObject], marks: bool, out: Path) -> None:
+    """入稿用の見開き（ページ順）を out に書く."""
+    widths = [page_trim(p)[2] - page_trim(p)[0] for p in source_pages]
+    single_w = args.trim[0] if args.trim is not None else min(widths)
+    units: list[Item] = [(p, None) for p in source_pages]
+    total = sum(2 if is_spread(p, single_w) else 1 for p in source_pages)
+    added = -total % 4
+    if added:
+        units = units[:-1] + [None] * added + units[-1:]
+    bleed_want = args.bleed * MM
+    short = check_bleed(units, bleed_want)
+    if short:
+        exit_short_bleed(short, args.bleed, "元 PDF のページ番号。白ページを足したときはその分ずれる")
+    sheets = spread_sheets(units, single_w, args.right_binding)
+
+    # 面の半分の大きさ: 単ページの仕上がり＋小口の塗り足し（＋トンボの余白）× 天地も同様
+    heights = [page_trim(p)[3] - page_trim(p)[1] for p in source_pages]
+    margin = bleed_want + (MARK_GAP + MARK_LEN if marks else 0.0)
+    size = (single_w + margin, max(heights) + 2 * margin)
+    forms: dict[int, IndirectObject] = {}
+    placed_writer = PdfWriter()
+    writer = PdfWriter()
+    for kind, a, b in sheets:
+        if kind == "spread":
+            spread = place_spread(placed_writer, a, size, marks, bleed_want, forms)  # type: ignore[arg-type]
+            writer.add_page(spread)
+            continue
+        # place は index が偶数のページの折り目を左に置く。左の半分は折り目が右、右の半分は折り目が左
+        left = place(placed_writer, a, 1, size, False, marks, bleed_want, forms)
+        right = place(placed_writer, b, 0, size, False, marks, bleed_want, forms)
+        pair_sheet(writer, left, right, size)
+    writer.write(out)
+    print(out)
+    if added:
+        print(f"注意: 4 の倍数にするため白ページを {added} 枚、裏表紙の手前に足した", file=sys.stderr)
 
 
 def main() -> None:
@@ -459,7 +580,14 @@ def main() -> None:
         "--impose",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="中綴じの順に 2 ページずつ面付けする / しない（既定: 試し刷りはする、入稿用はしない）",
+        help="中綴じの順（刷る用紙の並び。印刷所の言う「ページ組」）に 2 ページずつ面付けする / しない"
+        "（既定: 試し刷りはする、入稿用はしない）",
+    )
+    ap.add_argument(
+        "--spreads",
+        action="store_true",
+        help="入稿用: 見開き（ページ順）にする。1 面目が 裏表紙｜表紙、続けて 2｜3、4｜5 … の順。"
+        "元から見開きのページは分けずにそのまま 1 面にする。出力は <name>-spreads.pdf",
     )
     ap.add_argument(
         "--trim",
@@ -474,9 +602,11 @@ def main() -> None:
         "--name",
         default=None,
         help="出力ファイル名の元（拡張子なし）。試し刷りは <name>-a4.pdf / <name>-a3.pdf、入稿用は <name>.pdf / "
-        "<name>-imposed.pdf（既定: 試し刷りは入力名、入稿用は <入力名>-submit）",
+        "<name>-imposed.pdf / <name>-spreads.pdf（既定: 試し刷りは入力名、入稿用は <入力名>-submit）",
     )
     args = ap.parse_args()
+    if args.spreads and (not args.submit or args.impose):
+        ap.error("--spreads は --submit と組み合わせ、--impose とは併用しない")
     marks = (not args.submit) if args.marks is None else args.marks
     do_impose = (not args.submit) if args.impose is None else args.impose
 
@@ -496,6 +626,9 @@ def main() -> None:
                 f"元の TrimBox より広げて仕上がりサイズにした: {', '.join(map(str, widened))} ページ目（元 PDF）",
                 file=sys.stderr,
             )
+    if args.spreads:
+        spreads_submit(args, source_pages, marks, outdir / f"{name}-spreads.pdf")
+        return
     if args.split:
         pages, spreads = split_spreads(source_pages, args.right_binding)
         if spreads:
@@ -508,12 +641,7 @@ def main() -> None:
     bleed_want = args.bleed * MM
     short = check_bleed(pages, bleed_want)
     if short:
-        sys.exit(
-            f"仕上がりの外の絵柄が塗り足し {args.bleed:g}mm に足りない（見開きを分けた後のページ番号）: "
-            f"{'、'.join(short)}\n"
-            "Canva なら「PDF（印刷）」で「トリムマークと塗り足し」をオンにして書き出し、--trim で仕上がりサイズを"
-            "指定する。塗り足しを付けない出力は --bleed 0"
-        )
+        exit_short_bleed(short, args.bleed, "見開きを分けた後のページ番号")
     forms: dict[int, IndirectObject] = {}
     outputs: list[Path] = []
 
