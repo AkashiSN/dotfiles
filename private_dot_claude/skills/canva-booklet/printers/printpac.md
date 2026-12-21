@@ -59,8 +59,51 @@ for i, p in enumerate(r.pages, 1):
 ' <フォルダ名>_入稿用-X1a.pdf
 ```
 
-フォントは X-1a への変換で埋め込まれる。Acrobat の「ファイル」→「文書のプロパティ」→「フォント」で、
-どのフォントにも「（埋め込みサブセット）」などの表示があるかも見てもらう（無いものはアウトライン化が要る）。
+保存した名前が違っても（例: `_入稿用-spreads-X1a.pdf`）そのまま使う。見つからなければ、`_入稿用-spreads.pdf`
+より新しい PDF を `find ~/Documents/<フォルダ名> -maxdepth 1 -newer <フォルダ名>_入稿用-spreads.pdf` で探す。
+プリフライトのレポート PDF も置かれていれば、1 ページ目の「結果 (概要)」が「問題なし」かを読む。
+
+### 変換前と見比べる
+
+X-1a への変換では、Acrobat が透明を統合し、埋め込まれていないフォントを Mac にあるフォントで埋め込む
+（レポートの「欠落しているフォントを埋め込む」）。Canva と違うフォントで埋め込まれると、プリフライトは
+通っても字形が変わる。そこで、フォントがすべて埋め込まれているかを確かめ、変換前後を描画して比べる。
+
+```sh
+uv run -q --with pypdf --with pypdfium2 --with pillow --with numpy python -I -c '
+import sys, numpy as np, pypdfium2 as pdfium
+from pypdf import PdfReader
+from PIL import Image
+pre, x1a, out = sys.argv[1:4]
+fonts = set()
+def walk(res, seen):
+    if res is None or id(res) in seen: return
+    seen.add(id(res)); res = res.get_object()
+    for f in (res.get("/Font") or {}).values():
+        f = f.get_object(); fd = f.get("/FontDescriptor")
+        if fd is None and "/DescendantFonts" in f: fd = f["/DescendantFonts"][0].get_object().get("/FontDescriptor")
+        fonts.add((str(f.get("/BaseFont")), fd is not None and any(k in fd.get_object() for k in ("/FontFile", "/FontFile2", "/FontFile3"))))
+    for x in (res.get("/XObject") or {}).values():
+        x = x.get_object()
+        if x.get("/Subtype") == "/Form": walk(x.get("/Resources"), seen)
+for p in PdfReader(x1a).pages: walk(p.get("/Resources"), set())
+print("フォント", len(fonts), "未埋め込み", [n for n, e in fonts if not e])
+a, b = pdfium.PdfDocument(pre), pdfium.PdfDocument(x1a)
+for i in range(len(a)):
+    x = np.asarray(a[i].render(scale=150/72).to_pil().convert("RGB")).astype(int)
+    y = np.asarray(b[i].render(scale=150/72).to_pil().convert("RGB")).astype(int)
+    d = np.abs(x - y).max(axis=2)
+    print(i + 1, f"平均差 {d.mean():.2f}", f"大きな差の画素 {(d > 40).mean() * 100:.3f}%")
+    Image.fromarray(np.clip(d * 3, 0, 255).astype("uint8")).save(f"{out}/diff{i + 1}.png")
+' <フォルダ名>_入稿用-spreads.pdf <変換後の PDF> <スクラッチの出力先>
+```
+
+- 未埋め込みのフォントがあれば入稿できない。Acrobat でアウトライン化してもらう。
+- 差の画像（`diff<面>.png`。差が明るく出る）を Read で見る。写真の輪郭に沿った細い線やタイル状の境目は、
+  透明の統合での再サンプリングなので問題ない。**文字が字形ごと明るく浮く**箇所があれば、その範囲を変換前後とも
+  400dpi ほどで切り出して横に並べ、字形・太さ・位置が同じかを見る。違えばフォントが置き換わっているので、
+  Canva でその文字のフォントを変えるか、Acrobat でアウトライン化してから変換し直す。
+- 平均差は 3 前後まで、大きな差の画素は 1% 未満が目安（A5 8 ページ、写真の多い冊子で確かめた値）。
 
 ## 入稿（クイックデータチェック）
 
