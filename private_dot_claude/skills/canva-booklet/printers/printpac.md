@@ -7,6 +7,11 @@
 - Canva 印刷データ作成・ご注文ガイド <https://www.printpac.co.jp/contents/pdc/point_c_guide.html>
 - データ作成の基礎（塗り足し・トンボ） <https://www.printpac.co.jp/contents/technicalguide/kiso.html>
 - Illustrator のページ物・トンボ <https://www.printpac.co.jp/contents/technicalguide/illustrator.html>
+- クイックデータチェック ご利用手順 <https://www.printpac.co.jp/contents/pdc/point.html>（Canva は「トリムマークと
+  塗り足し」なしの仕上がりサイズで入稿、トンボの色はレジストレーション 100% か CMYK 400%）
+- クイックデータチェックの機能 <https://www.printpac.co.jp/contents/pdc/index.html>（ページサイズ修正は「拡大・縮小」）
+- 2026-12-21 に A5 中綴じ 8 ページで実際にクイックデータチェックへ入稿して確かめた挙動（下の「クイックデータチェックの
+  挙動」）
 
 ## 決まっていること（スキルの質問を省く）
 
@@ -14,32 +19,42 @@
 | --- | --- | --- |
 | 入稿の形式 | **見開き（ページ順）**: 1 面目が 裏表紙｜表紙（左綴じ。右綴じは 表紙｜裏表紙）、続けて 2｜3、4｜5 … | 動画。「単ページ」「見開き（ページ順）」「見開き（ページ組）」から選べ、仕上がりの分かりやすいページ順の見開きを勧めている |
 | 塗り足し | 天地左右 3mm | 基礎ガイド「ヌリタシを上下左右3ｍｍずつ」 |
-| トンボ | 付ける | PDF 入稿ガイド「トラブルの約 60% がトリムマークが付いていない」 |
-| フラット化 | **しない**（フラット化なしの書き出し 1 回だけ。単ページ・試し刷り用もこれから作る） | Canva ガイド。フラット化は「高品質な印刷には向かない」（文字のふちがぼやける・細い文字が潰れる） |
+| トンボ | **日本式トンボを付ける**（`--marks`。Illustrator の「トリムマークを作成」と同じ形、レジストレーション色） | クイックデータチェックはこの形のトンボで仕上がりを読み取り、塗り足しを切り落とす（実際に確かめた。下の「クイックデータチェックの挙動」） |
+| フラット化 | **しない**（フラット化なしで書き出す。透明は PDF/X-1a への変換で統合される） | Canva ガイド。フラット化は「高品質な印刷には向かない」（文字のふちがぼやける・細い文字が潰れる） |
 | 仕上げ | Acrobat Pro で PDF/X-1a（Japan Color 2001 Coated）に変換したものを入稿する | Canva ガイドの方法 1。変換しないままの Canva の PDF は「印刷上の不具合について保証いたしかねます」 |
 | 色 | CMYK / RGB どちらも可（スキルで聞く。既定 CMYK） | Canva ガイド |
 
-Canva ガイドは書き出しで「トリムマークと塗り足し」を**オフ**にするよう書いているが、このスキルでは**オン**に
-する。オフでは塗り足しの絵柄が出ず、`pdf-booklet.py` が塗り足しとトンボを作れない（Canva のトンボは
-`pdf-booklet.py` が切り落として描き直す）。
+Canva ガイドは書き出しで「トリムマークと塗り足し」を**オフ**にし、仕上がりサイズで入稿するよう書いている（塗り足しは
+プリントパックのシステムが自動で作る。作り方は非公開）。このスキルでは**オン**にして Canva の実際の絵柄を塗り足しに
+使い、`pdf-booklet.py` が Canva のトンボを切り落として日本式トンボを描き直す。
+
+### クイックデータチェックの挙動（2026-12-21 に確かめた）
+
+| 入稿したデータ（A5 見開き 1 面） | 結果 |
+| --- | --- |
+| 塗り足し 3mm ＋ K 100% だけの 1 本線のトンボ（328×242mm。旧 `pdf-booklet.py`） | 「ご注文用紙サイズとご入稿データサイズが異なっております」「アップロードし直してください」（入稿の用紙サイズ 164×242。トンボを認識せず、ページ全体の半分で比べた） |
+| 塗り足し 3mm、トンボなし（302×216mm） | 「データを自動的にご注文用紙サイズに修正しますか？」（151×216）。修正すると塗り足しごと 296×210mm に**縮小**される（確認用画像で確かめた）ので、選ばない |
+| 塗り足し 3mm ＋ 日本式トンボ（338×252mm。`--marks`） | エラーなしで通り「UPLOAD:(296x210)」。確認用画像は仕上がり線で切り落としたものと一致（縮小なし） |
+
+仕上がりサイズちょうど（296×210mm、塗り足しなし）なら通るはずだが、塗り足しはプリントパックが自動で作ったものになる。
 
 ## 入稿用 PDF を作る
 
 ```sh
-pdf-booklet.py <フォルダ名>_印刷確認用-非フラット.pdf --trim A5 --submit --spreads --marks --name <フォルダ名>_入稿用 [--right-binding]
+pdf-booklet.py <フォルダ名>_印刷確認用-非フラット.pdf --trim A5 --spreads --marks --name <フォルダ名>_入稿用-<版> [--right-binding]
 ```
 
-出力は `<フォルダ名>_入稿用-spreads.pdf`。各面は仕上がり 2 ページ分＋外周 3 辺の塗り足し 3mm＋トンボ
-（A5 なら 1 面 328×242mm、TrimBox 296×210mm）。Canva で見開きに作ったページは分けずにそのまま 1 面になる。
+出力は `<フォルダ名>_入稿用-<版>-spreads.pdf`。各面は仕上がり 2 ページ分＋外周の塗り足し 3mm＋日本式トンボ
+（A5 なら 1 面 338×252mm、TrimBox 296×210mm、BleedBox 302×216mm）。Canva で見開きに作ったページは分けずにそのまま 1 面になる。
 白ページを足したときや、見開きが奇数ページから始まって止まったときは、ユーザに伝える。
 
 ## Acrobat Pro で PDF/X-1a に変換してもらう
 
-`<フォルダ名>_入稿用-spreads.pdf` を Acrobat Pro で開き、次を案内する（Acrobat Pro は 7 日間の無料体験でもよい）。
+`<フォルダ名>_入稿用-<版>-spreads.pdf` を Acrobat Pro で開き、次を案内する（Acrobat Pro は 7 日間の無料体験でもよい）。
 
 1. 「すべてのツール」→「さらに表示」→「印刷工程を使用」→「プリフライト」
 2. 「PDF/X」の中の「PDF/X-1a（Japan Color 2001 Coated）に変換」をダブルクリック
-3. 保存先を聞かれたら `~/Documents/<フォルダ名>/<フォルダ名>_入稿用-X1a.pdf` で保存
+3. 保存先を聞かれたら `~/Documents/<フォルダ名>/<フォルダ名>_入稿用-<版>-X1a.pdf` で保存
 4. プリフライトの結果に赤い ✕ が無いことを確かめる
 
 保存されたら、次で確かめる（PDF/X が `PDF/X-1:2001 PDF/X-1a:2001` か `PDF/X-1a:2003`、OutputIntent が
@@ -56,11 +71,11 @@ for oi in r.trailer["/Root"].get("/OutputIntents", []):
 for i, p in enumerate(r.pages, 1):
     m, t = p.mediabox, p.trimbox
     print(i, f"{float(m.width)*pt:.1f}x{float(m.height)*pt:.1f}mm", f"(trim {float(t.width)*pt:.1f}x{float(t.height)*pt:.1f})")
-' <フォルダ名>_入稿用-X1a.pdf
+' <フォルダ名>_入稿用-<版>-X1a.pdf
 ```
 
-保存した名前が違っても（例: `_入稿用-spreads-X1a.pdf`）そのまま使う。見つからなければ、`_入稿用-spreads.pdf`
-より新しい PDF を `find ~/Documents/<フォルダ名> -maxdepth 1 -newer <フォルダ名>_入稿用-spreads.pdf` で探す。
+保存した名前が違っても（例: `_入稿用-<版>-spreads-X1a.pdf`）そのまま使う。見つからなければ、`_入稿用-<版>-spreads.pdf`
+より新しい PDF を `find ~/Documents/<フォルダ名> -maxdepth 1 -newer <フォルダ名>_入稿用-<版>-spreads.pdf` で探す。
 プリフライトのレポート PDF も置かれていれば、1 ページ目の「結果 (概要)」が「問題なし」かを読む。
 
 ### 変換前と見比べる
@@ -95,7 +110,7 @@ for i in range(len(a)):
     d = np.abs(x - y).max(axis=2)
     print(i + 1, f"平均差 {d.mean():.2f}", f"大きな差の画素 {(d > 40).mean() * 100:.3f}%")
     Image.fromarray(np.clip(d * 3, 0, 255).astype("uint8")).save(f"{out}/diff{i + 1}.png")
-' <フォルダ名>_入稿用-spreads.pdf <変換後の PDF> <スクラッチの出力先>
+' <フォルダ名>_入稿用-<版>-spreads.pdf <変換後の PDF> <スクラッチの出力先>
 ```
 
 - 未埋め込みのフォントがあれば入稿できない。Acrobat でアウトライン化してもらう。
@@ -111,10 +126,39 @@ for i in range(len(a)):
 
 1. 注文時の入稿方法は「クイックデータチェック」
 2. 注文後、マイページ → その注文の「データのご入稿 その場でチェック」→ 形式は「**見開き（ページ順）**」
-3. 「まとめてアップロード」で `<フォルダ名>_入稿用-X1a.pdf` を選ぶ → 「全てのページを配置します」
-4. 「このデータをチェックする」→ 並び順を確かめる（違えば Ctrl を押しながらドラッグで直せる）
-5. 「確認用画像ダウンロード」の PDF で、色・文字・画像と、**端に白いすき間が無いか**を確かめる
+3. 「まとめてアップロード」で `<フォルダ名>_入稿用-<版>-X1a.pdf` を選ぶ → 「全てのページを配置します」
+4. 「このデータをチェックする」→ 「UPLOAD:(296x210)」のように仕上がり 2 ページ分が出ること（トンボが
+   認識された）と並び順を確かめる（違えば Ctrl を押しながらドラッグで直せる）。「データを自動的にご注文用紙サイズに
+   修正しますか？」や「アップロードし直してください」が出たら、トンボが認識されていない。自動修正は選ばずに、
+   メッセージの「入稿の用紙サイズ」を貼ってもらう
+5. 「確認用画像ダウンロード」の PDF で、色・文字・画像と、**端に白いすき間が無いか**を確かめる。保存した場所を
+   聞き、下の「確認用画像を見比べる」で縮小されていないかも確かめる
 6. 「3D データで確認」で、ページ順とページ番号の位置を確かめる → 「このデータで印刷をする」
+
+### 確認用画像を見比べる
+
+確認用画像（`<注文番号>-sample.pdf`。各面は仕上がりの 296×210mm）を、入稿した X-1a の PDF を TrimBox で切り
+落としたものと比べる。差が 2 前後なら切り落とし（期待どおり）。TrimBox で切った位置から 1px ほどずれることが
+あるので、±3px の範囲でいちばん小さい差を取る。BleedBox ごと縮小したものとの差のほうが小さければ縮小されている。
+
+```sh
+uv run -q --with pypdf --with pypdfium2 --with pillow --with numpy python -I -c '
+import sys, numpy as np, pypdfium2 as pdfium
+from pypdf import PdfReader
+from PIL import Image
+smp, ours = sys.argv[1:3]
+r = PdfReader(ours); s = 150 / 72
+S, O = pdfium.PdfDocument(smp), pdfium.PdfDocument(ours)
+for i in range(len(S)):
+    sm = np.asarray(S[i].render(scale=s).to_pil().convert("RGB")).astype(int); H, W = sm.shape[:2]
+    o = O[i].render(scale=s).to_pil().convert("RGB"); oa = np.asarray(o).astype(int); oh = o.size[1]
+    t = [float(v) for v in r.pages[i].trimbox]; b = [float(v) for v in r.pages[i].bleedbox]
+    X, Y = round(t[0] * s), round(oh - t[3] * s)
+    crop = min(np.abs(sm - oa[Y + dy:Y + dy + H, X + dx:X + dx + W]).max(axis=2).mean() for dx in range(-3, 4) for dy in range(-3, 4))
+    sc = np.asarray(o.crop((round(b[0] * s), round(oh - b[3] * s), round(b[2] * s), round(oh - b[1] * s))).resize((W, H), Image.LANCZOS)).astype(int)
+    print(i + 1, f"切り落とし 差 {crop:.2f}", f"縮小 差 {np.abs(sm - sc).max(axis=2).mean():.2f}")
+' <確認用画像の PDF> <フォルダ名>_入稿用-<版>-X1a.pdf
+```
 
 ## 報告に添える注意
 
