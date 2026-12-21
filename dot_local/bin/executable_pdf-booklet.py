@@ -3,29 +3,17 @@
 # requires-python = ">=3.11"
 # dependencies = ["pypdf>=5"]
 # ///
-"""小さい判型の冊子 PDF を、試し刷り用・入稿用の PDF に変換する.
+"""小さい判型の冊子 PDF を、印刷所に渡す入稿用 PDF にする.
 
-試し刷り（既定）: 大きい用紙に中綴じで刷って裁断する。例: A5 の冊子を A3 で刷り、A5 に裁断する。
+出力（`--name` を付けると <name>、無ければ <入力名>-submit を元にした名前）:
 
-1. 配置 (`<名前>-a4.pdf`)
-   各ページを拡縮せず A4 などの大きいページに置く。仕上がり線のノド側を
-   ページ端（= 折り目）に揃え、天地は中央に置く。中綴じは留めた側を裁断できないので、
-   余白は小口と天地にだけ付ける。ノド側の塗り足しは折り目で切り落とし、残りは
-   クリップで描画範囲を仕上がり＋塗り足しに限る（はみ出しが隣のページに重ならない）。
-   小口と天地には塗り足しを付け、その外に裁断用のトンボを描く。
-2. 面付け (`<名前>-a3.pdf`)
-   配置したページを、見開き 2 ページずつ用紙 1 面に中綴じの順で並べる。
-   プリンタドライバの製本機能を使わずに「実際のサイズ」・両面（短辺綴じ）で刷れば、
-   ドライバが配置ページ単位で印刷可能範囲を削る（折り目側が欠ける）ことがない。
+- `<name>.pdf`: 1 ページずつ。各ページを冊子の仕上がりサイズ＋四辺の塗り足しのページにする。見開きを 1 ページで
+  作った PDF は左右に分け、分けたページの折り目側の塗り足しには、もう半分の絵柄がそのまま入る。
+- `<name>-imposed.pdf`（`--impose`）: ページ組。中綴じの順（刷る用紙の並び）に 2 ページずつ並べた面付け。
+- `<name>-spreads.pdf`（`--spreads`）: 見開き（ページ順）。1 面目が 裏表紙｜表紙（右綴じは 表紙｜裏表紙）、
+  続けて 2｜3、4｜5 … とページ順に 2 ページずつ並べ、元から見開きのページは分けずに 1 面にする。
 
-入稿用（`--submit`）: 印刷所に渡す PDF (`<名前>-submit.pdf`。`--name` を付けると `<name>.pdf`)。各ページを冊子の仕上がりサイズ＋四辺の
-塗り足しのページにする（大きい用紙への配置はしない）。見開きを分けたページの折り目側の塗り足しには、
-もう半分の絵柄がそのまま入る。`--impose` で中綴じの順に 2 ページずつ並べた面付け
-(`<名前>-submit-imposed.pdf`、`--name` では `<name>-imposed.pdf`) にする。`--spreads` では見開き（ページ順）
-(`<名前>-submit-spreads.pdf`、`--name` では `<name>-spreads.pdf`) にする: 1 面目が 裏表紙｜表紙（右綴じは
-表紙｜裏表紙）、続けて 2｜3、4｜5 … とページ順に 2 ページずつ並べ、元から見開きのページは分けずに 1 面にする。
-トンボは `--marks` を付けたときだけ描く。
-元ページは Form XObject としてそのまま使うので、画像の再圧縮や解像度の低下は起きない。
+元ページは Form XObject としてそのまま使うので、画像の再圧縮や解像度の低下は起きない。色も変換しない。
 
 仕上がりサイズは TrimBox から取る。TrimBox が無ければ CropBox を仕上がりとみなす。`--trim A5` を付けると、
 各ページの中央を A5（見開きは A5 2 枚分）で切り取って仕上がりにする（拡縮しない）。Canva の「トリムマークと
@@ -35,15 +23,15 @@ TrimBox と BleedBox を持つが TrimBox が仕上がりより少し狭いの�
 ページは元の BleedBox を外して塗り足しを CropBox までの絵柄から取る。
 
 塗り足しは、元の PDF の仕上がりの外にある絵柄（BleedBox、無ければ MediaBox まで）をそのまま使う。絵柄を
-作り足すことはしない。塗り足しを付ける出力で、仕上がりの外の絵柄が `--bleed` の幅に足りないページがあれば、
-ページ番号を挙げて止まる。描画は「仕上がり＋塗り足し」でクリップするので、その外にある元の PDF のトンボは
-消え、トンボはこのスクリプトが全ページ同じ形で描き直す。
-ページ数が 4 の倍数でなければ、裏表紙の手前に白ページを足す。
+作り足すことはしない。仕上がりの外の絵柄が `--bleed` の幅に足りないページがあれば、ページ番号を挙げて止まる。
+描画は「仕上がり＋塗り足し」でクリップするので、その外にある元の PDF のトンボは消える。
 
-見開きを 1 ページで作った PDF（A5 の冊子に A4 横のページが混じる Canva の書き出しなど）は、
-幅が単ページの約 2 倍で高さが同じページを見開きとみなし、配置の前に左右の 2 ページへ分ける。
-分けたページは折り目側でちょうど切れるので、絵柄は折り目をまたいで続き、折り目側の塗り足しには
-もう半分の絵柄がそのまま入る。
+トンボは `--marks` を付けたときだけ描き、ページはトンボより外まで広げる。見開き・面付けでは面全体の仕上がりに
+描く。形は Illustrator の「トリムマークを作成」（日本式）と同じ: 四隅は二重線（内トンボが仕上がり線、外トンボが
+その 3mm 外の線）で、各辺の中央に十字のセンタートンボ、色はレジストレーション。印刷所の自動チェック
+（プリントパックのクイックデータチェックなど）はこの形のトンボで仕上がりと塗り足しを見分ける。
+
+ページ数が 4 の倍数でなければ、面付けでは裏表紙の手前に白ページを足し、それ以外では警告だけ出す。
 """
 
 from __future__ import annotations
@@ -54,10 +42,13 @@ from pathlib import Path
 
 from pypdf import PageObject, PdfWriter, Transformation
 from pypdf.generic import (
+    ArrayObject,
     ContentStream,
     DictionaryObject,
+    FloatObject,
     IndirectObject,
     NameObject,
+    NumberObject,
     RectangleObject,
     StreamObject,
 )
@@ -72,9 +63,10 @@ SIZES = {  # 縦置きの (幅, 高さ) mm
     "B5": (182, 257),
     "B6": (128, 182),
 }
-MARK_GAP = 3 * MM  # 塗り足しの外側からトンボまでの間隔
-MARK_LEN = 10 * MM
-MARK_WIDTH = 0.25
+MARK_GAP = 3 * MM  # 内トンボ（仕上がり線）と外トンボの間隔（Illustrator の日本式トンボと同じ）
+MARK_LEN = 10 * MM  # 外トンボの線から外へ伸ばす長さ
+MARK_PAD = MARK_GAP + MARK_LEN + 5 * MM  # 入稿用: 塗り足しの外に取る余白（トンボより 5mm 大きいページにする）
+MARK_WIDTH = 0.3
 DEFAULT_BLEED = 3.0  # mm
 SPREAD_TOL = 0.02  # 見開きとみなす幅・高さの許容誤差（比率）
 BLEED_TOL = 0.05 * MM  # 塗り足しの幅の不足として扱わない誤差
@@ -328,11 +320,10 @@ def place(
     index: int,
     size: tuple[float, float],
     right_binding: bool,
-    marks: bool,
     bleed_want: float,
     forms: dict[int, IndirectObject],
 ) -> PageObject:
-    """1 ページ分を、ノド側をページ端（折り目）に揃えて size のページに配置し writer に追加する."""
+    """1 ページ分を、ノド側をページ端（折り目）に揃えて size のページに配置し writer に追加する（面付け・見開き用）."""
     pw, ph = size
     page = writer.add_blank_page(width=pw, height=ph)
     if item is None:
@@ -347,10 +338,7 @@ def place(
     spine_left = (index % 2 == 0) != right_binding
     modes, bleed = bleed_modes(src, trim_override, bleed_want, "left" if spine_left else "right")
     origin = (0.0 if spine_left else pw - tw, (ph - th) / 2)
-    (x0, y0, x1, y1), ops = draw_src(writer, page, item, origin, modes, bleed, forms)
-    if marks:
-        fore = [(x1, 1)] if spine_left else [(x0, -1)]
-        ops += mark_ops(x0, y0, x1, y1, bleed, fore)
+    _, ops = draw_src(writer, page, item, origin, modes, bleed, forms)
     return finish(writer, page, ops)
 
 
@@ -362,42 +350,83 @@ def place_submit(
     (tx0, ty0, tx1, ty1), _ = trim_and_bleed(src, trim_override)
     tw, th = tx1 - tx0, ty1 - ty0
     modes, bleed = bleed_modes(src, trim_override, bleed_want, None)
-    margin = bleed + (MARK_GAP + MARK_LEN if marks else 0.0)
+    margin = bleed + (MARK_PAD if marks else 0.0)
     page = writer.add_blank_page(width=tw + 2 * margin, height=th + 2 * margin)
     (x0, y0, x1, y1), ops = draw_src(writer, page, item, (margin, margin), modes, bleed, forms)  # type: ignore[arg-type]
     if marks:
-        ops += mark_ops(x0, y0, x1, y1, bleed, [(x0, -1), (x1, 1)])
+        set_registration(page)
+        ops += mark_ops(x0, y0, x1, y1)
     return finish(writer, page, ops)
 
 
-def mark_ops(
-    x0: float,
-    y0: float,
-    x1: float,
-    y1: float,
-    bleed: float,
-    sides: list[tuple[float, int]],
-    folds: tuple[float, ...] = (),
-) -> list[str]:
-    """トンボ（仕上がり線の延長）を描く PDF オペレータ.
+def mark_ops(x0: float, y0: float, x1: float, y1: float) -> list[str]:
+    """仕上がり枠に Illustrator の「トリムマークを作成」（日本式）と同じ形のトンボを描く PDF オペレータ.
 
-    天地には常に描き、左右は sides に挙げた辺（(x 座標, 外向き ±1)）にだけ描く。folds の x 座標
-    （見開きの折り目）には、天地に縦線だけを描く。
+    四隅は二重線: 内トンボは仕上がり線、外トンボは MARK_GAP 外の線の延長で、どちらも外トンボの線から
+    MARK_LEN 外へ伸ばす（外トンボの縦横は角で L 字につながる）。各辺の中央には十字のセンタートンボを描く。
+    色はレジストレーション（/CSReg。set_registration でページのリソースに足す）。
     """
-    g = bleed + MARK_GAP
-    ops = [f"q {MARK_WIDTH} w 0 0 0 1 K"]
+    g, n = MARK_GAP, MARK_LEN
+    ops = [f"q {MARK_WIDTH} w 0 J /CSReg CS 1 SCN"]
 
     def line(a: float, b: float, c: float, d: float) -> None:
         ops.append(f"{a:.3f} {b:.3f} m {c:.3f} {d:.3f} l S")
 
-    for fore, s in sides:
-        for y in (y0, y1):
-            line(fore + s * g, y, fore + s * (g + MARK_LEN), y)
-    for x in (x0, x1, *folds):
-        line(x, y0 - g, x, y0 - g - MARK_LEN)
-        line(x, y1 + g, x, y1 + g + MARK_LEN)
+    for cx, sx in ((x0, -1), (x1, 1)):
+        for cy, sy in ((y0, -1), (y1, 1)):
+            for x in (cx, cx + sx * g):  # 縦: 内トンボと外トンボ
+                line(x, cy + sy * g, x, cy + sy * (g + n))
+            for y in (cy, cy + sy * g):  # 横: 内トンボと外トンボ
+                line(cx + sx * g, y, cx + sx * (g + n), y)
+    xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
+    for y, sy in ((y0, -1), (y1, 1)):  # 天地のセンタートンボ
+        line(xm, y + sy * g, xm, y + sy * (g + n))
+        yc = y + sy * (g + n / 2)
+        line(xm - n / 2, yc, xm + n / 2, yc)
+    for x, sx in ((x0, -1), (x1, 1)):  # 左右のセンタートンボ
+        line(x + sx * g, ym, x + sx * (g + n), ym)
+        xc = x + sx * (g + n / 2)
+        line(xc, ym - n / 2, xc, ym + n / 2)
     ops.append("Q")
     return ops
+
+
+def set_registration(page: PageObject) -> None:
+    """page のリソースにレジストレーションの色空間 /CSReg（全版 100% の Separation /All）を足す."""
+    registration = ArrayObject(
+        [
+            NameObject("/Separation"),
+            NameObject("/All"),
+            NameObject("/DeviceCMYK"),
+            DictionaryObject(
+                {
+                    NameObject("/FunctionType"): NumberObject(2),
+                    NameObject("/Domain"): ArrayObject([FloatObject(0), FloatObject(1)]),
+                    NameObject("/C0"): ArrayObject([FloatObject(0)] * 4),
+                    NameObject("/C1"): ArrayObject([FloatObject(1)] * 4),
+                    NameObject("/N"): FloatObject(1),
+                }
+            ),
+        ]
+    )
+    res = page[NameObject("/Resources")].get_object()
+    cs = res.get(NameObject("/ColorSpace"))
+    if cs is None:
+        cs = DictionaryObject()
+        res[NameObject("/ColorSpace")] = cs
+    cs.get_object()[NameObject("/CSReg")] = registration
+
+
+def add_sheet_marks(writer: PdfWriter) -> None:
+    """writer の全ページ（見開き・面付けの面）に、TrimBox（面全体の仕上がり）を囲むトンボを重ねる."""
+    for page in writer.pages:
+        x0, y0, x1, y1 = (float(v) for v in page.trimbox)
+        set_registration(page)
+        contents = page.get_contents()
+        old = contents.get_data() if contents is not None else b""
+        content = ContentStream(None, writer)
+        content.set_data(b"q\n" + old + b"\nQ\n" + "\n".join(mark_ops(x0, y0, x1, y1)).encode())
+        page.replace_contents(content)
 
 
 def pair_sheet(writer: PdfWriter, left: PageObject, right: PageObject, size: tuple[float, float]) -> None:
@@ -481,7 +510,6 @@ def place_spread(
     writer: PdfWriter,
     item: tuple[PageObject, Trim | None],
     size: tuple[float, float],
-    marks: bool,
     bleed_want: float,
     forms: dict[int, IndirectObject],
 ) -> PageObject:
@@ -491,18 +519,8 @@ def place_spread(
     (tx0, ty0, tx1, ty1), _ = trim_and_bleed(*item)
     tw, th = tx1 - tx0, ty1 - ty0
     modes, bleed = bleed_modes(item[0], item[1], bleed_want, None)
-    (x0, y0, x1, y1), ops = draw_src(writer, page, item, (pw - tw / 2, (ph - th) / 2), modes, bleed, forms)
-    if marks:
-        ops += mark_ops(x0, y0, x1, y1, bleed, [(x0, -1), (x1, 1)], folds=(pw,))
+    _, ops = draw_src(writer, page, item, (pw - tw / 2, (ph - th) / 2), modes, bleed, forms)
     return finish(writer, page, ops)
-
-
-def size_tag(w: float, h: float) -> str:
-    """pt の (幅, 高さ) を `a4` のような名前（無ければ `210x297`）にする. 縦横どちらの向きでも引く."""
-    for k, (sw, sh) in SIZES.items():
-        if {round(w / MM), round(h / MM)} == {sw, sh}:
-            return k.lower()
-    return f"{w / MM:.0f}x{h / MM:.0f}"
 
 
 def exit_short_bleed(short: list[str], bleed_mm: float, note: str) -> None:
@@ -530,20 +548,23 @@ def spreads_submit(args: argparse.Namespace, source_pages: list[PageObject], mar
 
     # 面の半分の大きさ: 単ページの仕上がり＋小口の塗り足し（＋トンボの余白）× 天地も同様
     heights = [page_trim(p)[3] - page_trim(p)[1] for p in source_pages]
-    margin = bleed_want + (MARK_GAP + MARK_LEN if marks else 0.0)
+    margin = bleed_want + (MARK_PAD if marks else 0.0)
     size = (single_w + margin, max(heights) + 2 * margin)
     forms: dict[int, IndirectObject] = {}
     placed_writer = PdfWriter()
     writer = PdfWriter()
     for kind, a, b in sheets:
         if kind == "spread":
-            spread = place_spread(placed_writer, a, size, marks, bleed_want, forms)  # type: ignore[arg-type]
+            spread = place_spread(placed_writer, a, size, bleed_want, forms)  # type: ignore[arg-type]
             writer.add_page(spread)
             continue
         # place は index が偶数のページの折り目を左に置く。左の半分は折り目が右、右の半分は折り目が左
-        left = place(placed_writer, a, 1, size, False, marks, bleed_want, forms)
-        right = place(placed_writer, b, 0, size, False, marks, bleed_want, forms)
+        # トンボは面全体の仕上がりに描くので、半分の配置では描かない
+        left = place(placed_writer, a, 1, size, False, bleed_want, forms)
+        right = place(placed_writer, b, 0, size, False, bleed_want, forms)
         pair_sheet(writer, left, right, size)
+    if marks:
+        add_sheet_marks(writer)
     writer.write(out)
     print(out)
     if added:
@@ -552,23 +573,15 @@ def spreads_submit(args: argparse.Namespace, source_pages: list[PageObject], mar
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="小さい判型の冊子 PDF を、試し刷り（大きい用紙で中綴じ→裁断）や入稿用に配置・面付けする",
+        description="小さい判型の冊子 PDF を、印刷所に渡す入稿用 PDF（仕上がり＋塗り足し、トンボ）にする",
     )
     ap.add_argument("file", type=Path, help="入力 PDF（例: Canva から「トリムマークと塗り足し」付きで書き出した A5 冊子）")
     ap.add_argument(
-        "--submit",
-        action="store_true",
-        help="入稿用: 各ページを仕上がり＋四辺の塗り足しのページにする（大きい用紙への配置はしない）",
-    )
-    ap.add_argument(
-        "--page", type=parse_size, default="A4", help="試し刷り: 配置先のページサイズ（既定 A4。用紙はこの 2 倍）"
-    )
-    ap.add_argument("--right-binding", action="store_true", help="右綴じ（縦書きの冊子など）")
-    ap.add_argument(
-        "--marks",
-        action=argparse.BooleanOptionalAction,
+        "--trim",
+        type=parse_size,
         default=None,
-        help="トンボを描く / 描かない（既定: 試し刷りは描く、入稿用は描かない）",
+        help="仕上がりサイズ（A5 や 148x210 mm）。各ページの中央をこの大きさ（見開きはこの 2 枚分）で切り取って"
+        "仕上がりにする（拡縮しない）。既定は PDF の TrimBox（無ければ CropBox）",
     )
     ap.add_argument(
         "--bleed",
@@ -577,43 +590,37 @@ def main() -> None:
         help=f"塗り足しの幅 mm（既定 {DEFAULT_BLEED:g}）。元の PDF の仕上がりの外の絵柄をこの幅まで使う。足りなければ止まる。0 で付けない",
     )
     ap.add_argument(
-        "--impose",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="中綴じの順（刷る用紙の並び。印刷所の言う「ページ組」）に 2 ページずつ面付けする / しない"
-        "（既定: 試し刷りはする、入稿用はしない）",
+        "--marks",
+        action="store_true",
+        help="トンボ（Illustrator の日本式と同じ形、レジストレーション色）を描く。ページはトンボより外まで広げる",
     )
-    ap.add_argument(
+    form = ap.add_mutually_exclusive_group()
+    form.add_argument(
         "--spreads",
         action="store_true",
-        help="入稿用: 見開き（ページ順）にする。1 面目が 裏表紙｜表紙、続けて 2｜3、4｜5 … の順。"
+        help="見開き（ページ順）にする。1 面目が 裏表紙｜表紙、続けて 2｜3、4｜5 … の順。"
         "元から見開きのページは分けずにそのまま 1 面にする。出力は <name>-spreads.pdf",
     )
-    ap.add_argument(
-        "--trim",
-        type=parse_size,
-        default=None,
-        help="仕上がりサイズ（A5 や 148x210 mm）。各ページの中央をこの大きさ（見開きはこの 2 枚分）で切り取って"
-        "仕上がりにする（拡縮しない）。既定は PDF の TrimBox（無ければ CropBox）",
+    form.add_argument(
+        "--impose",
+        action="store_true",
+        help="ページ組: 中綴じの順（刷る用紙の並び）に 2 ページずつ面付けする。出力は <name>-imposed.pdf",
     )
-    ap.add_argument("--no-split", dest="split", action="store_false", help="見開きのページを左右に分けない")
+    ap.add_argument("--right-binding", action="store_true", help="右綴じ（縦書きの冊子など）")
     ap.add_argument("-o", "--outdir", type=Path, default=None, help="出力先ディレクトリ（既定: 入力と同じ）")
     ap.add_argument(
         "--name",
         default=None,
-        help="出力ファイル名の元（拡張子なし）。試し刷りは <name>-a4.pdf / <name>-a3.pdf、入稿用は <name>.pdf / "
-        "<name>-imposed.pdf / <name>-spreads.pdf（既定: 試し刷りは入力名、入稿用は <入力名>-submit）",
+        help="出力ファイル名の元（拡張子なし）。<name>.pdf / <name>-imposed.pdf / <name>-spreads.pdf"
+        "（既定: <入力名>-submit）",
     )
     args = ap.parse_args()
-    if args.spreads and (not args.submit or args.impose):
-        ap.error("--spreads は --submit と組み合わせ、--impose とは併用しない")
-    marks = (not args.submit) if args.marks is None else args.marks
-    do_impose = (not args.submit) if args.impose is None else args.impose
+    marks = args.marks
 
     src = args.file.resolve()
     outdir = (args.outdir or src.parent).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
-    name = args.name or (f"{src.stem}-submit" if args.submit else src.stem)
+    name = args.name or f"{src.stem}-submit"
 
     # 回転の正規化で元ページの内容を書き換えるので、writer に属したページとして読む
     source_pages = list(PdfWriter(clone_from=src).pages)
@@ -629,57 +636,40 @@ def main() -> None:
     if args.spreads:
         spreads_submit(args, source_pages, marks, outdir / f"{name}-spreads.pdf")
         return
-    if args.split:
-        pages, spreads = split_spreads(source_pages, args.right_binding)
-        if spreads:
-            print(f"見開きを左右に分けた: {', '.join(map(str, spreads))} ページ目（元 PDF）", file=sys.stderr)
-    else:
-        pages = [(p, None) for p in source_pages]
+    pages, spreads = split_spreads(source_pages, args.right_binding)
+    if spreads:
+        print(f"見開きを左右に分けた: {', '.join(map(str, spreads))} ページ目（元 PDF）", file=sys.stderr)
     added = -len(pages) % 4
-    if do_impose:
+    if args.impose:
         pages = pad_to_multiple_of_4(pages)
     bleed_want = args.bleed * MM
     short = check_bleed(pages, bleed_want)
     if short:
         exit_short_bleed(short, args.bleed, "見開きを分けた後のページ番号")
     forms: dict[int, IndirectObject] = {}
-    outputs: list[Path] = []
 
-    if args.submit and not do_impose:
+    if args.impose:
+        # 配置先は「最大の仕上がり＋小口の塗り足し（＋トンボの余白）」×「天地も同様」。トンボは面全体に描く
+        trims = [trim_and_bleed(p[0], p[1])[0] for p in pages if p is not None]
+        margin = bleed_want + (MARK_PAD if marks else 0.0)
+        size = (max(t[2] - t[0] for t in trims) + margin, max(t[3] - t[1] for t in trims) + 2 * margin)
+        placed_writer = PdfWriter()
+        placed = [place(placed_writer, p, i, size, args.right_binding, bleed_want, forms) for i, p in enumerate(pages)]
+        writer = impose(placed, size, args.right_binding)
+        if marks:
+            add_sheet_marks(writer)
+        out = outdir / f"{name}-imposed.pdf"
+    else:
         writer = PdfWriter()
         for p in pages:
             place_submit(writer, p, marks, bleed_want, forms)
-        outputs.append(outdir / f"{name}.pdf")
-        writer.write(outputs[-1])
-    else:
-        if args.submit:
-            # 入稿用の面付け: 配置先は「最大の仕上がり＋小口の塗り足し（＋トンボの余白）」×「天地も同様」
-            trims = [trim_and_bleed(p[0], p[1])[0] for p in pages if p is not None]
-            margin = args.bleed * MM + (MARK_GAP + MARK_LEN if marks else 0.0)
-            size = (max(t[2] - t[0] for t in trims) + margin, max(t[3] - t[1] for t in trims) + 2 * margin)
-        else:
-            size = args.page
-        placed_writer = PdfWriter()
-        placed = [
-            place(placed_writer, p, i, size, args.right_binding, marks, bleed_want, forms) for i, p in enumerate(pages)
-        ]
-        if args.submit:
-            out = outdir / f"{name}-imposed.pdf"
-        else:
-            out = outdir / f"{name}-{size_tag(*size)}.pdf"
-            placed_writer.write(out)
-            outputs.append(out)
-            out = outdir / f"{name}-{size_tag(2 * size[0], size[1])}.pdf" if do_impose else None
-        if do_impose and out is not None:
-            impose(placed, size, args.right_binding).write(out)
-            outputs.append(out)
-
-    for out in outputs:
-        print(out)
+        out = outdir / f"{name}.pdf"
+    writer.write(out)
+    print(out)
     if added:
-        if do_impose:
+        if args.impose:
             print(f"注意: 4 の倍数にするため白ページを {added} 枚、裏表紙の手前に足した", file=sys.stderr)
-        elif args.submit:
+        else:
             print(
                 f"注意: ページ数 {len(pages)} が 4 の倍数でない（中綴じなら {added} ページ足りない）", file=sys.stderr
             )

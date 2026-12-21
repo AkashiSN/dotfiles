@@ -18,7 +18,7 @@
 | AWS プロファイル切替 | [aws-cheatsheet.md](aws-cheatsheet.md) | `dot_local/bin/aws-switch` / `aws-login` / `aws-logout` / `dot_aws/create_config.tmpl` |
 | portfwd（SSH ブラウザ自動FW） | [portfwd-cheatsheet.md](portfwd-cheatsheet.md) | `dot_local/bin/portfwd` / `portfwd-open` / `private_dot_ssh/private_config.tmpl` |
 | dji_workflow（DJI 取り込み → Immich） | [dji-cheatsheet.md](dji-cheatsheet.md) | `dot_local/bin/dji_workflow.py` |
-| pdf-booklet（小判型の冊子の試し刷り用・入稿用 PDF） | [pdf-booklet-cheatsheet.md](pdf-booklet-cheatsheet.md) | `dot_local/bin/pdf-booklet.py` / `private_dot_claude/skills/canva-booklet/SKILL.md` |
+| pdf-booklet（小判型の冊子の入稿用 PDF） | [pdf-booklet-cheatsheet.md](pdf-booklet-cheatsheet.md) | `dot_local/bin/pdf-booklet.py` / `private_dot_claude/skills/canva-booklet/SKILL.md` |
 | sd-archive（SD カードのイメージ化 → 撮影日別整理） | [sd-archive-cheatsheet.md](sd-archive-cheatsheet.md) | `dot_local/bin/sd-archive` / `organize-media` / `dot_local/libexec/sd-archive/block-automount.swift` |
 | dvd-video（動画 → DVD-Video の ISO → DVD-R） | [dvd-cheatsheet.md](dvd-cheatsheet.md) | `dot_local/bin/dvd-video` / `dot_local/libexec/dvd-video/check-iso.py` / `.chezmoiscripts/run_onchange_before_10-install-packages.sh.tmpl`（dvdauthor / cdrtools） |
 | immich-export（Immich → 外付けディスク） | [immich-export-cheatsheet.md](immich-export-cheatsheet.md) | `dot_local/bin/immich-export` |
