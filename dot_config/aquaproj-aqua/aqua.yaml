@@ -20,7 +20,10 @@ packages:
   # --- 言語ランタイム / バージョンマネージャ ---
   - name: golang/go@go1.27.4
   - name: denoland/deno@v2.9.8
-  - name: nodejs/node@v26.14.0 # npm の CLI (difit / cline) の実行用。共有 aqua に 1 つだけ置く
+  # Node の行は deps とは別の PR で上がるので、ほかのパッケージの行と隣り合わせない
+  # (隣り合った行の変更は、別々の PR でも git が衝突として扱う。docs/renovate-cheatsheet.md)
+  - name: nodejs/node@v26.15.1 # npm の CLI (difit / cline) の実行用。共有 aqua に 1 つだけ置く
+  # 上の Node の行と隣り合わせないための区切り
   - name: Schniz/fnm@v1.39.0 # node version manager
   - name: astral-sh/uv@0.13.13 # python
   - name: rust-lang/rustup@1.29.0 # rust toolchain installer (toolchain の版は bootstrap/25-shared-rust.sh の RUST_VERSION)
