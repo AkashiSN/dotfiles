@@ -87,6 +87,15 @@
       ]
     },
     {
+      "description": "Node.js はセキュリティ修正を minor / patch で出すので、deps とは別の PR にして毎回の実行で出す（週 1 回の窓を待たない）",
+      "matchDepNames": ["nodejs/node"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "nodejs",
+      "schedule": ["at any time"],
+      "commitMessageTopic": "Node.js",
+      "commitMessageExtra": "を {{{newVersion}}} に更新する"
+    },
+    {
       "description": "Codex（aqua.yaml の openai/codex@rust-v...）は aqua preset の専用 manager が `rust-` を外した v... で追う。同じ行を汎用 manager も rust-v... のまま拾い、タグ名が合わず誤った版を提案するので、そちらは止める",
       "matchDepNames": ["openai/codex"],
       "matchCurrentValue": "/^rust-/",

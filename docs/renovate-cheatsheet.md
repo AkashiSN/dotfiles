@@ -30,7 +30,11 @@ npm / uv の CLI を足すときは、`bootstrap/npm/README.md` / `bootstrap/uv/
   `chore(deps): 依存を更新する`。major は従来どおり依存ごとに別の PR になる。
 - まとめた PR の本文には `prBodyNotes` で「マージ後、どのマシンでも誰か 1 人が `chezmoi update` すれば
   共有ストアが揃い、他のユーザは次の起動から新しい版を使う」旨を足す（`docs/shared-store-cheatsheet.md`）。
-- monorepo 単位の既定グループ（`group:monorepos`）は外してある。グループは上の `deps` だけ。
+- **Node.js（`nodejs/node`）だけは `deps` と別の PR（`groupName: nodejs`）にし、曜日・時間帯を問わず出す。**
+  セキュリティ修正が minor / patch で出るので、週 1 回の窓を待たない。タイトルは
+  `chore(deps): Node.js を v<版> に更新する`。`aqua.yaml` の Node の行は、ほかのパッケージの行と隣り合わせない
+  （隣り合った行の変更は、別々の PR でも git が衝突として扱う）。
+- monorepo 単位の既定グループ（`group:monorepos`）は外してある。グループは上の `deps` と `nodejs` だけ。
 - **新しい PR を作るのは月曜 0〜8 時台（Asia/Tokyo）だけ。** 既に開いている PR の rebase や
   追加の更新の積み増しは毎回の実行で行う。
 - aqua.yaml を変えた PR では `update-aqua-checksum.yaml` が `aqua-checksums.json` を作り直して

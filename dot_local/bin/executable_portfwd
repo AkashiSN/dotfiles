@@ -9,6 +9,21 @@ daemon は url の callback ポートをローカルで listen し、
 その ssh 接続の DynamicForward(SOCKS5) を通してリモートの同じポートへ中継したうえで、
 ローカルのブラウザを開く。
 
+リモート MCP の中継（server 側の remote-mcp が使う）:
+  CONNECT host:port : services.json（$REMOTE_MCP_SERVICES、既定 ~/.config/remote-mcp/
+                      services.json）の url に載ったホスト:ポートだけを許可し、上流（社内
+                      プロキシがあればその CONNECT、無ければ直結）との間でバイト列を中継する。
+                      TLS はサーバ側が張るので daemon は中身に触れない。
+  GET /ca-bundle    : TLS 検査の CA を含む ~/.aws/ca-bundle.pem（$PORTFWD_CA_BUNDLE で
+                      上書き可）をそのまま返す。
+
+PC で動かす stdio MCP サーバの中継（server 側の remote-mcp が使う）:
+  GET /stdio/<name>[/<action>] + Upgrade: portfwd-stdio
+                    : services.json の <name>.stdio.<action>（既定 serve）に書かれたコマンドだけを
+                      この PC で起動し、101 応答のあとは子プロセスの stdin/stdout と接続の間で
+                      バイト列を中継する。起動するコマンドはこの PC の services.json だけで決まり、
+                      要求側からは名前と action しか指定できない。
+
 daemon の寿命は OS のサービスマネージャ（macOS は launchd、Windows はタスクスケジューラ）
 が管理する。ログイン時に起動し、落ちても再起動されるため、このスクリプト自身は
 アイドル自己終了や多重起動制御を持たない。
@@ -17,6 +32,7 @@ daemon の寿命は OS のサービスマネージャ（macOS は launchd、Wind
   serve   : 55999 で listen する常駐ループ（サービスマネージャが起動する本体）
   status  : 稼働状況を表示（GET /health の応答で判定）
 """
+import base64
 import http.client
 import json
 import os
@@ -31,7 +47,8 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, quote
+from socketserver import ThreadingMixIn
+from urllib.parse import urlparse, parse_qs, quote, unquote
 
 PORT = int(os.environ.get("PORTFWD_PORT", "55999"))
 # 未設定なら OS ごとの既定を使う（darwin=open / windows=os.startfile / それ以外=xdg-open）。
@@ -57,6 +74,9 @@ LOG_PATH = _default_log_path()
 # SOCKS5 のネゴシエーションに使う timeout。確立後の中継はこれを外して blocking へ戻す
 # （間の空く通信を切らないため）。
 HANDSHAKE_TIMEOUT = 5.0
+# CONNECT の上流への接続（プロキシ経由なら CONNECT 応答まで）に使う timeout。
+# 呼び出し側 (remote-mcp) の待ち時間より短く、遅いプロキシ越しの接続も待てる長さ。
+CONNECT_UPSTREAM_TIMEOUT = 20.0
 # リレーの listener を畳むまでのアイドル時間。少なくとも 1 回接続を捌いた後に適用する
 # （callback を受け終えた後の余韻）。
 IDLE_TIMEOUT = 180.0
@@ -593,9 +613,342 @@ def handle_notification(payload: dict) -> str:
         return f"error: {e}"
 
 
+def _services_path():
+    override = os.environ.get("REMOTE_MCP_SERVICES")
+    if override:
+        return Path(override)
+    return Path.home() / ".config" / "remote-mcp" / "services.json"
+
+
+def _allowed_targets():
+    """services.json の各 url から CONNECT を許す (host 小文字, port) の集合を作る。
+    url を持たないエントリ（stdio の中継）は対象外。ファイルが無い・壊れている場合は
+    空集合（何も通さない）。"""
+    try:
+        data = json.loads(_services_path().read_text(encoding="utf-8"))
+        targets = set()
+        for svc in data.values():
+            if not isinstance(svc, dict) or "url" not in svc:
+                continue
+            parsed = urlparse(svc["url"])
+            if parsed.hostname:
+                targets.add((parsed.hostname.lower(),
+                             parsed.port or (80 if parsed.scheme == "http" else 443)))
+        return targets
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return set()
+
+
+def _read_header_block(sock, limit=65536):
+    """空行までを 1 バイトずつ読む（その先の中継バイトを読み過ぎないため）。"""
+    buf = b""
+    while not buf.endswith(b"\r\n\r\n"):
+        chunk = sock.recv(1)
+        if not chunk:
+            raise OSError("上流が応答の途中で切断しました")
+        buf += chunk
+        if len(buf) > limit:
+            raise OSError("上流の応答ヘッダが大きすぎます")
+    return buf
+
+
+def _open_upstream(host, port, timeout):
+    """host:port への TCP 接続を返す。プロキシ設定（環境変数、Windows はレジストリ）が
+    あって bypass 対象でなければプロキシへ CONNECT する。資格情報は例外文に含めない。"""
+    proxies = urllib.request.getproxies()
+    proxy = proxies.get("https") or proxies.get("http")
+    if not proxy or urllib.request.proxy_bypass(host):
+        return socket.create_connection((host, port), timeout=timeout)
+    if "://" not in proxy:
+        proxy = "http://" + proxy
+    try:
+        p = urlparse(proxy)
+        proxy_host, proxy_port = p.hostname, p.port or 80
+    except ValueError:
+        raise OSError("プロキシ URL を解釈できません") from None
+    if not proxy_host:
+        raise OSError("プロキシ URL を解釈できません")
+    sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    try:
+        lines = [f"CONNECT {host}:{port} HTTP/1.1", f"Host: {host}:{port}"]
+        if p.username is not None:
+            cred = f"{unquote(p.username)}:{unquote(p.password or '')}"
+            lines.append("Proxy-Authorization: Basic "
+                         + base64.b64encode(cred.encode("utf-8")).decode("ascii"))
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        status = _read_header_block(sock).split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or not status[1].isdigit() or not 200 <= int(status[1]) < 300:
+            code = status[1].decode("ascii", "replace") if len(status) > 1 else "?"
+            raise OSError(f"プロキシが CONNECT を拒否しました (HTTP {code})")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def _ca_bundle_path():
+    override = os.environ.get("PORTFWD_CA_BUNDLE")
+    if override:
+        return Path(override)
+    return Path.home() / ".aws" / "ca-bundle.pem"
+
+
+STDIO_PATH_RE = re.compile(r"^/stdio/([a-z0-9_]+)(?:/([a-z]+))?$")
+STDIO_UPGRADE = "portfwd-stdio"
+# 同時に動かす子プロセスの上限（Claude Code のセッションごとに 1 つ増える）
+STDIO_MAX = 8
+# 接続が切れてから子プロセスを止めるまでの猶予
+STDIO_STOP_GRACE = 5.0
+# serve 以外（login など）の子プロセスに許す時間。ブラウザでのサインインを待てる長さにする
+STDIO_ACTION_TIMEOUT = 900.0
+_stdio_lock = threading.Lock()
+_stdio_count = 0
+
+
+def _python_for_child():
+    """子プロセス用の python。daemon は pythonw.exe で動くので、同じ場所の python.exe を使う。"""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe":
+        console = exe.with_name("python.exe")
+        if console.exists():
+            return str(console)
+    return str(exe)
+
+
+def _stdio_command(name, action):
+    """services.json の <name>.stdio.<action> を argv にして返す。無ければ None。
+    先頭が "python" ならこの daemon と同じ Python、"~/" で始まる要素はホームに展開する。"""
+    try:
+        data = json.loads(_services_path().read_text(encoding="utf-8"))
+        argv = data[name]["stdio"][action]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+        return None
+    home = Path.home()
+    out = [str(home / a[2:]) if a.startswith("~/") else a for a in argv]
+    if out[0] == "python":
+        out[0] = _python_for_child()
+    return out
+
+
+def _stdio_names():
+    try:
+        data = json.loads(_services_path().read_text(encoding="utf-8"))
+        return sorted(n for n, v in data.items() if isinstance(v, dict) and isinstance(v.get("stdio"), dict))
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def _stdio_bridge(sock, proc, label, serve=True):
+    """接続と子プロセスの stdin/stdout を中継する。どちらかが終わったら両方を畳む。
+
+    serve では接続側の EOF を切断とみなし、子が猶予内に終わらなければ止める。serve 以外は
+    要求側が送るものが無く、すぐ書き込み側を閉じるので、EOF では止めずに
+    STDIO_ACTION_TIMEOUT で打ち切る。"""
+    def sock_to_child():
+        try:
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                proc.stdin.write(data)
+                proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            # 接続が切れたのに子プロセスが stdin の EOF で終わらなければ、猶予の後に止める
+            if serve:
+                _stop(proc)
+
+    def action_deadline():
+        try:
+            proc.wait(timeout=STDIO_ACTION_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            _log(f"{label}: {int(STDIO_ACTION_TIMEOUT)} 秒を超えたので止めます")
+            proc.terminate()
+
+    def child_stderr():
+        for raw in iter(proc.stderr.readline, b""):
+            line = raw.decode("utf-8", "replace").rstrip()
+            if line:
+                _log(f"{label}: {line[:500]}")
+
+    threads = [threading.Thread(target=sock_to_child, daemon=True)]
+    if not serve:
+        threads.append(threading.Thread(target=action_deadline, daemon=True))
+    if proc.stderr is not None:
+        threads.append(threading.Thread(target=child_stderr, daemon=True))
+    for t in threads:
+        t.start()
+    try:
+        while True:
+            data = proc.stdout.read1(65536)
+            if not data:
+                break
+            sock.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        _stop(proc)
+
+
+def _stop(proc):
+    """STDIO_STOP_GRACE 待っても終わらなければ terminate、さらに待って kill する。"""
+    try:
+        proc.wait(timeout=STDIO_STOP_GRACE)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=STDIO_STOP_GRACE)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _splice(a, b):
+    """a と b の間を双方向に中継し、両方向が終わったら返す。片側の EOF は相手へ
+    半閉じで伝え、エラーのときは両方を畳む。"""
+    def pump(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            return
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    t = threading.Thread(target=pump, args=(b, a), daemon=True)
+    t.start()
+    pump(a, b)
+    t.join()
+
+
 class Handler(BaseHTTPRequestHandler):
+    # CONNECT の後にクライアントが送るバイトを rfile のバッファへ取り込まないよう、
+    # 読み込みをバッファしない。
+    rbufsize = 0
+
+    def _reply(self, code, reason, body=b"", ctype="text/plain; charset=utf-8"):
+        head = (f"HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n")
+        self.connection.sendall(head.encode("ascii") + body)
+
+    def do_CONNECT(self):
+        self.close_connection = True
+        host, sep, port_s = self.path.rpartition(":")
+        host = host.strip("[]").lower()
+        if not sep or not host or not port_s.isdigit() or not 0 < int(port_s) < 65536:
+            self._reply(400, "Bad Request", b"invalid CONNECT target\n")
+            return
+        port = int(port_s)
+        target = f"{host}:{port}"
+        if (host, port) not in _allowed_targets():
+            _log(f"CONNECT {target} -> 403 (許可リスト外)")
+            self._reply(403, "Forbidden", b"target not allowed\n")
+            return
+        try:
+            upstream = _open_upstream(host, port, CONNECT_UPSTREAM_TIMEOUT)
+        except OSError as e:
+            _log(f"CONNECT {target} -> 502 ({e})")
+            self._reply(502, "Bad Gateway", f"upstream connect failed: {e}\n".encode())
+            return
+        try:
+            _log(f"CONNECT {target} -> ok")
+            upstream.settimeout(None)
+            self.connection.settimeout(None)
+            self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            _splice(self.connection, upstream)
+        finally:
+            upstream.close()
+
+    def _do_stdio(self, name, action):
+        global _stdio_count
+        self.close_connection = True
+        if (self.headers.get("Upgrade") or "").strip().lower() != STDIO_UPGRADE:
+            self._reply(426, "Upgrade Required", b"Upgrade: portfwd-stdio is required\n")
+            return
+        label = f"stdio {name}/{action}"
+        argv = _stdio_command(name, action)
+        if argv is None:
+            _log(f"{label} -> 403 (許可リスト外)")
+            self._reply(403, "Forbidden", b"stdio service not allowed\n")
+            return
+        with _stdio_lock:
+            if _stdio_count >= STDIO_MAX:
+                busy = True
+            else:
+                busy = False
+                _stdio_count += 1
+        if busy:
+            _log(f"{label} -> 503 (同時実行の上限 {STDIO_MAX})")
+            self._reply(503, "Service Unavailable", b"too many stdio sessions\n")
+            return
+        try:
+            # serve は MCP の stdout を汚さないよう stderr を分けてログへ、それ以外（login /
+            # status など）は人が読む出力なので stderr もまとめて返す。
+            serve = action == "serve"
+            try:
+                proc = subprocess.Popen(
+                    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE if serve else subprocess.STDOUT,
+                    cwd=str(Path.home()), creationflags=_CREATE_NO_WINDOW)
+            except OSError as e:
+                _log(f"{label} -> 502 (起動失敗: {e})")
+                self._reply(502, "Bad Gateway", f"failed to start: {e}\n".encode())
+                return
+            _log(f"{label} -> started (pid {proc.pid})")
+            self.connection.settimeout(None)
+            self.connection.sendall(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: {STDIO_UPGRADE}\r\n"
+                "Connection: Upgrade\r\n\r\n".encode("ascii"))
+            _stdio_bridge(self.connection, proc, label, serve=serve)
+            _log(f"{label} -> exited ({proc.returncode})")
+        finally:
+            with _stdio_lock:
+                _stdio_count -= 1
+
     def do_GET(self):
-        # /health だけを受ける。他のパスは 404（このポートは通知専用で、汎用の
+        m = STDIO_PATH_RE.match(self.path)
+        if m:
+            self._do_stdio(m.group(1), m.group(2) or "serve")
+            return
+        if self.path == "/ca-bundle":
+            try:
+                body = _ca_bundle_path().read_bytes()
+            except OSError:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-pem-file")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        # /health と /ca-bundle と /stdio/ だけを受ける。他のパスは 404（このポートは通知専用で、汎用の
         # HTTP サーバとして振る舞わせない）。
         if self.path != "/health":
             self.send_response(404)
@@ -604,7 +957,7 @@ class Handler(BaseHTTPRequestHandler):
         with _relays_lock:
             relays = len(_relays)
         # pid は出さない。逆チャネル経由でリモート側からも読めるため。
-        body = json.dumps({"service": "portfwd", "relays": relays}).encode()
+        body = json.dumps({"service": "portfwd", "relays": relays, "stdio": _stdio_names()}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -613,7 +966,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length) if length else b""
+        # rfile は非バッファなので 1 回の read が短く返りうる。Content-Length まで読み切る。
+        chunks = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
         try:
             payload = json.loads(raw.decode() or "{}")
         except json.JSONDecodeError:
@@ -632,8 +994,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-class _NotificationServer(HTTPServer):
-    """逆チャネル（POST 通知）を受ける HTTPServer。
+class _NotificationServer(ThreadingMixIn, HTTPServer):
+    """逆チャネル（POST 通知・CONNECT・GET）を受ける HTTPServer。接続ごとにスレッドを
+    立てるので、長く開いたままの CONNECT が他の要求を塞がない。
 
     HTTPServer は既定で allow_reuse_address = 1 だが、Windows の SO_REUSEADDR は
     他プロセスが実際に listen 中のポートへの bind も許してしまう（Relay が
@@ -644,6 +1007,7 @@ class _NotificationServer(HTTPServer):
     """
 
     allow_reuse_address = sys.platform != "win32"
+    daemon_threads = True
 
     def server_bind(self):
         if sys.platform == "win32":
