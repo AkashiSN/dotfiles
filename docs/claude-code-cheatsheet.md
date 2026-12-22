@@ -5,7 +5,7 @@
 
 | 対象 | ソース |
 | --- | --- |
-| `settings.json` の `enabledPlugins` / `extraKnownMarketplaces` / `hooks` / `statusLine` | `private_dot_claude/modify_settings.json.tmpl`（`MANAGED`） |
+| `settings.json` の `model` / `enabledPlugins` / `extraKnownMarketplaces` / `hooks` / `statusLine` | `private_dot_claude/modify_settings.json.tmpl`（`MANAGED`） |
 | hook 本体 | `private_dot_claude/hooks/executable_*.sh`（`~/.claude/hooks/` へ展開） |
 | `/compact-prep` スキル | `private_dot_claude/skills/compact-prep/SKILL.md`（`~/.claude/skills/compact-prep/` へ展開） |
 | `/immich` スキル | `private_dot_claude/skills/immich/SKILL.md`（`~/.claude/skills/immich/` へ展開。下の「配っているスキル」） |
@@ -23,6 +23,17 @@ CodeGraph の MCP 権限と `prompt-hook` は [knowledge-graph-cheatsheet.md](kn
 にある。
 
 ---
+
+## 既定のモデル
+
+`settings.json` の `"model": "claude-opus-5-6"` で、素の `claude` は Opus 5.6 で起動する。
+`MANAGED` のキーなので、`/model` で既定を変えても `chezmoi apply` で戻る（そのセッションだけ
+切り替えるなら `/model` や `claude --model` でよい）。
+
+- 2026-12-22 時点の Claude Code（2.1.337）はこの名前をまだ知らず、`unrecognized_model` の警告を
+  出すが、API にはそのまま渡り応答は返る。`opus` エイリアスはまだ Opus 5.5 を指す。
+- `claude-bedrock` は `ANTHROPIC_MODEL` を export するのでこの設定より優先され、Bedrock では
+  Opus 5.5 のまま。理由は [zsh-cheatsheet.md](zsh-cheatsheet.md) の「`claude-bedrock` のリージョン/モデル上書き変数」。
 
 ## plugin
 
