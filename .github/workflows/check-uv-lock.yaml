@@ -1,0 +1,35 @@
+# bootstrap/uv/<tool>/requirements.txt が、パッケージの依存条件を満たすか確かめる。
+# Renovate は lockfile の再生成に失敗しても、版とハッシュだけを書き換えたものを PR に残す。
+# 共有ストアへの導入（uv pip sync）は条件を確かめずに入れるので、PR の時点で止める。
+name: check uv lockfiles
+
+on:
+  pull_request:
+    paths:
+      - bootstrap/uv/**
+      - dot_config/uv/dot_python-version
+      - .github/workflows/check-uv-lock.yaml
+
+permissions: {}
+
+jobs:
+  check-uv-lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # checkout 用
+    env:
+      AQUA_GLOBAL_CONFIG: ${{ github.workspace }}/dot_config/aquaproj-aqua/aqua.yaml
+      AQUA_POLICY_CONFIG: ${{ github.workspace }}/dot_config/aquaproj-aqua/aqua-policy.yaml
+      AQUA_GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # uv は共有ストアと同じ aqua.yaml のピンを使う。
+      - uses: aquaproj/aqua-installer@v4.1.2
+        with:
+          aqua_version: v2.66.1
+      # リンクだけを作り、実体は使う uv だけを初回の実行時に取得する。
+      - run: aqua install --all --only-link
+      - run: python3 -I bootstrap/uv/check_lock.py
