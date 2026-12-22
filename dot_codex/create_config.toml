@@ -13,4 +13,4 @@
 # `--profile bedrock`(~/.codex/bedrock.config.toml)で明示的に被せる。
 # サブスクのモデル id はカタログの canonical slug(プレフィックスなし)。`openai.` 付きは
 # Bedrock 側の provider 付き id なので、そちらは bedrock プロファイルにだけ書く。
-model = "gpt-5.5"
+model = "gpt-6.2-sol"
