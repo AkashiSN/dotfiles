@@ -245,3 +245,15 @@ work の `20` は、こちらの実装をそのまま持ち込むと、ユーザ
 | 1.15.8 の値 | releases.hashicorp.com の SHA256SUMS から取った。darwin_arm64 は、検知前（2026-11-13）に入れた `/opt/tenv/Terraform/1.15.8/terraform` と zip の中身が byte 単位で一致することを確かめた。ほかの 3 つは確かめる手段が無かった |
 
 `26-shared-terraform-providers.sh` と `terraform-providers.txt`（provider の共有 mirror）は、こちらに無いので対象外。
+
+2026-12-22 に、2026-12-08 以降の work 側（cde405d..43ba770）を取り込んだ。
+
+| 取り込んだもの | 中身 |
+| --- | --- |
+| `portfwd` の中継（49c3697 / 6ea3a08 / ef7adae / 585c190） | 許可した宛先への `CONNECT`、`GET /ca-bundle`、PC で MCP サーバを起動して stdio を中継する `GET /stdio/<name>`、`POST` の本文を `Content-Length` まで読み切る修正。byte 単位で同じ。手元の mac も SSH 先から見れば PC なので、daemon を揃えておく。テスト（`tests/portfwd/test_connect.py` / `test_stdio.py`）も持ち込み、mac で通した |
+| Node.js 26.15.1（47c3646） | CVE-2026-143945 の修正。`aqua-checksums.json` の値は work と一致することを確かめた |
+| Node.js を deps と別の PR に（39dbcdf） | `groupName: nodejs` を曜日を問わず出す。こちらは `minimumReleaseAge` を設定していないので、その行は持ち込まない。`aqua.yaml` の Node の行の上下にコメントを挟み、ほかの行と隣り合わせない |
+
+取り込まなかったもの: 許可リストの `dot_config/remote-mcp/services.json` と `remote-mcp` 本体（work の MCP サービスの定義。mac で使うときは手で置く。portfwd-cheatsheet の「リモート MCP の中継」）、Windows のセットアップ（Node.js / PC で動かす MCP サーバ / AWS ツールの更新）、PC で動かす MCP サーバの書き込み系ツールの deny、`/tmp` を tmpfs として扱う policy（work サーバの事情）、`11-system-timezone.sh`、uv の `extract-msg`、`create-slides` スキル、OSV / deps-review の CI、Renovate の実行回数と Dashboard の更新（work の自前 workflow）、Kiro / LibreOffice の `minimumReleaseAge: null`（こちらは `minimumReleaseAge` を設定していない）、依存の更新（Renovate がこちらで別に出す）。
+
+逆向きの差分として、`herdr-mo` の「Linux で xdg-open が無ければ警告する」（こちらの 7bd154b）がまだ work に無い。
