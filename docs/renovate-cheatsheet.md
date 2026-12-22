@@ -46,6 +46,14 @@ npm / uv の CLI を足すときは、`bootstrap/npm/README.md` / `bootstrap/uv/
   `GITHUB_TOKEN` で push すると、そのコミットに対する次の実行が「Approve workflow run」で止まるため。
   App の秘密鍵を作り直したら Secret も入れ替える。
 
+## uv の lockfile の検査（`check-uv-lock.yaml`）
+
+`bootstrap/uv/**` を変えた PR では、`bootstrap/uv/check_lock.py` が lockfile の版を制約にして `requirements.in` を解決し直し、パッケージの依存条件に合わない版や、足りない・余っている版があれば落とす。メタデータを読むだけで、インストールもビルドもしない。uv は `aqua.yaml` のピンを使う。
+
+必要な理由: Renovate は lockfile の再生成に失敗しても（「Artifact update problem」のコメントが付く）、版とハッシュだけを書き換えた `requirements.txt` を PR に残す。共有ストアへの導入（`uv pip sync`）は条件を確かめないので、そのままマージすると合わない組み合わせが入る。2026-12-22 の PR #175 では、graphifyy 0.9.132 が公開から 3 日経っておらず再生成に失敗し、`tree-sitter` 0.27.0（条件は `<0.26`）などが残った。
+
+落ちたら、Renovate のコメントで失敗の理由を見る。`--exclude-newer=P3D` が理由なら、その版の公開から 3 日経ってから PR 本文の rebase/retry にチェックを入れる。`aqua.yaml` の uv も上がる PR では、チェックサムのコミットが push されるまでの 1 回目の実行が落ちることがある（push 後の実行の結果を見る）。
+
 ## 版を止める・外す
 
 `packageRules` に依存ごとの例外を書く。いまあるもの:
