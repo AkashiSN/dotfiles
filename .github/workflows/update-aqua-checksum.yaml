@@ -22,7 +22,7 @@ jobs:
     permissions:
       contents: read # checkout 用。push は App のトークンで行う
     steps:
-      - uses: actions/create-github-app-token@v3.4.0
+      - uses: actions/create-github-app-token@v3.5.0
         id: app-token
         with:
           client-id: ${{ vars.CI_BOT_CLIENT_ID }}
@@ -34,9 +34,9 @@ jobs:
           ref: ${{ github.head_ref }}
           persist-credentials: false
       # update-checksum-action は aqua 本体を入れないので先に導入する。
-      - uses: aquaproj/aqua-installer@v4.1.2
+      - uses: aquaproj/aqua-installer@v4.2.1
         with:
-          aqua_version: v2.66.1
+          aqua_version: v2.66.6
         env:
           AQUA_GITHUB_TOKEN: ${{ github.token }}
       # aqua.yaml はリポジトリ直下ではなくこのディレクトリにある。
