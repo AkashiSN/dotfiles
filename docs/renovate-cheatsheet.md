@@ -10,7 +10,7 @@
 | `dot_config/aquaproj-aqua/aqua.yaml` の registry と packages | preset `github>aquaproj/aqua-renovate-config` |
 | `.github/workflows/*` の action | `config:recommended`（github-actions manager） |
 | Intel Mac のフォント（`run_onchange_before_10-install-packages.sh.tmpl` の `*_VERSION`） | `customManagers`。直前の行の `# renovate: datasource=... depName=...` コメントで取得元を決める |
-| 共有ストアの npm の CLI（`bootstrap/npm/package.json` と `package-lock.json`。difit / cline） | npm manager（`managerFilePatterns` で `bootstrap/npm/package.json` だけ）。lockfile も同じ PR で作り直す。版は完全一致のまま上げる（`packageRules` の `rangeStrategy: pin`） |
+| 共有ストアの npm の CLI（`bootstrap/npm/package.json` と `package-lock.json`。difit / cline / cf） | npm manager（`managerFilePatterns` で `bootstrap/npm/package.json` だけ）。lockfile も同じ PR で作り直す。版は完全一致のまま上げる（`packageRules` の `rangeStrategy: pin`） |
 | 共有ストアの uv の CLI（`bootstrap/uv/<tool>/requirements.in` と、ハッシュ付きの `requirements.txt`。ansible / graphifyy） | pip-compile manager（`managerFilePatterns` で `bootstrap/uv/<tool>/requirements.txt`）。lockfile のヘッダのコマンド（`uv pip compile ...`）を uv で実行し直し、`requirements.in` の版も上げる。ヘッダのオプションは `--<名前>=<値>` の形で、Renovate が知っているものだけにする（`tests/renovate/regex.test.sh` が確かめる） |
 | 共有ストアの Rust の toolchain（`bootstrap/25-shared-rust.sh` の `RUST_VERSION="<ver>"`） | `customManagers`（datasource `github-releases`、`depName` は `rust-lang/rust`）。Rust のリリースタグ（`1.99.1`）を追う |
 | 共有ストアの agmsg（`bootstrap/22-shared-agmsg.sh` の `AGMSG_VERSION="<ver>"` と、直後の行の `AGMSG_COMMIT="<40桁>"`） | `customManagers`（datasource `github-tags`、`depName` は `fujibee/agmsg`、タグの `v` は `extractVersionTemplate` で外す）。2 行を 1 つの `matchStrings` で拾い、`AGMSG_COMMIT` は `currentDigest` として `autoReplaceStringTemplate` で版と一緒に書き換える。2 行の間に行を挟むと拾えない |

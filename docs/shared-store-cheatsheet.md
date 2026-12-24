@@ -134,7 +134,7 @@ sudo mv /opt/aquaproj-aqua /opt/aquaproj-aqua.disabled                   # 共�
 
 ## npm の CLI（`bootstrap/23-shared-npm.sh`）
 
-difit / cline のように npm で配られる CLI を、共有 aqua の Node で入れて `/opt/npm-global` に置く。
+difit / cline / cf のように npm で配られる CLI を、共有 aqua の Node で入れて `/opt/npm-global` に置く。
 
 | パス | 内容 |
 | --- | --- |
@@ -151,7 +151,7 @@ difit / cline のように npm で配られる CLI を、共有 aqua の Node �
 - **ユーザ側**（`run_after_30-node-default.sh.tmpl`、毎回実行）:
   - 揃っている間は、ホームの fnm の既定の Node だけを消す。対象は `aliases/default` と `aliases/lts-latest` が指す版（ユーザ単位の導入の `fnm install --lts` / `fnm alias default lts-latest` が作るもの）と、その版を指す alias（`default` / `lts-latest` / `lts-<名前>` など）。それ以外の版と alias、fnm 本体と他のディレクトリはプロジェクトの `.nvmrc` 用に残す。動いている node（実行ファイルが消す版の下、または macOS の `ps` が出す `fnm_multishells/` や `aliases/` のリンクのパス）があれば次の apply に回す。`default` / `lts-latest` が無い・版を指していないなら何もしない。消した版を指していた alias（`lts-latest` -> `aliases/default` のような alias を指す alias も含む）は、解決できなくなったものだけを消す。どの alias も指していない古い LTS の版（ユーザ単位の導入で過去に入ったもの）は残るので、要らなければ `fnm uninstall <版>` で消す。掃除を終えたら `~/.cache/dotfiles/node-home.cleaned` を置き、以後は自分で `fnm default` を付け直しても消さない（ユーザ単位の導入をした回にこの印を外す）。
   - 揃っていない間（`current/bin` か `keys/23` が無い）は fnm の LTS と、`bootstrap/npm/package.json` の `dependencies` の各パッケージ（`npm install -g <pkg>@<版>`。推移的な依存は lockfile ではなく npm の解決に任せる）をユーザ単位で入れる。`~/.cache/dotfiles/node-user.key` のマーカーは成功したときだけ進める。fnm の Node は消さない。`~/.local/bin/difit` は共有側の実体が在ればそちらを使う。
-- **入れるもの**: `difit` と `cline` だけ。work の `@drawio/mcp` / `@mermaid-js/mermaid-cli` / `agent-browser` は、こちらでは使っていない（agent-browser は `aqua.yaml`）ので入れない（[work-sync.md](work-sync.md)）。
+- **入れるもの**: `difit`、`cline`、`cf`（Cloudflare の公式 CLI。`cloudflare` の名前でも呼べる）だけ。work の `@drawio/mcp` / `@mermaid-js/mermaid-cli` / `agent-browser` は、こちらでは使っていない（agent-browser は `aqua.yaml`）ので入れない（[work-sync.md](work-sync.md)）。
 
 手で掃除する・やり直す:
 

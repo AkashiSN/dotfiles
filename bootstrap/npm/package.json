@@ -3,6 +3,7 @@
   "private": true,
   "description": "root が共有ストアの npm-global に入れる npm の CLI。各パッケージの用途は README.md",
   "dependencies": {
+    "cf": "1.4.0",
     "cline": "3.0.77",
     "difit": "5.0.12"
   }
