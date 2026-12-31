@@ -692,13 +692,27 @@ def test_success_keeps_old_failed_isos(clip, run_make, tmp_path):
     assert [line.split()[1] for line in said] == [str(tmp_path / name) for name in others[:2]]
 
 
-def test_output_named_like_a_failed_iso(run_make, tmp_path):
-    """burn が断る名前なので、作る前に断る。"""
+@pytest.mark.parametrize("name", ["o.failed.iso", "o.FAILED.iso", "o.2.FaIlEd.iso"])
+def test_output_named_like_a_failed_iso(run_make, tmp_path, name):
+    """burn が断る名前なので、作る前に断る。大文字と小文字が違っても、macOS では前の失敗作と同じファイルになる。"""
     src = tmp_path / "a.mov"
     src.write_text("")
-    r = run_make(src, "-o", tmp_path / "o.failed.iso")
+    old = tmp_path / name.lower()
+    old.write_text("前の失敗作")
+    r = run_make(src, "-o", tmp_path / name)
     assert r.returncode == 1
     assert ".failed.iso" in r.stderr and "名前" in r.stderr
+    assert old.read_text() == "前の失敗作"
+
+
+def test_old_failed_isos_are_listed_in_any_case(clip, run_make, tmp_path):
+    names = ["O.FAILED.ISO", "o.2.FaIlEd.iso"]
+    for name in names:
+        (tmp_path / name).write_text("前の失敗作")
+    r = run_make(clip("a.mov", dur=1), "-o", tmp_path / "o.iso")
+    assert r.returncode == 0, r.stderr
+    said = [line.split()[1] for line in r.stderr.splitlines() if "残っています" in line]
+    assert said == [str(tmp_path / name) for name in names]
 
 
 def test_keep_previous_iso(clip, run_make, tmp_path):

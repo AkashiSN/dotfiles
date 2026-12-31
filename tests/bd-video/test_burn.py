@@ -166,7 +166,7 @@ class Burner:
             (self.bin / name).symlink_to(shutil.which(name, path=system))
         # clonefile を呼ぶ python3 -I -c だけ、失敗させられる
         self.tool(
-            "python3", f'''[[ "$2" != -c || ! -e "$FAKE/no-clone" ]] || exit 1\nexec "{sys.executable}" "$@"'''
+            "python3", f'''[[ "$3" != *clonefile* || ! -e "$FAKE/no-clone" ]] || exit 1\nexec "{sys.executable}" "$@"'''
         )
         for name, body in FAKES.items():
             self.tool(name, LOG + body)
@@ -368,6 +368,48 @@ def test_iso_rejected_by_make_never_burns(burner):
     assert not burner.calls()
 
 
+FAILED_NAMES = ["a.failed.iso", "a.FAILED.iso", "a.2.FaIlEd.iso", "a.failed.ISO"]
+
+
+@pytest.mark.parametrize("name", FAILED_NAMES)
+@pytest.mark.parametrize("how", ["direct", "link", "other-case"])
+def test_failed_iso_is_refused_however_it_is_spelled(burner, name, how):
+    """macOS のファイル名は大文字と小文字を区別しない。リンクなら、その先の名前で判断する。"""
+    real = burner.iso.rename(burner.iso.with_name(name))
+    burner.iso = real
+    if how == "link":
+        burner.iso = real.with_name("good.iso")
+        burner.iso.symlink_to(real)
+    elif how == "other-case":
+        burner.iso = real.with_name(name.swapcase())
+        if not burner.iso.exists():
+            pytest.skip("大文字と小文字を区別するボリューム")
+    r = burner.burn()
+    assert r.returncode == 1
+    assert "make の検査に落ちた" in r.stderr
+    assert not burner.calls("check") and not burner.calls("hdiutil")
+
+
+def test_failed_iso_is_refused_by_its_name_on_the_disk(burner):
+    """ſ（長い s）は s と同じ名前になる。打った文字でなく、ディスク上の名前を見る。"""
+    real = burner.iso.rename(burner.iso.with_name("a.failed.iso"))
+    burner.iso = real.with_name("a.failed.i\u017fo")
+    if not burner.iso.exists():
+        pytest.skip("ſ と s を区別するボリューム")
+    r = burner.burn()
+    assert r.returncode == 1
+    assert "make の検査に落ちた" in r.stderr
+    assert not burner.calls("hdiutil")
+
+
+def test_link_to_a_good_iso(burner):
+    link = burner.iso.with_name("link.iso")
+    link.symlink_to(burner.iso)
+    r = burner.run("burn", link)
+    assert r.returncode == 0, r.stderr
+    assert (burner.dir / "burned").read_bytes() == burner.data
+
+
 def test_checker_that_crashes_never_burns(burner):
     burner.check(then="raise RuntimeError('壊れた')")
     refused(burner, burner.burn(), "検査")
@@ -417,6 +459,25 @@ def without(label):
     return re.sub(rf"(?m)^ *{label}:.*\n", "", status())
 
 
+USED = "     Space Used:   00:00:00         blocks:        0 /   0.00MB /   0.00MiB\n"
+FREE = next(line for line in status().splitlines(True) if "Space Free" in line)
+WRITABLE = "    Writability: appendable, blank, overwritable\n"
+# 空のように見えても、行の重複・欠け・食い違いがある表示
+CONTRADICTIONS = {
+    "used-1": status().replace(USED, USED.replace("       0 /", "       1 /")),
+    "used-time": status().replace(USED, USED.replace("00:00:00", "00:00:01")),
+    "used-missing": status().replace(USED, ""),
+    "used-twice": status().replace(USED, USED * 2),
+    "used-other": status().replace(USED, USED + USED.replace("       0 /", "     500 /")),
+    "used-strange": status().replace(USED, "     Space Used: ?\n"),
+    "free-twice": status().replace(FREE, FREE * 2),
+    "free-strange": status().replace(FREE, FREE + "     Space Free: ?\n"),
+    "writability-twice": status().replace(WRITABLE, WRITABLE * 2),
+    "writability-before": status().replace(WRITABLE, "    Writability: appendable\n" + WRITABLE),
+    "writability-empty-after": status().replace(WRITABLE, WRITABLE + "    Writability: \n"),
+}
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -431,8 +492,9 @@ def without(label):
         status(writability="not blank"),
         status(writability="blank?"),
         status() + status(),
+        *CONTRADICTIONS.values(),
     ],
-    ids=["empty", "head", "other", "bd-r-xl", "unknown", "no-type", "no-writability", "no-free", "not-blank", "blank?", "twice"],
+    ids=["empty", "head", "other", "bd-r-xl", "unknown", "no-type", "no-writability", "no-free", "not-blank", "blank?", "twice", *CONTRADICTIONS],
 )  # fmt: skip
 def test_status_that_is_not_understood_is_shown(burner, text):
     burner.put("status", text)
@@ -461,6 +523,23 @@ def test_burn_usage(burner, args):
 
 
 # ---------- 焼く ----------
+def test_contradictions_differ_from_the_real_one():
+    assert all(text != status() for text in CONTRADICTIONS.values())
+
+
+def test_real_blank_status_is_blank(burner):
+    """実機の表示を 1 文字も変えずに渡す（/dev/disk5 の名前は、焼いたあとの表示に替わるまで使われない）。"""
+    burner.put("status", REAL_BLANK_BDR)
+    assert burner.burn().returncode == 0
+
+
+def test_contents_are_compared_even_if_the_written_status_is_not_understood(burner):
+    """空かどうかの判定の厳しさは、焼いたあとの突き合わせを止めない。"""
+    burner.put("status-after", WRITTEN + "     Space Used: ?\n")
+    r = burner.burn()
+    assert r.returncode == 0, r.stderr
+
+
 def test_default_status_is_the_real_one():
     assert status().replace(DISK, "disk5") == REAL_BLANK_BDR
 
@@ -855,6 +934,25 @@ def test_partial_listing_is_not_a_match(unreadable, side, word):
             folder.chmod(0o755)
     burned_but_failed(unreadable, r, word, "突き合わせは未実施")
     assert unreadable.calls("hdiutil detach")
+
+
+@pytest.mark.parametrize("extra", [False, True])
+@pytest.mark.parametrize(
+    "broken, word", [("exit 1", "数えられません"), ("exit 0", "件数が合いません")], ids=["fails", "prints-nothing"]
+)
+def test_count_failure_is_not_a_match(unreadable, extra, broken, word):
+    if extra:
+        (unreadable.dir / "disc-mount/BDMV/extra").write_text("x")
+    (unreadable.bin / "tr").unlink()
+    unreadable.tool("tr", f'[[ "$1" != -dc ]] || {{ {broken}; }}\nexec /usr/bin/tr "$@"')
+    burned_but_failed(unreadable, unreadable.burn(), word, "突き合わせは未実施")
+
+
+def test_wrong_count_is_not_a_match(unreadable):
+    """両方の一覧の件数が同じように多く数えられても、比べた件数と合わなければ一致としない。"""
+    (unreadable.bin / "wc").unlink()
+    unreadable.tool("wc", 'n=$(/usr/bin/wc "$@"); [[ $n -gt 9 ]] || n=$((n + 1)); echo "$n"')
+    burned_but_failed(unreadable, unreadable.burn(), "件数が合いません", "突き合わせは未実施")
 
 
 def test_unreadable_file_on_the_disc_is_not_a_mismatch(unreadable):

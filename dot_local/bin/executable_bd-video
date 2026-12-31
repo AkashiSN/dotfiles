@@ -123,6 +123,11 @@ finish_work() {
 	WORK=""
 }
 
+# 検査に落ちた ISO に付ける名前か。macOS のファイル名は大文字と小文字を区別しないので、どちらでも同じに扱う
+is_failed_name() {
+	[[ "$1" == *.[Ff][Aa][Ii][Ll][Ee][Dd].[Ii][Ss][Oo] ]]
+}
+
 # 検査に落ちた ISO を、空いている <名前>.failed.iso か <名前>.2.failed.iso … に置き、その場所を FAILED に入れる
 place_failed() {
 	local base="$2" i=1
@@ -141,10 +146,13 @@ place_failed() {
 
 # 前に検査に落ちた ISO が残っていれば知らせる。消すかどうかは持ち主が決める
 mention_failed() {
-	local f
-	for f in "$1".failed.iso "$1".[0-9]*.failed.iso; do
-		[[ ! -f "$f" ]] || echo "前に検査に落ちた $f が残っています。要らなければ消してください" >&2
-	done
+	(
+		# [f] は、ディスク上の名前と照らし合わせて展開させるため（記号が無いと、書いた文字のまま使われる）
+		shopt -s nocaseglob
+		for f in "$1".[f]ailed.iso "$1".[0-9]*.failed.iso; do
+			[[ ! -f "$f" ]] || echo "前に検査に落ちた $f が残っています。要らなければ消してください" >&2
+		done
+	)
 }
 
 # make が終わるときの後始末。失敗したときは、残っている ISO を今回のものと取り違えさせない
@@ -336,7 +344,7 @@ cmd_make() {
 	base=$(basename "${srcs[0]%.*}")
 	[[ -n "$out" ]] || out="$(cd "$(dirname "${srcs[0]}")" && pwd)/${base}_BD.iso"
 	[[ "$out" == *.iso ]] || die "出力の名前は .iso で終わらせてください（${out}）"
-	[[ "$out" != *.failed.iso ]] || die "出力の名前を .failed.iso で終わらせないでください（${out}）。検査に落ちた ISO に付ける名前で、burn は焼きません"
+	! is_failed_name "$out" || die "出力の名前を .failed.iso で終わらせないでください（${out}）。検査に落ちた ISO に付ける名前で、burn は焼きません"
 	[[ -d "$(dirname "$out")" ]] || die "出力先のフォルダがありません（$(dirname "$out")）"
 	check_target "$out"
 	for src in "${srcs[@]}"; do
@@ -549,6 +557,7 @@ cmd_check() {
 #              Type: BD-R                 Name: /dev/disk5
 #      Write Speeds: 2x, 4x, 6x
 #        Space Free: 2715:25:17         blocks: 12219392 /  25.03GB /  23.31GiB
+#        Space Used:   00:00:00         blocks:        0 /   0.00MB /   0.00MiB
 #       Writability: appendable, blank, overwritable
 # 焼いたあとは空きが 0 になり、Writability の行は残って値が空になる。BD-RE の表示は、実機では未確認
 read_disc() {
@@ -568,13 +577,16 @@ read_disc() {
 			for (i = 1; i <= n; i++)
 				if (list[i] ~ /^[0-9]+x$/ && list[i] + 0 <= 4 && list[i] + 0 > speed) speed = list[i] + 0
 		}
-		/^ *Space Free:.*blocks: *[0-9]+/ {
+		/^ *Space Free:/ { frees++ }
+		/^ *Space Free:.*blocks: *[0-9]+ / {
 			free = $0
 			sub(/.*blocks: */, "", free)
 			free = sprintf("%d", free)
 		}
+		/^ *Space Used:/ { useds++ }
+		/^ *Space Used: *00:00:00 +blocks: *0 / { unused = 1 }
 		/^ *Writability:/ {
-			writability = 1
+			writabilities++
 			n = split(value($0), list, /, */)
 			for (i = 1; i <= n; i++) {
 				if (list[i] == "blank") blank = 1
@@ -586,8 +598,11 @@ read_disc() {
 			else if (type == "No Media Inserted") state = "none"
 			else if (type == "Media Is Busy") state = "busy"
 			else if (type ~ /^(CD|DVD|HD DVD|BD-ROM)/) state = "other"
-			else if (type !~ /^BD-RE?$/ || !writability || strange || free == "") state = "unknown"
-			else state = blank ? "blank" : "written"
+			else if (type !~ /^BD-RE?$/) state = "unknown"
+			# 使った量が 0 でないのに空と出るような、食い違う表示も空とみなさない
+			else if (frees != 1 || useds != 1 || writabilities != 1 || strange || free == "") state = "unknown"
+			else if (blank) state = unused ? "blank" : "unknown"
+			else state = "written"
 			print state "|" type "|" name "|" free "|" (speed ? speed : 4)
 		}' <<<"$D_RAW")
 	IFS='|' read -r D_STATE D_TYPE D_NAME D_FREE D_SPEED <<<"$parsed"
@@ -685,10 +700,15 @@ finish_burn() {
 	SNAP=""
 }
 
+# find -print0 の一覧の件数を出す
+count_files() {
+	tr -dc '\0' <"$1" | wc -c | awk '{ print $1 }'
+}
+
 # ISO とディスクを、マウントした全ファイルで突き合わせる。同じなら 0、違えば 1。
 # 突き合わせられなければ DISC_WHY に理由を入れて 2 を返す
 compare_mounted() {
-	local iso="$1" disc="$2" attached img f code bad=0
+	local iso="$1" disc="$2" attached img f code bad=0 compared=0 listed on_disc
 	DISC_WHY="ISO をマウントできません"
 	attached=$(hdiutil attach -readonly -nobrowse "$iso" 2>/dev/null) || return 2
 	ISO_DEV=$(awk 'NR == 1 { print $1 }' <<<"$attached")
@@ -701,6 +721,7 @@ compare_mounted() {
 	DISC_WHY="ディスクのファイルの一覧を取れません"
 	(cd "$disc" && find . -type f -print0) >"$SNAP/disc.list" || return 2
 	while IFS= read -r -d '' f; do
+		compared=$((compared + 1))
 		code=1
 		[[ ! -f "$disc/$f" ]] || {
 			code=0
@@ -718,8 +739,13 @@ compare_mounted() {
 			;;
 		esac
 	done <"$SNAP/iso.list"
+	((bad == 0)) || return 1
+	DISC_WHY="ファイルの一覧を数えられません"
+	listed=$(count_files "$SNAP/iso.list") && on_disc=$(count_files "$SNAP/disc.list") || return 2
+	DISC_WHY="比べたファイルと一覧の件数が合いません（比べたのは ${compared}、一覧は ${listed}）"
+	[[ "$compared" == "$listed" ]] || return 2
 	# ISO のファイルが全部ディスクにあるので、数が同じなら、ディスクにだけあるファイルも無い
-	((bad == 0)) && [[ "$(tr -dc '\0' <"$SNAP/iso.list" | wc -c)" == "$(tr -dc '\0' <"$SNAP/disc.list" | wc -c)" ]]
+	[[ "$on_disc" == "$listed" ]]
 }
 
 # 焼いたディスクを、検査した ISO（大きさ size、ハッシュ sum）と突き合わせて DISC_RESULT に入れる。
@@ -827,6 +853,18 @@ explain_failed_burn() {
 	die "書き込みは失敗として終わります"
 }
 
+# make が検査で落とした ISO なら止まる。打った名前だけでなく、リンクをたどった先の、ディスク上の名前（F_GETPATH = 50）も見る。
+# burn の検査はチャプターの数を見ないので、make がその数で落とした ISO も合格してしまう
+refuse_failed_iso() {
+	local real
+	real=$(python3 -I -c 'import fcntl, os, sys
+sys.stdout.buffer.write(fcntl.fcntl(os.open(sys.argv[1], os.O_RDONLY), 50, bytes(1024)).split(b"\0")[0])' "$1") ||
+		die "$1 を開けません"
+	if is_failed_name "$1" || is_failed_name "$real"; then
+		die "$1 は焼きません。.failed.iso は、make の検査に落ちた ISO に付く名前です。make で作り直してください"
+	fi
+}
+
 cmd_burn() {
 	local iso="" speed=""
 	while [[ $# -gt 0 ]]; do
@@ -845,11 +883,9 @@ cmd_burn() {
 		esac
 	done
 	[[ -n "$iso" && -f "$iso" ]] || usage
-	# burn の検査はチャプターの数を見ないので、make がその数で落とした ISO も合格してしまう
-	[[ "$iso" != *.failed.iso ]] ||
-		die "$iso は焼きません。.failed.iso は、make の検査に落ちた ISO に付く名前です。make で作り直してください"
 	need hdiutil drutil diskutil caffeinate shasum dd cmp chflags
 	need_checker
+	refuse_failed_iso "$iso"
 
 	local size sum log
 	trap finish_burn EXIT
