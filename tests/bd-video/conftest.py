@@ -132,6 +132,14 @@ def iso_24p(clip, run_make, tmp_path_factory):
     return _build(run_make, tmp_path_factory.mktemp("iso24p") / "p24.iso", a)
 
 
+@pytest.fixture(scope="session")
+def iso_60i(clip, run_make, tmp_path_factory):
+    """59.94p から変換した本物の 59.94i の 2 秒 + 1 秒。圧縮は既定の設定。作業フォルダは iso.with_suffix(".work")。"""
+    a = clip("opening.mov", rate="60000/1001", dur=2)
+    b = clip("profile.mov", rate="60000/1001", dur=1)
+    return _build(run_make, tmp_path_factory.mktemp("iso60i") / "i60.iso", a, b)
+
+
 @pytest.fixture
 def check():
     """check-iso.py を、make と同じ起動のしかたで動かす関数。"""

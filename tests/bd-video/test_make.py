@@ -6,6 +6,7 @@ import struct
 import subprocess
 
 import pytest
+import udf
 
 AC3_FRAME = 1536 / 48000
 
@@ -137,6 +138,22 @@ def video_pts(iso):
     return [(pts, is_idr(es)) for pts, es in frames]
 
 
+def read_files(iso, *paths):
+    with open(iso, "rb") as f:
+        files = udf.Volume(f, iso.stat().st_size).files
+        return [files[path].read() for path in paths]
+
+
+def ts_packets(m2ts):
+    """m2ts のパケットごとの (PID, PES の先頭か, PCR があるか, 中身)。"""
+    for o in range(0, len(m2ts), 192):
+        p = m2ts[o + 4 : o + 192]
+        field = p[4] if p[3] & 0x20 else 0
+        start = 4 + (1 + field if p[3] & 0x20 else 0)
+        body = p[start:] if p[3] & 0x10 else b""
+        yield (p[1] & 0x1F) << 8 | p[2], bool(p[1] & 0x40), bool(field and p[5] & 0x10), body
+
+
 def label(work):
     return re.search(r"--label=(\S+)", (work / "bd.meta").read_text()).group(1)
 
@@ -238,6 +255,47 @@ def test_60p_to_60i(clip, run_make, tmp_path, rate, frames):
     half = 1920 * 540
     top, bottom = (sum(raw[i : i + half : 997]) / len(raw[i : i + half : 997]) for i in (0, half))
     assert bottom - top > 80
+
+
+# ---------- 多重化 ----------
+ALL_ISOS = pytest.mark.parametrize("name", ["iso_30p", "iso_24p", "iso_60i"])
+
+
+@ALL_ISOS
+def test_pcr_pid(request, name):
+    """PCR の PID が、clpi・PMT・実際のパケットのどれでも 0x1001。"""
+    m2ts, clpi = read_files(
+        request.getfixturevalue(name), "BDMV/STREAM/00000.m2ts", "BDMV/CLIPINF/00000.clpi"
+    )
+    (sequence,) = struct.unpack_from(">I", clpi, 8)
+    in_clpi = struct.unpack_from(">H", clpi, sequence + 12)[0]
+    in_pmt, in_packets = set(), set()
+    for pid, _, has_pcr, body in ts_packets(m2ts):
+        if pid == 0x0100:
+            in_pmt.add(struct.unpack_from(">H", body, 9)[0] & 0x1FFF)
+        if has_pcr:
+            in_packets.add(pid)
+    assert (in_clpi, in_pmt, in_packets) == (0x1001, {0x1001}, {0x1001})
+
+
+@ALL_ISOS
+def test_streams_unchanged(request, name):
+    """多重化しても映像と音声が元のまま。AC-3 の PES は BD の形（stream_id 0xFD、拡張 0x71）。"""
+    iso = request.getfixturevalue(name)
+    streams = {0x1011: [], 0x1100: []}
+    heads = {0x1011: set(), 0x1100: set()}
+    for pid, start, _, body in ts_packets(*read_files(iso, "BDMV/STREAM/00000.m2ts")):
+        if pid not in streams:
+            continue
+        if start:
+            # 音声のヘッダーは PTS の 5 バイトの後ろに拡張が続く
+            extension = body[14 : 9 + body[8]].hex() if pid == 0x1100 else None
+            heads[pid].add((body[3], extension))
+            body = body[9 + body[8] :]
+        streams[pid].append(body)
+    assert b"".join(streams[0x1011]) == (work_of(iso) / "v.264").read_bytes()
+    assert b"".join(streams[0x1100]) == (work_of(iso) / "a.ac3").read_bytes()
+    assert heads == {0x1011: {(0xE0, None)}, 0x1100: {(0xFD, "018171")}}
 
 
 # ---------- 複数の動画 ----------

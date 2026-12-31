@@ -381,8 +381,12 @@ cmd_make() {
 	[[ "$encoded" == "$total" ]] ||
 		die "変換後のフレーム数が合いません（予定 ${total}、実際 ${encoded}）。壊れた動画が混ざっていないか確かめてください"
 
+	# --no-pcr-on-video-pid は、時刻の基準（PCR）を BD の決まりの PID 0x1001 に置く。付けないと映像の PID に載り、
+	# tsMuxeR が clpi に書く 0x1001 と食い違う。
+	# --new-audio-pes は、AC-3 のパケットを stream_id 0xFD・拡張 0x71 にする。0xBD だと、BD ビデオとして再生したときに
+	# 音の出ないプレーヤーがある。--blu-ray だけでは、どちらも有効にならない
 	cat >"$WORK/bd.meta" <<META
-MUXOPT --blu-ray --custom-chapters=$chapters --label=$label
+MUXOPT --no-pcr-on-video-pid --new-audio-pes --blu-ray --custom-chapters=$chapters --label=$label
 V_MPEG4/ISO/AVC, "v.264", fps=$meta_fps
 A_AC3, "a.ac3"
 META
