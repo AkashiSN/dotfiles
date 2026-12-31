@@ -717,8 +717,8 @@ def check_video(scan, form, report):
         longest = max(b - a for a, b in zip(heads, [*heads[1:], len(aus)]))
         report(longest <= form.gop, f"映像: GOP が {form.gop} フレーム以内（最長は {longest}）")
         orders = {au.pic_struct for au in aus}
-        # 0 はフレーム、3 は上のフィールドが先。どれも繰り返しが無い
-        usual = orders in ({0}, {3}) or (form.progressive and orders == {None})
+        # 0 はフレーム、3 は上のフィールドが先（インターレースだけ）。どちらも繰り返しが無い
+        usual = orders in (({0}, {None}) if form.progressive else ({0}, {3}))
         report(usual, f"映像: フィールドの順が一定で、繰り返しが無い（pic_struct は {sorted(map(str, orders))}）")
 
 

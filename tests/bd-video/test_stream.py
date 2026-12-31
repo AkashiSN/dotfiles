@@ -716,6 +716,15 @@ def test_initial_delay_promises_too_much(genuine):
     assert_only(judge(scan._replace(aus=aus), playlist, clip), "バッファ", f"{n + 1} 枚目", "より多く")
 
 
+def test_24p_with_field_order(iso_24p):
+    """プログレッシブの絵に、上のフィールドが先という印が付いている。"""
+    data, playlist, clip = parts(iso_24p)
+    scan = stream.scan(Memory(data))
+    for value, ok in ((0, True), (3, False)):
+        marked = scan._replace(aus=[au._replace(pic_struct=value) for au in scan.aus])
+        assert_only(judge(marked, playlist, clip), *([] if ok else ["フィールドの順", "3"]))
+
+
 # ---------- 読めない構造 ----------
 def at_packet(offset, data, pid=VIDEO, nth=500):
     def change(ts):
