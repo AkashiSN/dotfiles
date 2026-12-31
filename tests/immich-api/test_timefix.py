@@ -317,7 +317,7 @@ class PutBatchesTest(unittest.TestCase):
         def __init__(self, outcomes):
             self.outcomes = list(outcomes)
 
-        def request(self, method, path, body):
+        def update_assets(self, body):
             exc = self.outcomes.pop(0)
             if exc:
                 raise exc

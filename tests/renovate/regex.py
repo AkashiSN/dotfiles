@@ -87,6 +87,11 @@ if files_matching(conf["pip-compile"]["managerFilePatterns"]) != uv_locks:
     failed += 1
     print("FAIL: pip-compile manager が lockfile 以外を拾う")
 
+# 既定で有効な pip_requirements も requirements.txt を拾い、推移的な依存まで個別に上げるので止めておく
+ok = conf.get("pip_requirements", {}).get("enabled") is False
+print(("PASS" if ok else "FAIL") + ": pip_requirements manager は無効")
+failed += not ok
+
 # lockfile のヘッダは Renovate が読み直せる形にする（値は --<名前>=<値>、Renovate が知っているオプションだけ）
 UV_FLAGS = {"--universal", "--generate-hashes", "--no-strip-extras", "--all-extras", "--emit-index-url"}
 UV_WITH_VALUE = {"--python-version", "--exclude-newer", "--output-file"}
@@ -112,6 +117,22 @@ for lock in sorted(uv_locks):
         bad.append(f"--python-version={py}（dot_python-version）と揃っていない")
     print(("FAIL" if bad else "PASS") + f": {lock} のヘッダ" + (f": {bad}" if bad else ""))
     failed += bool(bad)
+
+# Renovate が版を選ぶときに待つ日数は、lockfile の --exclude-newer=P<n>D と揃える
+# （短いと、uv が使えない版を選んで lockfile の再生成に失敗する）
+ages = {
+    r["minimumReleaseAge"]
+    for r in conf["packageRules"]
+    if r.get("matchManagers") == ["pip-compile"] and "minimumReleaseAge" in r
+}
+for lock in sorted(uv_locks):
+    days = re.search(r"--exclude-newer=P(\d+)D\b", (repo / lock).read_text())
+    want = {f"{days.group(1)} days"} if days else None
+    ok = ages == want
+    print(("PASS" if ok else "FAIL") + f": {lock} の --exclude-newer と minimumReleaseAge")
+    if not ok:
+        failed += 1
+        print(f"  expected: {want}\n  actual: {ages}")
 
 check(
     "RUST_VERSION",

@@ -124,7 +124,7 @@ done | sort -rn
 | --- | --- |
 | `dot_local/bin` / `dot_local/libexec/codex-dispatch` / `private_dot_claude/hooks` / `private_dot_claude/skills/codex-review` / `dot_config/herdr/config.toml` / `.chezmoitemplates/{aqua-shared-env,tenv-link.sh}` | **2026-12-01 に byte 単位で揃えた**（片側にしか無いスクリプトを除く）。登録場所やドキュメントの置き場が違うものは、コメントを「policy 層かユーザ層。どちらかはリポジトリの CLAUDE.md の対応表」のような両方で通る書き方にしてある。次に差が出たら、それは取り込み漏れ |
 | `executable_claude-bedrock` | **こちらにだけ**、SSH 接続先の引数なし起動に `--remote-control` を足す 3 行がある。work の zsh の `claude` 関数にはこの規則が無く、Bedrock 既定の共有サーバで常に付くことになるので持ち込まない |
-| `bootstrap/lib.sh` / `run-all.sh` / `20`〜`25` / `31` | 起動の仕方が違う（work は deploy のたびに `run-all.sh` を流す初期構築、こちらは apply のたびの `--check` とキー・state・ロック）。**古い版を使用中なら残して消す仕組み（`running_*`）は 2026-12-01 に work へ入れた**。違いは、work の `gc_defer` が「次の deploy で再確認」と知らせるだけ（`pending/NN` が無い）こと、work の `20` が参照を**全ユーザの `~/.config/aquaproj-aqua/aqua.yaml` との和集合**で取ること（ユーザが自分で別の版を指せる共有サーバのため）。uv（`24`）と Rust（`25`）は組の形が違うので揃えない（2026-12-04 に lockfile から入れる形は両方で揃えた。uv の venv の並べ方は違う）。`bootstrap/npm/package.json` と `bootstrap/uv/<tool>/` の中身は環境ごと（こちらは npm が `difit` と `cline`、uv が `ansible` と `graphifyy` だけ） |
+| `bootstrap/lib.sh` / `run-all.sh` / `20`〜`25` / `31` | 起動の仕方が違う（work は deploy のたびに `run-all.sh` を流す初期構築、こちらは apply のたびの `--check` とキー・state・ロック）。**古い版を使用中なら残して消す仕組み（`running_*`）は 2026-12-01 に work へ入れた**。違いは、work の `gc_defer` が「次の deploy で再確認」と知らせるだけ（`pending/NN` が無い）こと、work の `20` が参照を**全ユーザの `~/.config/aquaproj-aqua/aqua.yaml` との和集合**で取ること（ユーザが自分で別の版を指せる共有サーバのため）。uv（`24`）と Rust（`25`）は組の形が違うので揃えない（2026-12-04 に lockfile から入れる形は両方で揃えた。uv の venv の並べ方は違う）。`bootstrap/npm/package.json` と `bootstrap/uv/<tool>/` の中身は環境ごと（こちらは npm が `difit`、`cline`、`cf`、uv が `ansible` と `graphifyy` だけ） |
 | `bootstrap/tenv-versions.txt` / `bootstrap/21-shared-tenv.sh` | どちらも zip をリポジトリの SHA256 と照合して入れるが、書式が違う。work は linux_amd64 だけなので「`<版> <sha256>`」、こちらは macOS と Linux の 4 つのプラットフォームを持つので「`<版> <os>_<arch> <sha256>`」。21 はこちらだけ `--check` とキー（版の一覧だけから作る）・使用中の版を残す GC を持つ。版の行（とその根拠のコメント）は環境ごと |
 | `.chezmoiscripts/run_after_21-tenv-verify.sh.tmpl` | 共有側が使えるかの判定だけ違う（こちらはキー `/opt/dotfiles-shared/keys/21` も見る。work にはキーが無いので `/opt/tenv/Terraform` の有無だけ） |
 | `.chezmoiscripts/run_after_40-ai-assistants.sh.tmpl` | 共有側が無い間の fallback・macOS の Kiro・`once_step` のマーカー（こちら）と、work だけの登録。`DOTFILES_SKIP_AI_INSTALL` は 2026-12-01 に取り込んだ。`once_step` を work へ配るのは未着手 |
@@ -245,3 +245,15 @@ work の `20` は、こちらの実装をそのまま持ち込むと、ユーザ
 | 1.15.8 の値 | releases.hashicorp.com の SHA256SUMS から取った。darwin_arm64 は、検知前（2026-11-13）に入れた `/opt/tenv/Terraform/1.15.8/terraform` と zip の中身が byte 単位で一致することを確かめた。ほかの 3 つは確かめる手段が無かった |
 
 `26-shared-terraform-providers.sh` と `terraform-providers.txt`（provider の共有 mirror）は、こちらに無いので対象外。
+
+2026-12-22 に、2026-12-08 以降の work 側（cde405d..43ba770）を取り込んだ。
+
+| 取り込んだもの | 中身 |
+| --- | --- |
+| `portfwd` の中継（49c3697 / 6ea3a08 / ef7adae / 585c190） | 許可した宛先への `CONNECT`、`GET /ca-bundle`、PC で MCP サーバを起動して stdio を中継する `GET /stdio/<name>`、`POST` の本文を `Content-Length` まで読み切る修正。byte 単位で同じ。手元の mac も SSH 先から見れば PC なので、daemon を揃えておく。テスト（`tests/portfwd/test_connect.py` / `test_stdio.py`）も持ち込み、mac で通した |
+| Node.js 26.15.1（47c3646） | CVE-2026-143945 の修正。`aqua-checksums.json` の値は work と一致することを確かめた |
+| Node.js を deps と別の PR に（39dbcdf） | `groupName: nodejs` を曜日を問わず出す。こちらは `minimumReleaseAge` を設定していないので、その行は持ち込まない。`aqua.yaml` の Node の行の上下にコメントを挟み、ほかの行と隣り合わせない |
+
+取り込まなかったもの: 許可リストの `dot_config/remote-mcp/services.json` と `remote-mcp` 本体（work の MCP サービスの定義。mac で使うときは手で置く。portfwd-cheatsheet の「リモート MCP の中継」）、Windows のセットアップ（Node.js / PC で動かす MCP サーバ / AWS ツールの更新）、PC で動かす MCP サーバの書き込み系ツールの deny、`/tmp` を tmpfs として扱う policy（work サーバの事情）、`11-system-timezone.sh`、uv の `extract-msg`、`create-slides` スキル、OSV / deps-review の CI、Renovate の実行回数と Dashboard の更新（work の自前 workflow）、Kiro / LibreOffice の `minimumReleaseAge: null`（こちらは `minimumReleaseAge` を設定していない）、依存の更新（Renovate がこちらで別に出す）。
+
+逆向きの差分として、`herdr-mo` の「Linux で xdg-open が無ければ警告する」（こちらの 7bd154b）がまだ work に無い。

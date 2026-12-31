@@ -102,10 +102,10 @@ def _read_state(project: Project, key: str) -> MarkerState | None:
 
 
 def load_state(project: Project, key: str, save: bool = True) -> MarkerState:
-    """タブのマーカーの状態。元の曲で未保存なら既定値、切った版で未保存なら元の曲の状態を版の時刻へ写したもの.
+    """タブのマーカーの状態。元の曲で未保存なら既定値、書き出した曲で未保存なら元の曲の状態をその曲の時刻へ写したもの.
 
-    save なら写したものを保存する（版を初めて開いたときの一度だけの写し）。save=False は保存せずに返すだけなので、
-    タブの見出しのように版を開かずに本数を数えるときに使う（その後に元の曲で変えた分も、開いたときに写る）。
+    save なら写したものを保存する（書き出した曲を初めて開いたときの一度だけの写し）。save=False は保存せずに返すだけなので、
+    タブの見出しのように書き出した曲を開かずに本数を数えるときに使う（その後に元の曲で変えた分も、開いたときに写る）。
     写して保存するときは project_lock の中で読み直し、ほかのプロセスが先に書いた状態を上書きしない。
     """
     st = _read_state(project, key)
@@ -124,7 +124,7 @@ def load_state(project: Project, key: str, save: bool = True) -> MarkerState:
 
 
 def _copied(project: Project, key: str) -> MarkerState:
-    """元の曲の状態を版 key の時刻へ写したもの."""
+    """元の曲の状態を書き出した曲 key の時刻へ写したもの."""
     orig = load_state(project, "")
     m = time_map(project, key)[4]
     return MarkerState(

@@ -248,10 +248,10 @@ def partner_dates(plan, stack_partners):
 
 
 def apply_fix(c, plan, stack_partners):
-    """計画を 1 件ずつ PUT /assets/{id} で書く。(成功数, 失敗数) を返す。401 は呼び出し側へ上げる。
+    """計画を 1 件ずつ書く。(成功数, 失敗数) を返す。401 は呼び出し側へ上げる。
 
     日時を変える資産のスタックの仲間には同じ日時を書く。仲間が計画に位置だけの項目を
-    持つなら、その項目の PUT に日時を足し、1 つの資産へ PUT は 1 回に保つ。
+    持つなら、その項目の更新に日時を足し、1 つの資産への書き込みは 1 回に保つ。
     """
     bodies = {e["id"]: {k: v for k, v in e.items() if k not in ("id", "diff_s")} for e in plan}
     for pid, p in partner_dates(plan, stack_partners).items():
@@ -259,7 +259,7 @@ def apply_fix(c, plan, stack_partners):
     ok = bad = 0
     for aid, body in bodies.items():
         try:
-            c.request("PUT", "/assets/%s" % aid, body)
+            c.update_asset(aid, body)
             ok += 1
         except client.AuthError:
             raise

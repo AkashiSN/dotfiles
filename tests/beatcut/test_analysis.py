@@ -352,3 +352,24 @@ def test_stems_ready_partial_listing_is_project_error(tmp_path):
     a.write_text(json.dumps(d))
     with pytest.raises(ProjectError, match="欠けています"):
         analysis.stems_ready(p, "htdemucs_6s")
+
+
+def test_bar_heads_closes_at_song_end():
+    assert analysis.bar_heads([0, 2, 4, 6, 8], 9.2, 0.5) == [0, 2, 4, 6, 8, 9.2]
+    assert analysis.bar_heads([0, 2, 4, 6, 8], 8.3, 0.5) == [0, 2, 4, 6, 8]  # 0.5 秒に満たない端は小節にしない
+
+
+def test_bar_heads_fills_bars_after_beats_stop():
+    # 拍が 8 秒で途切れ、曲は 19 秒まで続く: 直前の小節の長さで補い、最後の小節は 1.5 小節までの長さで終わりへ伸ばす
+    assert analysis.bar_heads([0, 2, 4, 6, 8], 19.0, 0.5) == [0, 2, 4, 6, 8, 10, 12, 14, 16, 19.0]
+
+
+def test_section_starting_just_after_bar_head_belongs_to_that_bar(monkeypatch):
+    # 120 BPM（1 拍 0.5 秒）、2 秒ごとの小節。4.3 秒は小節の頭から 0.6 拍あと（歌い出しが遅れただけ）なのでその小節、
+    # 7.2 秒は次の頭（8 秒）の 1.6 拍前からの食い込みなので次の小節
+    monkeypatch.setattr(analysis, "phrase_groups", lambda p, db, sb: ([], [0.0] * (len(db) - 1)))
+    a1 = dict(bpm=120.0, downbeats=[0, 2, 4, 6, 8],
+              segments=[dict(start=0.0, end=4.3, label="intro"), dict(start=4.3, end=7.2, label="verse"),
+                        dict(start=7.2, end=10.0, label="chorus")])
+    secs = analysis._structure(None, a1, 10.0)["sections"]
+    assert [(s["bar0"], s["bar1"], s["pickup"]) for s in secs] == [(0, 2, 0), (2, 4, 0), (4, 5, 0.8)]

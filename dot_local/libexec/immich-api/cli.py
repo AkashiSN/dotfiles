@@ -336,7 +336,7 @@ def _save_failed_ids(name, result):
 
 
 def _report_put(result, total, label, name, additive=False):
-    """一括 PUT の結果を表示し、終了コードを返す。失敗があれば id をファイルに残す。"""
+    """一括更新の結果を表示し、終了コードを返す。失敗があれば id をファイルに残す。"""
     print("%sを書きました: %d 件（失敗 %d 件）" % (label, len(result.written), total - len(result.written)))
     if result.ok:
         return EXIT_OK

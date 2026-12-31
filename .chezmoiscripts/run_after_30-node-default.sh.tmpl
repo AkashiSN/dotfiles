@@ -1,7 +1,7 @@
 {{- if or (eq .chezmoi.os "darwin") (eq .chezmoi.os "linux") -}}
 #!/usr/bin/env bash
 # 既定の Node と npm の CLI を、このユーザで使える状態にする。
-# - 共有側が揃っている間: Node は共有 aqua ストアの nodejs/node、npm の CLI（difit / cline）は
+# - 共有側が揃っている間: Node は共有 aqua ストアの nodejs/node、npm の CLI（difit / cline / cf）は
 #   root が /opt/npm-global に置く（bootstrap/23-shared-npm.sh。版もそこで固定）。PATH は
 #   ~/.config/shell/env.sh が通す。ここでは取得せず、ホームに残った fnm の Node（と、その中に入れて
 #   いた npm の CLI）を消すだけを行う（.chezmoitemplates/node-cleanup.sh）。消すのは default /

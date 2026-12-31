@@ -8,7 +8,7 @@ zsh 設定（`dot_zshrc` / `dot_zshenv.tmpl` / `dot_config/shell/`）のエイ�
 - エディタ: `nvim`（`EDITOR` / `VISUAL`。`dot_config/shell/env.sh.tmpl` で設定。zsh・bash 共通、非インタラクティブ実行にも適用）
 - ロケール: `LANG=ja_JP.UTF-8`（`dot_config/shell/env.sh.tmpl` で設定。全シェル/スクリプトに適用）
 - Python: `~/.local/bin` を `dot_config/shell/env.sh.tmpl` で `/usr/bin` より前に置くので、`python` / `python3` は uv が `--default` で入れた版（`dot_config/uv/dot_python-version` の 3.13）になる。`env.sh` に置くのは非対話シェル（ssh の一発実行・スクリプト・他ツールからの起動）や bash でも同じ処理系を引かせるため。詳細は [uv-cheatsheet.md](uv-cheatsheet.md)
-- npm の CLI（difit / cline）: 共有側が揃っている（`/opt/npm-global/current/bin` と `/opt/dotfiles-shared/keys/23` が在る）ときだけ、`env.sh` が `/opt/npm-global/current/bin` を `~/.local/bin` の**後ろ**に足す。判定は実行時の `[ -d ]` / `[ -f ]` だけ。詳細は [shared-store-cheatsheet.md](shared-store-cheatsheet.md#npm-の-clibootstrap23-shared-npmsh)
+- npm の CLI（difit / cline / cf）: 共有側が揃っている（`/opt/npm-global/current/bin` と `/opt/dotfiles-shared/keys/23` が在る）ときだけ、`env.sh` が `/opt/npm-global/current/bin` を `~/.local/bin` の**後ろ**に足す。判定は実行時の `[ -d ]` / `[ -f ]` だけ。詳細は [shared-store-cheatsheet.md](shared-store-cheatsheet.md#npm-の-clibootstrap23-shared-npmsh)
 - macOS のパッケージ: Apple Silicon は **Homebrew**、Intel Mac は **MacPorts**（[macOS のパッケージ管理](#macos-のパッケージ管理)）
 - Rust: 共有側が揃っている（`/opt/rustup/toolchains` と `/opt/cargo/bin/cargo` と `/opt/dotfiles-shared/keys/25` が在る）ときは、`env.sh` が `RUSTUP_HOME=/opt/rustup`（読み取り専用）にして、`/opt/cargo/bin` を `$CARGO_HOME/bin` の**後ろ**に足す。`CARGO_HOME`（=`~/.local/share/cargo`）はユーザごとのままなので `cargo install` は各自のホームに入る。判定は実行時の `[ -d ]` / `[ -x ]` / `[ -f ]` だけ。揃っていない間は `rustup`（aqua 管理）で各ユーザの `RUSTUP_HOME`（=`~/.local/share/rustup`）に入れる。実体は `run_after_32-rust-default` が用意する（下の「Rust の共有 toolchain」）
 - Terraform: `dot_config/shell/env.sh.tmpl` は `TF_PLUGIN_CACHE_DIR` を `unset` する（provider キャッシュは `~/.terraformrc` が filesystem mirror として読む）。詳細は [terraform-cheatsheet.md](terraform-cheatsheet.md#provider-の取得元)
@@ -193,13 +193,20 @@ TUI が立ったあとで `credential_process`（`aws-login`）がログイン U
 > 内部で `CLAUDE_CODE_USE_BEDROCK=1` と上記モデルを `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` に
 > 渡して `claude` を起動する。Bedrock 連携の詳細は [AWS チートシート](aws-cheatsheet.md) の認証フロー（`aws-switch` / `aws-login`）も参照。
 
+> 素の `claude`（サブスク）の既定は `settings.json` の `"model": "claude-opus-5-6"`（Opus 5.6）だが、
+> `claude-bedrock` は `ANTHROPIC_MODEL` を export するのでそちらが優先され、Opus 5.5 のままになる。
+> Bedrock の `global.anthropic.claude-opus-5-6` は推論プロファイルこそあるものの、呼ぶと
+> `400 data retention mode 'default' is not available for this model` で拒否される（2026-12-22 時点。
+> AWS アカウント側のデータ保持モードの設定が要る）。使えるようになったら `CLAUDE_CODE_BEDROCK_OPUS_MODEL`
+> で試し、通れば既定を上げる。
+
 ### `codex-bedrock` のリージョンとモデル
 
 `~/.codex/bedrock.config.toml`（`dot_codex/private_bedrock.config.toml`）に直接書く。既定は
-`us-east-2` / `openai.gpt-5.6-sol`。**`openai.gpt-5.6-sol` を提供しているのは `us-east-1` と
-`us-east-2` だけ**で、他リージョンの `bedrock-mantle` エンドポイントは
-`404 The model 'openai.gpt-5.6-sol' does not exist` を返す。`us-west-2` では
-`openai.gpt-5.6-terra` / `openai.gpt-5.6-luna` なら通る。
+`us-east-1` / `openai.gpt-6.2-sol`。**`openai.gpt-6.2-sol` が通るのは `us-east-1`** で、
+`us-east-2` は `list-foundation-models` に載っているのに `bedrock-mantle` エンドポイントが
+`404 The model 'openai.gpt-6.2-sol' does not exist` を返す（2026-12-22 時点）。
+`openai.gpt-5.6-sol` は `us-east-1` / `us-east-2` の両方で通る。
 
 `aws bedrock list-foundation-models` にモデルが載っていても mantle エンドポイントで使えるとは
 限らないので、リージョンやモデルを変えるときは `bedrock-mantle.<region>.api.aws/openai/v1/responses`
@@ -438,7 +445,8 @@ placement レコード（`despawn --force` が読む）は herdr driver が書�
 > スクリプトに格上げしたうえで、app-server の取り合いを `codex-appserver-evict` で塞いだ。
 >
 > リージョンも当初 `us-west-2` だったが、`openai.gpt-5.6-sol` が 404 になるため `us-east-1` へ移し、
-> その後 work 側の dotfiles と揃えて `us-east-2` にした。
+> その後 work 側の dotfiles と揃えて `us-east-2` にした。2026-12-22 に既定モデルを `openai.gpt-6.2-sol` へ上げた際、
+> `us-east-2` では mantle が 404 を返したため再び `us-east-1` にした（work 側とはここでずれる）。
 
 ---
 

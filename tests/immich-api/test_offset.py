@@ -222,7 +222,7 @@ class ApplyFixTest(unittest.TestCase):
             srv.routes[("PUT", "/api/assets/a")] = (200, {})
             self.apply(srv, data, ["a"])
             paths = [r.path for r in srv.requests]
-        self.assertEqual(paths, ["/api/assets/a", "/api/assets/a"])
+        self.assertEqual(paths, ["/api/assets/a", "/api/server/version", "/api/assets/a"])
         self.assertTrue(all("stacks" not in p for p in paths))
         self.assertEqual(self.puts(srv)[0].body, {"dateTimeOriginal": FIXED_PUT})
 

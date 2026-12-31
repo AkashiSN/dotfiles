@@ -167,7 +167,7 @@ def _instant(value):
 def apply_fix(c, data, ids, progress=_stderr_progress):
     """ids を 1 件ずつ、いまの撮影時刻が scan のときのままなら 9 時間戻して書く。
 
-    比べるのは文字列でなく瞬間。いまの値が保存の taken と同じなら PUT して written、
+    比べるのは文字列でなく瞬間。いまの値が保存の taken と同じなら書いて written、
     fixed と同じなら書かずに already、それ以外（読めない・無いを含む）は scan の後に変わったとみて changed。
     written / already の id はその場で data["written"] に足す（保存は呼び出し側）。
     API の失敗は failed に入れて続け、401 は auth を立てて止める。
@@ -184,8 +184,7 @@ def apply_fix(c, data, ids, progress=_stderr_progress):
             now = _instant(((got or {}).get("exifInfo") or {}).get("dateTimeOriginal"))
             taken = timeutil.parse_aware(row["taken"])
             if now is not None and now == taken:
-                c.request("PUT", "/assets/%s" % i,
-                          {"dateTimeOriginal": timeutil.iso_jst(taken - datetime.timedelta(minutes=SHIFT_MINUTES))})
+                c.update_asset(i, {"dateTimeOriginal": timeutil.iso_jst(taken - datetime.timedelta(minutes=SHIFT_MINUTES))})
                 result.written.append(i)
                 data.setdefault("written", []).append(i)
             elif now is not None and now == timeutil.parse_aware(row["fixed"]):

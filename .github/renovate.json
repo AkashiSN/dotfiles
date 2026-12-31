@@ -2,7 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
-    "github>aquaproj/aqua-renovate-config#2.15.0"
+    "github>aquaproj/aqua-renovate-config#2.16.0"
   ],
   "ignorePresets": ["group:monorepos"],
   "timezone": "Asia/Tokyo",
@@ -14,6 +14,10 @@
   "pip-compile": {
     "description": "共有ストアへ入れる uv の CLI。lockfile（bootstrap/uv/<tool>/requirements.txt）のヘッダのコマンドを uv で実行し直し、requirements.in の版も上げる",
     "managerFilePatterns": ["/^bootstrap/uv/[^/]+/requirements\\.txt$/"]
+  },
+  "pip_requirements": {
+    "description": "既定では pip-compile と同じ requirements.txt を拾い、公開からの日数を待たずに、推移的な依存まで個別に上げる。uv の lockfile は pip-compile だけに任せる",
+    "enabled": false
   },
   "lockFileMaintenance": {
     "description": "npm と uv の lockfile の推移的な依存も、新しい PR と同じ時間帯に週 1 回上げる。main が進むたびに作り直し、deps の PR が上げたトップレベルの版を前提にした lockfile にする（行が重ならず衝突と出ないときも）",
@@ -74,6 +78,11 @@
       "rangeStrategy": "pin"
     },
     {
+      "description": "bootstrap/uv の版は公開から 3 日経ったものだけを選ぶ。lockfile のヘッダの --exclude-newer=P3D と揃える（uv が使えない新しい版を選ぶと lockfile を作り直せない）",
+      "matchManagers": ["pip-compile"],
+      "minimumReleaseAge": "3 days"
+    },
+    {
       "description": "minor / patch は種別（aqua / npm / フォント / GitHub Actions）を問わず 1 本の PR にまとめる。新しい PR を作るのは月曜 0〜8 時台だけ（既存 PR の rebase は毎回の実行で行う）",
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "deps",
@@ -85,6 +94,15 @@
       "prBodyNotes": [
         "マージ後、どのマシンでも誰か 1 人が `chezmoi update` すれば共有ストアが揃い、他のユーザは次の起動から新しい版を使う（docs/shared-store-cheatsheet.md）。"
       ]
+    },
+    {
+      "description": "Node.js はセキュリティ修正を minor / patch で出すので、deps とは別の PR にして毎回の実行で出す（週 1 回の窓を待たない）",
+      "matchDepNames": ["nodejs/node"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "nodejs",
+      "schedule": ["at any time"],
+      "commitMessageTopic": "Node.js",
+      "commitMessageExtra": "を {{{newVersion}}} に更新する"
     },
     {
       "description": "Codex（aqua.yaml の openai/codex@rust-v...）は aqua preset の専用 manager が `rust-` を外した v... で追う。同じ行を汎用 manager も rust-v... のまま拾い、タグ名が合わず誤った版を提案するので、そちらは止める",

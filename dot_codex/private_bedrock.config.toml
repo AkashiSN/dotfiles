@@ -7,13 +7,13 @@
 # credential_process = aws-login が認証を担うため、シェル側の追加ログインは不要。codex が
 # 実行時状態を書き戻すのは一時 home 側の config.toml なので、このファイルは読み取り専用として
 # chezmoi で常時同期する。
-model = "openai.gpt-5.6-sol"
+model = "openai.gpt-6.2-sol"
 model_provider = "amazon-bedrock"
 
 # model はこの region で提供されているものを指定する。確認は
-# `aws bedrock list-foundation-models --region <region>`。openai.gpt-5.6-sol を提供しているのは
-# us-east-1 / us-east-2 のみで、他リージョンの bedrock-mantle エンドポイントは
-# 404 "The model ... does not exist" を返す。
+# `aws bedrock list-foundation-models --region <region>`。ただし一覧に載っていても mantle で
+# 使えるとは限らない。openai.gpt-6.2-sol は us-east-2 の一覧に載っているが、bedrock-mantle
+# エンドポイントは 404 "The model ... does not exist" を返す。通るのは us-east-1。
 [model_providers.amazon-bedrock.aws]
-region = "us-east-2"
+region = "us-east-1"
 wire_api = "responses"

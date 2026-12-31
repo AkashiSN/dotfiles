@@ -45,6 +45,7 @@
 | `dot_local/bin/executable_herdr-difit` / `executable_difit` / `executable_difit-port` / `dot_config/gitui/theme.ron` / `dot_config/herdr/config.toml`（`<prefix> d` / `shift+d`） / `bootstrap/23-shared-npm.sh` / `bootstrap/npm/**`（difit） / `.chezmoiscripts/run_after_30-node-default.sh.tmpl` | `docs/git-diff-cheatsheet.md`（difit / gitui。起動キーの使い分けは `docs/herdr-cheatsheet.md` も） |
 | `dot_zshrc` / `dot_zshenv.tmpl` / `dot_config/zsh/rc.d/**` / `dot_config/shell/**` / `dot_bashrc` / `dot_bash_profile` | `docs/zsh-cheatsheet.md` |
 | `.chezmoiscripts/run_onchange_before_10-install-packages.sh.tmpl`（macOS の Homebrew / MacPorts） / `run_onchange_after_33-sheldon-intel-mac.sh.tmpl` | `docs/zsh-cheatsheet.md`（macOS のパッケージ管理） |
+| `.chezmoiscripts/run_after_43-sudo-touch-id.sh.tmpl` / `run_onchange_before_10-install-packages.sh.tmpl`（pam-reattach） | `docs/sudo-touch-id-cheatsheet.md` |
 | `dot_local/bin/executable_git-aicommit` / `executable_gh-pr-aicreate`（git/gh の AI alias 含む） / `private_dot_claude/hooks/executable_pr-refresh-check.sh`（PR 更新確認フック） / `executable_block-session-url.sh`（セッション URL 混入ブロック） / `.chezmoiscripts/run_after_42-claude-managed-settings.sh.tmpl` / `private_dot_claude/modify_settings.json.tmpl`（attribution・hooks） | `docs/ai-git-cheatsheet.md` |
 | `dot_local/bin/executable_codex-bedrock` / `executable_codex-wrapper` / `executable_codex-spawn` / `executable_codex-appserver-evict` / `dot_local/libexec/codex-dispatch/executable_codex`（PATH ラッパー） / `dot_codex/private_bedrock.config.toml`（codex の Bedrock 起動） / `executable_claude-bedrock` / `executable_claude-wrapper`（Claude Code の Bedrock 起動） | `docs/zsh-cheatsheet.md` |
 | `dot_local/bin/executable_aws-switch` / `executable_aws-login` / `executable_aws-logout` / `executable_aws-auth-ensure` / `dot_aws/create_config.tmpl` | `docs/aws-cheatsheet.md` |
@@ -67,7 +68,7 @@
 | `.chezmoi.toml.tmpl`（`chezmoi init` のプロンプトと `[data]`） / `dot_gitconfig.tmpl`（git identity / 共有 Homebrew の `[safe]`） / `.chezmoiscripts/run_before_05-homebrew-shared.sh.tmpl` / `.chezmoitemplates/homebrew-shared.sh`（Homebrew のグループ共有） | `docs/multi-user-cheatsheet.md` |
 | `.chezmoiscripts/run_onchange_after_41-agent-browser.sh.tmpl` / `dot_config/aquaproj-aqua/aqua.yaml`（agent-browser 関連） | `docs/agent-browser-cheatsheet.md` |
 | `.chezmoiscripts/run_after_15-shared-store.sh.tmpl` / `run_after_20-aqua-verify.sh.tmpl` / `run_after_40-ai-assistants.sh.tmpl`（AI CLI の登録） / `.chezmoitemplates/shared-store-trigger.sh` / `.chezmoitemplates/aqua-shared-env` / `.chezmoitemplates/node-cleanup.sh` / `.chezmoitemplates/tenv-link.sh` / `run_after_21-tenv-verify.sh.tmpl` / `run_after_30-node-default.sh.tmpl` / `bootstrap/**`（`31-codex-policy.sh` / `codex/managed_config.toml` を含む）（共有ストア `/opt` の起動役・ステップ・guard・共有 aqua） / `tests/docker/**`（2 ユーザの通し検証） | `docs/shared-store-cheatsheet.md` |
-| `.github/renovate.json` / `.github/workflows/update-aqua-checksum.yaml` | `docs/renovate-cheatsheet.md` |
+| `.github/renovate.json` / `.github/workflows/update-aqua-checksum.yaml` / `check-uv-lock.yaml` / `bootstrap/uv/check_lock.py` | `docs/renovate-cheatsheet.md` |
 
 新しいツールのキーバインド設定を追加したときは、`docs/` に新しいチートシートを作り、
 `docs/README.md` の一覧にも追記する。

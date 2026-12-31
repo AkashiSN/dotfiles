@@ -546,7 +546,7 @@ class FixCliTest(unittest.TestCase):
             code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(geo=[35.0, 139.0, 1.0])})
             gets = [r.path for r in srv.requests if r.method == "GET"]
         self.assertEqual(code, 0)
-        self.assertEqual(gets, [])
+        self.assertEqual(gets, ["/api/server/version"])
 
     def test_json_lists_partners_with_dates(self):
         a, b = self.stacked_pair()

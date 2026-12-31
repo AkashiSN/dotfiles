@@ -128,7 +128,7 @@ def test_tab_page_payload(srv, proj):
     s, b = srv
     d = page_data(get(s, b + "o/"))
     assert d["key"] == "" and d["src"] == "audio" and d["peaks"] and "spec" in d and d["base"] == b
-    assert d["edit"]["remove"] == [] and d["previews"] == []
+    assert "edit" not in d and "previews" not in d and "edit" not in d["project"]
     assert d["markers"]["interval"] == "bar"
     assert [t["key"] for t in d["project"]["tabs"]] == [""]
     tab = d["project"]["tabs"][0]
@@ -146,10 +146,8 @@ def test_edit_and_previews_survive_restart(tmp_path):
     stop(s)
     s2, b2 = start(Project.open(p.root))
     assert b2 == b
-    page = get(s2, b + "o/")
-    assert '"8-12"' in page
-    d = page_data(page)
-    assert d["edit"]["search"] is False
+    d = get_json(s2, b + "api/project")
+    assert d["edit"]["remove"] == ["8-12"] and d["edit"]["search"] is False
     assert [c["id"] for c in d["previews"]] == [r["id"]] and d["previews"][0]["duration"] == r["duration"]
     assert r["id"] in json.dumps(get_json(s2, b + "api/project"))
     flac = (p.root / "previews" / f"{r['id']}.flac")

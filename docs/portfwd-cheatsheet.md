@@ -329,6 +329,68 @@ RemoteForward   /run/user/<uid>/portfwd-<クライアント名>.sock 127.0.0.1:5
   ソケットは後勝ちになり、後の接続を閉じるとソケットが消える（従来の `portfwd.sock` と同じ）。
 - 古い名前のソケットが残っていても、生きた ssh セッションが無いか listen していなければ選ばれない。
 
+## リモート MCP の中継（CONNECT / ca-bundle / stdio）
+
+SSH 先の MCP クライアント（work 用 dotfiles の `remote-mcp`）が、PC を経由してリモートの MCP
+サービスへ繋いだり、PC で起動した stdio の MCP サーバと話したりするための口。どちらも同じ逆チャネル
+（Unix ソケット → daemon の `127.0.0.1:55999`）を使う。
+
+**許可リスト**は `~/.config/remote-mcp/services.json`（`$REMOTE_MCP_SERVICES` で上書き可）。
+この dotfiles はこのファイルを配らないので、置かなければ CONNECT も stdio も全部 `403` になる
+（使うときだけ、SSH 先と同じ内容を PC に置く）。書式は次のとおり。
+
+```json
+{
+  "<name>": {
+    "url": "https://mcp.example.com/",
+    "stdio": { "serve": ["<実行ファイル>", "<引数>..."], "login": ["..."] }
+  }
+}
+```
+
+### CONNECT と `GET /ca-bundle`
+
+- SSH 先は `CONNECT host:443` を送り、TLS は SSH 先で張る。daemon は**バイト列を中継するだけ**で、
+  中身（トークンを含む）には触れず、ログにも出さない。
+- **通す宛先**: `services.json` の各 `url` のホスト:ポート（ポート省略時は 443）だけ。それ以外と、
+  ファイルが無い・壊れているときは `403`。
+- **上流の決め方**: `HTTPS_PROXY`（無ければ `HTTP_PROXY`）→ Windows はレジストリのプロキシ設定。
+  `NO_PROXY` / bypass リストに合う宛先は直結。**PAC は読まない**。プロキシがあればプロキシへ
+  `CONNECT host:port` する（URL に資格情報があれば `Proxy-Authorization: Basic`）。プロキシが
+  拒否した・繋がらないときは `502`（本文に短い理由。資格情報は含めない）。
+- **待ち時間**: 上流への接続は 20 秒（プロキシ経由なら `CONNECT` 応答まで。超えたら `502`）。
+- **`GET /ca-bundle`**: `~/.aws/ca-bundle.pem`（`$PORTFWD_CA_BUNDLE` で上書き可）をそのまま
+  `application/x-pem-file` で返す。TLS 検査で差し替えられた証明書を SSH 先が検証するための CA。
+  無ければ `404`。
+- **並行**: daemon は接続ごとにスレッドを立てる。長く開いたままの `CONNECT` があっても通知や
+  `/health` は待たされない。
+- **ログ**: `CONNECT <host:port> -> ok` / `-> 403 (許可リスト外)` / `-> 502 (<理由>)` の 1 行だけ。
+
+### PC で動かす MCP サーバ（`GET /stdio/<name>`）
+
+- **要求**: `GET /stdio/<name>[/<action>]` に `Upgrade: portfwd-stdio` を付ける。`<action>` を
+  省くと `serve`。daemon は `101 Switching Protocols` を返し、そのあとは接続と子プロセスの
+  stdin / stdout の間でバイト列を中継する。
+- **起動するコマンド**: `services.json` の `<name>.stdio.<action>` に書かれた argv だけ。
+  **要求側が指定できるのは名前と action だけ**で、コマンドも引数も PC の `services.json` が決める。
+  先頭の `"python"` は daemon と同じ Python（`pythonw.exe` で動いているときは同じ場所の
+  `python.exe`）、`~/` で始まる要素はホームに置き換える。
+- **応答**: 無い名前・action は `403`、`Upgrade` が無ければ `426`、起動に失敗したら `502`、
+  同時に 8 つを超えると `503`。
+- **stderr**: `serve` は MCP の stdout を汚さないよう、子の stderr を daemon のログへ書く
+  （1 行 500 文字まで）。`login` / `status` などは人が読む出力なので stderr もまとめて返す。
+- **終わり方**: 子が終われば接続を閉じる。`serve` は接続が切れたら子の stdin を閉じ、5 秒待っても
+  終わらなければ terminate、さらに 5 秒で kill する。`serve` 以外（`login` など）は要求側がすぐ
+  書き込み側を閉じるので、その EOF では止めず（ブラウザでのサインインを待つため）、900 秒で止める。
+- **`/health`**: 応答の `stdio` に中継できる名前の一覧が入る。
+- **ログ**: `stdio <name>/<action> -> started (pid N)` と `-> exited (<終了コード>)`。
+
+**古い daemon** は `CONNECT` に `501`、`/stdio/` に `404` を返す。PC 側で `chezmoi apply` すると
+daemon が入れ替わる（macOS は `run_onchange_after_55` が本体のハッシュで launchd に再登録する）。
+
+テストは `uv run --with pytest pytest tests/portfwd -q`（`tests/run.sh` は `*.test.sh` だけを流すので
+含まれない）。
+
 ## 安全策
 
 - daemon がリレーを張るのは **URL から localhost のポートが読み取れたときだけ**
