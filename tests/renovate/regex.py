@@ -113,6 +113,22 @@ for lock in sorted(uv_locks):
     print(("FAIL" if bad else "PASS") + f": {lock} のヘッダ" + (f": {bad}" if bad else ""))
     failed += bool(bad)
 
+# Renovate が版を選ぶときに待つ日数は、lockfile の --exclude-newer=P<n>D と揃える
+# （短いと、uv が使えない版を選んで lockfile の再生成に失敗する）
+ages = {
+    r["minimumReleaseAge"]
+    for r in conf["packageRules"]
+    if r.get("matchManagers") == ["pip-compile"] and "minimumReleaseAge" in r
+}
+for lock in sorted(uv_locks):
+    days = re.search(r"--exclude-newer=P(\d+)D\b", (repo / lock).read_text())
+    want = {f"{days.group(1)} days"} if days else None
+    ok = ages == want
+    print(("PASS" if ok else "FAIL") + f": {lock} の --exclude-newer と minimumReleaseAge")
+    if not ok:
+        failed += 1
+        print(f"  expected: {want}\n  actual: {ages}")
+
 check(
     "RUST_VERSION",
     scan("Rust の toolchain"),
