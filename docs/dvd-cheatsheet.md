@@ -5,7 +5,9 @@
 本編が始まり、終わると止まる。画質を優先し、相手が BD を再生できるなら `bd-video`（[bd-cheatsheet.md](bd-cheatsheet.md)）を使う。
 
 実体は `dot_local/bin/executable_dvd-video`（`~/.local/bin/dvd-video`）。ISO の確認は
-`dot_local/libexec/dvd-video/executable_check-iso.py`（`~/.local/libexec/dvd-video/check-iso.py`）。
+`dot_local/libexec/dvd-video/executable_check-iso.py`（`~/.local/libexec/dvd-video/check-iso.py`）、
+24p の動画に表示の目印を付けるのは同じ場所の `executable_pulldown.py`。テストは `tests/dvd-video/`
+（`uv run --with pytest pytest tests/dvd-video -q`）。
 
 ## 使い方
 
@@ -31,7 +33,11 @@ dvd-video burn movie_DVD.iso --speed 8 --no-test
 1. **ffmpeg** で MPEG-2 の DVD 用ストリームにする
    - 720×480。4:3 に近い横長の動画は 4:3、それ以外（16:9・縦長）は 16:9 ワイド。比率が合わない分は黒帯
    - 色は HD の BT.709 から SD の BT.601 へ変換
-   - 23.976 / 24fps は 2-3 プルダウンで 29.97i（トップフィールド先）。29.97fps はそのまま、ほかは 29.97fps に変換
+   - 23.976 / 24fps は **24 コマのまま圧縮**し、29.97fps で表示する目印を付ける（ソフトプルダウン）。
+     コマごとの RFF（`repeat_first_field`）と TFF（`top_field_first`）で、1 枚おきに 3 フィールドと 2 フィールドずつ
+     表示させる。4 コマが 5 フレーム分の時間になる。コマの時刻（PTS / DTS）は ffmpeg の `setts` で同じ並びにし、
+     目印は `pulldown.py` ができたファイルの中に書き込む
+   - 29.97fps はそのまま、ほかは 29.97fps に変換
    - 映像は 2 パスで平均 8Mbps（ピーク 8.5Mbps）まで。量子化の下限は 1（`-qmin 1 -lmin 118`）。
      写真が止まっている場面が多い動画は下限で頭打ちになり、平均は 4〜5Mbps 程度になる（容量の不足ではない）。
      長い動画は 4.3GB に収まるよう平均を下げ、2Mbps を切るなら止まる
@@ -54,7 +60,7 @@ dvd-video burn movie_DVD.iso --speed 8 --no-test
 
 元動画は高画質のマスター（ProRes など、1920×1080）を渡す。DaVinci Resolve なら QuickTime /
 ProRes 422 HQ / タイムラインと同じフレームレート / 音声 Linear PCM 48kHz で書き出す。
-29.97fps に変えて書き出さない（プルダウンはこちらでかける）。
+29.97fps に変えて書き出さない（24 コマのまま渡すと、1 コマに使えるデータが増える）。
 
 ## burn がすること
 
@@ -80,12 +86,17 @@ ProRes 422 HQ / タイムラインと同じフレームレート / 音声 Linear
 ## 確認のしかた
 
 ```sh
-# 抜き出したフレームを見る（プルダウンを戻して正方形の画素に）
+# 抜き出したフレームを見る（正方形の画素に）
 ffmpeg -ss 60 -i out.work/DVD/VIDEO_TS/VTS_01_1.VOB \
-  -vf "fieldmatch,decimate,scale=854:480:in_color_matrix=bt601" -frames:v 1 check.png
+  -vf "scale=854:480:in_color_matrix=bt601" -frames:v 1 check.png
+# 24p の目印（top_field_first と repeat_pict）。1,1 → 0,0 → 0,1 → 1,0 を繰り返す
+ffprobe -v error -select_streams v:0 -show_entries frame=top_field_first,repeat_pict -of csv=p=0 movie.mpg | head
 # 映像・音声の形式
 ffprobe -v error -show_entries stream=codec_name,display_aspect_ratio,field_order,r_frame_rate movie.mpg
 ```
+
+24p の動画では、`r_frame_rate` が 60000/1001 と出ることがある。ffprobe がコマの間隔（2 と 3 フィールド）から推測した
+値で、ヘッダーに書かれているのは 29.97。
 
 テレビでは画面の端が切れることがあるので、文字は上下左右 5% より内側に置く。
 
@@ -104,3 +115,10 @@ ffprobe -v error -show_entries stream=codec_name,display_aspect_ratio,field_orde
   AC-3 448kbps にした（警告 0 件）。
 - **2026-12（画質）**: 以前は 1 パスで平均 7Mbps（ピーク 8Mbps）、量子化の下限 2 だった。2 パス・平均 8Mbps
   （ピーク 8.5Mbps）・下限 1 にした。
+- **2027-01（ソフトプルダウンに）**: 以前は 24p の動画を ffmpeg の `telecine` で 29.97i に増やしてから圧縮していた。
+  増えたコマにデータを取られ、2 枚の絵が縞に混ざったコマは圧縮もしにくく、動きの細かい場面でブロックノイズが
+  目立っていた。24 コマのまま圧縮して目印を付ける方式に替えた。1 分の実写では、同じ 8Mbps で PSNR の平均が
+  38.0 → 39.4dB、一番悪い 1 秒が 31.8 → 32.9dB。水面や石畳が動く場面のブロックノイズは減るが、MPEG-2 と
+  9.8Mbps の上限があるので無くならない。目印を付けた映像を後から ffmpeg の `-c copy` でまとめると、コマの時刻が
+  最大 1 フィールドほどずれ、GOP の先頭に時刻の無いところができたため、時刻は圧縮と同時に `setts` で付けている。
+  **この方式で焼いたディスクは、まだ家庭用プレーヤーで試していない。**

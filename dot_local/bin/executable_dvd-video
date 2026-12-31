@@ -24,7 +24,8 @@
 #   - 4:3 に近い横長の元動画は 4:3、それ以外（16:9 や縦長）は 16:9 ワイドで作る（どちらも 720x480）。
 #     縦横比が合わない分は黒帯を入れる。
 #   - 色は HD の BT.709 から SD の BT.601 に変換する。
-#   - 23.976/24fps は 2-3 プルダウンで 29.97i（トップフィールド先）にする。
+#   - 23.976/24fps は 24 コマのまま圧縮し、29.97fps で表示する目印（2-3 プルダウンの RFF / TFF フラグ）を付ける。
+#     コマを増やさないので、1 コマに使えるデータが多く、縞の混ざった絵も圧縮せずに済む。
 #     29.97fps はそのまま、それ以外は 29.97fps に変換する。
 #   - 2 パスで、平均 8Mbps（ピーク 8.5Mbps）まで使う。量子化の下限は 1（静止した場面はそこで頭打ちになり、
 #     平均はもっと低くなる）。長い動画は 4.3GB に収まるよう平均を下げる。
@@ -44,7 +45,9 @@ set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:$PATH"
 
-CHECK_ISO="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/../libexec/dvd-video/check-iso.py"
+LIBEXEC="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/../libexec/dvd-video"
+CHECK_ISO="$LIBEXEC/check-iso.py"
+PULLDOWN="$LIBEXEC/pulldown.py"
 
 usage() {
 	sed -n '4,9p' "$0" | sed 's/^# \{0,1\}//'
@@ -123,10 +126,18 @@ cmd_make() {
 		sizevf="scale=${dw}:480:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,pad=${dw}:480:(ow-iw)/2:(oh-ih)/2"
 	fi
 
-	# フレームレート
-	local fpsvf
+	# フレームレート。film=1 は 24 コマのまま圧縮し、あとで pulldown.py が 29.97fps で表示する目印を付ける。
+	# NTSC の DVD の GOP は 36 フィールドまで。24p の 12 コマは 30 フィールド、29.97fps の 15 コマも 30 フィールド。
+	# 24p はコマの表示時間が 2 と 3 フィールドで交互に変わり、バッファの残りが均等なときより最大 71kbit（8.5Mbps の
+	# 半フィールド分）ずれるので、その分バッファを小さく見積もる
+	# timing は、n 番目のコマの時刻を目印と同じ並び（それより前に (5n+1)/2 フィールド。90kHz で 1 フィールドは 1501.5、1 コマは 3753.75）にする
+	local fpsvf film=0 timing=() ratevopt=(-r 30000/1001 -g 15 -flags +ilme+ildct -top 1 -bufsize 1835k)
 	case "$rate" in
-	24000/1001 | 24/1) fpsvf="telecine=first_field=top:pattern=23" ;;
+	24000/1001 | 24/1)
+		film=1 fpsvf="fps=24000/1001"
+		ratevopt=(-r 24000/1001 -g 12 -bufsize 1750k)
+		timing=(-bsf:v "setts=time_base=1/90000:prescale=1:pts=round(floor((5*round(PTS/3753.75)+1)/2)*1501.5):dts=round(floor((5*round(DTS/3753.75)+1)/2)*1501.5)")
+		;;
 	30000/1001) fpsvf="null" ;;
 	*)
 		fpsvf="fps=30000/1001"
@@ -153,8 +164,8 @@ cmd_make() {
 		acodec=(-c:a ac3 -b:a 448k -ar 48000 -ac 2)
 	fi
 	local vf="${sizevf},scale=720:480:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt601:out_range=tv,setsar=${sar},format=yuv420p,${fpsvf}"
-	local vopt=(-c:v mpeg2video -r 30000/1001 -b:v "${vk}k" -maxrate 8500k -minrate 0 -bufsize 1835k -g 15 -bf 2
-		-flags +ilme+ildct -top 1 -aspect "$aspect" -intra_dc_precision 2 -trellis 2 -mbd rd -cmp 2 -subcmp 2
+	local vopt=(-c:v mpeg2video "${ratevopt[@]}" -b:v "${vk}k" -maxrate 8500k -minrate 0 -bf 2
+		-aspect "$aspect" -intra_dc_precision 2 -trellis 2 -mbd rd -cmp 2 -subcmp 2
 		-qmin 1 -lmin 118
 		-color_primaries smpte170m -color_trc smpte170m -colorspace smpte170m
 		-passlogfile "$work/pass")
@@ -162,9 +173,12 @@ cmd_make() {
 	ffmpeg -hide_banner -nostats -loglevel error -y -i "$src" \
 		-map 0:v:0 -vf "$vf" "${vopt[@]}" -pass 1 -an -f null /dev/null
 	ffmpeg -hide_banner -nostats -loglevel error -y -i "$src" \
-		-map 0:v:0 "${amap[@]}" -vf "$vf" "${vopt[@]}" -pass 2 \
-		"${acodec[@]}" \
+		-map 0:v:0 ${amap[@]+"${amap[@]}"} -vf "$vf" "${vopt[@]}" ${timing[@]+"${timing[@]}"} -pass 2 \
+		${acodec[@]+"${acodec[@]}"} \
 		-f dvd -muxrate 10080000 -packetsize 2048 "$work/movie.mpg"
+	if ((film)); then
+		python3 -I "$PULLDOWN" "$work/movie.mpg" || die "29.97fps で表示する目印を付けられませんでした"
+	fi
 
 	local widescreen=""
 	[[ "$aspect" == "16:9" ]] && widescreen=' widescreen="nopanscan"'
