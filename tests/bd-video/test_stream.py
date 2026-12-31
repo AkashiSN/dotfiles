@@ -664,6 +664,58 @@ def test_pcr_pid_in_pmt(ts, verdict):
     assert_only(verdict(ts), "PMT の PCR", "0x1011")
 
 
+# ---------- 復号器のバッファ ----------
+def test_buffer_margin(genuine):
+    """宣言されたバッファを、収まるぎりぎりまで小さくしたときと、その下。"""
+    _, playlist, clip, scan = genuine
+    rate, size = scan.sps.hrd
+    n = max(range(1, len(scan.aus)), key=lambda n: scan.aus[n].size)
+    assert_only(judge(with_au(scan, n, size=size // 8 + 1), playlist, clip), "バッファ", f"{n + 1} 枚目", "間に合わない")
+
+
+def test_buffer_drains(genuine):
+    """1 枚ずつは収まるが、続くと最大レートでは追いつかない。"""
+    _, playlist, clip, scan = genuine
+    frame = scan.sps.hrd[0] * 1001 // 30000 // 8
+    heavy = scan._replace(aus=[au if n < 40 else au._replace(size=frame * 6 // 5) for n, au in enumerate(scan.aus)])
+    assert_only(judge(heavy, playlist, clip), "バッファ")
+
+
+def test_buffer_exact(genuine):
+    """最初の遅れの分だけたまった量ちょうどの絵は間に合い、1 バイト多いと間に合わない。"""
+    _, playlist, clip, scan = genuine
+    first = scan.aus[0].initial_delay * scan.sps.hrd[0] // 90000 // 8
+    small = [au._replace(size=100) for au in scan.aus]
+    for extra in (0, 1):
+        aus = [small[0]._replace(size=first + extra), *small[1:]]
+        # 使い切った後の GOP の先頭が、宣言どおりたまっているかも見られるので、そこまでに満たしておく
+        lines = judge(scan._replace(aus=aus), playlist, clip)
+        assert_only(lines, *(["バッファ", "1 枚目", "間に合わない"] if extra else []))
+
+
+@pytest.mark.parametrize("change, words", [
+    (lambda delay, full: full + 1, ["バッファ", "より多く"]),
+    (lambda delay, full: 0, ["バッファ", "時間が 0"]),
+])  # fmt: skip
+def test_initial_delay(genuine, change, words):
+    _, playlist, clip, scan = genuine
+    full = scan.sps.hrd[1] * 90000 // scan.sps.hrd[0]
+    lines = judge(with_au(scan, 0, initial_delay=change(scan.aus[0].initial_delay, full)), playlist, clip)
+    assert_only(lines, *words)
+
+
+def test_initial_delay_promises_too_much(genuine):
+    """GOP の先頭で、実際にたまっているより多くたまっていると言う。そこから再生を始めると足りなくなる。"""
+    _, playlist, clip, scan = genuine
+    rate, size = scan.sps.hrd
+    n = next(n for n, au in enumerate(scan.aus) if au.head and n)
+    full = size * 90000 // rate
+    aus = list(scan.aus)
+    aus[n - 1] = aus[n - 1]._replace(size=size // 8 * 3 // 4)
+    aus[n] = aus[n]._replace(initial_delay=full)
+    assert_only(judge(scan._replace(aus=aus), playlist, clip), "バッファ", f"{n + 1} 枚目", "より多く")
+
+
 # ---------- 読めない構造 ----------
 def at_packet(offset, data, pid=VIDEO, nth=500):
     def change(ts):

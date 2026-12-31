@@ -2,7 +2,7 @@
 
 拠り所は次のとおり。作った側（tsMuxeR）の書き方には合わせない。
   多重化  ITU-T H.222.0 | ISO/IEC 13818-1（パケット 2.4.3、PSI 2.4.4、受信側のバッファ 2.4.2、PCR の間隔 2.7.2）
-  映像    ITU-T H.264（構文 7.3、アクセスユニットの並び 7.4.1.2.3、絵の番号 7.4.3 と 8.2.1、
+  映像    ITU-T H.264（構文 7.3、アクセスユニットの並び 7.4.1.2.3、絵の番号 7.4.3 と 8.2.1、復号器のバッファの付録 C、
           SEI の付録 D、VUI と HRD の付録 E）
   音声    ETSI TS 102 366（AC-3 のヘッダー 4.3、フレームの大きさ 表 4.13、PMT の記述子 A.2.3）
   BD      PID と AC-3 の PES の形は FFmpeg の libavformat/mpegts.h・mpegtsenc.c、clpi / mpls の形式の番号と
@@ -699,6 +699,8 @@ def check_video(scan, form, report):
         rate <= MAX_BITRATE and buffer <= MAX_CPB,
         f"映像: HRD の最大レートが 30Mbps 以下、バッファが 30Mbit 以下（実際は {rate} と {buffer}）",
     )
+    trouble = find_buffer_trouble(sps, aus)
+    report(trouble is None, "映像: 宣言したレートとバッファで、どの絵も復号に間に合う" + (f"（{trouble}）" if trouble else ""))
     fewest = min(au.slices for au in aus)
     report(fewest >= MIN_SLICES, f"映像: 1 ピクチャーが {MIN_SLICES} スライス以上（最少は {fewest}）")
 
@@ -718,6 +720,30 @@ def check_video(scan, form, report):
         # 0 はフレーム、3 は上のフィールドが先。どれも繰り返しが無い
         usual = orders in ({0}, {3}) or (form.progressive and orders == {None})
         report(usual, f"映像: フィールドの順が一定で、繰り返しが無い（pic_struct は {sorted(map(str, orders))}）")
+
+
+def find_buffer_trouble(sps, aus):
+    """復号器のバッファ（CPB）の動きを、宣言どおりの最大レートと大きさで確かめ、だめなら理由を返す（H.264 付録 C）。
+
+    絵は復号の時刻に丸ごと取り出され、空いた分は最大レートで満ちる。GOP の先頭からは、そこに書かれた時間だけためて
+    再生を始められるので、たまっている量はそこで書かれた値まで減らして数え直す。端数が出ないよう、量は SPS の
+    time_scale 倍のビット数で持つ。
+    """
+    rate, size = sps.hrd
+    full = level = size * sps.scale
+    for n, au in enumerate(aus, 1):
+        if au.initial_delay is not None:
+            if not au.initial_delay:
+                return f"{n} 枚目の、始める前にためる時間が 0"
+            # 書かれた値は 90kHz に切り上げてある（C.3 の 1）
+            if au.initial_delay > -(-level * 90_000 // (rate * sps.scale)):
+                return f"{n} 枚目に、実際より多くたまっていると書かれている"
+            level = min(level, au.initial_delay * rate * sps.scale // 90_000)
+        level -= au.size * 8 * sps.scale
+        if level < 0:
+            return f"{n} 枚目が復号に間に合わない"
+        level = min(full, level + rate * 2 * sps.ticks)
+    return None
 
 
 def check_streams(scan, form, playlist, clip, report):
