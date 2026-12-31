@@ -1,5 +1,6 @@
 import array
 import json
+import random
 import re
 import struct
 import subprocess
@@ -341,6 +342,108 @@ def test_not_a_movie(run_make, tmp_path):
     assert leftovers(tmp_path) == ["memo.mov"]
 
 
+def damage(path, stream):
+    """選んだストリームのパケットの中身を、いくつも乱数で上書きする。"""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", stream, "-show_entries", "packet=pos,size",
+         "-of", "json", str(path)],
+        check=True, capture_output=True, text=True,
+    ).stdout  # fmt: skip
+    rng = random.Random(1)
+    with path.open("r+b") as f:
+        for p in json.loads(out)["packets"][5:25]:
+            size = int(p["size"])
+            f.seek(int(p["pos"]) + size // 3)
+            f.write(rng.randbytes(size // 2))
+
+
+HEVC = ["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "log-level=none"]
+
+
+@pytest.mark.parametrize(
+    "vargs, stream",
+    [([], "V:0"), ([*HEVC, "-preset", "medium"], "V:0"), ([], "a:0")],
+    ids=["h264", "hevc", "aac"],
+)
+def test_damaged_source(clip, run_make, tmp_path, vargs, stream):
+    good = clip("good.mov", dur=1, size="640x360")
+    bad = clip("bad.mov", dur=2, size="1280x720", vargs=vargs)
+    damage(bad, stream)
+    out = tmp_path / "o.iso"
+    out.write_text("前の ISO")
+    r = run_make(good, bad, "-o", out)
+    assert r.returncode == 1
+    reasons = [x for x in r.stderr.splitlines() if "壊れています" in x]
+    assert len(reasons) == 1
+    assert "bad.mov" in reasons[0]
+    # ffmpeg の表示も見せる
+    assert re.search(r"^\[.* @ 0x", r.stderr, re.M)
+    assert out.read_text() == "前の ISO"
+    assert leftovers(tmp_path) == ["o.iso"]
+
+
+@pytest.mark.parametrize("name", ["cut.mov", "cut.mkv"])
+def test_source_cut_between_packets(clip, run_make, tmp_path, name):
+    """コピーの途中で切れた動画。パケットの境目で切れていると、残りは正常に読める。"""
+    src = clip(name, dur=2, size="640x360", vargs=["-movflags", "+faststart"] if name == "cut.mov" else [])
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "packet=pos,size", "-of", "json", str(src)],
+        check=True, capture_output=True, text=True,
+    ).stdout  # fmt: skip
+    packets = sorted((int(p["pos"]), int(p["size"])) for p in json.loads(out)["packets"])
+    pos, size = packets[len(packets) // 2]
+    with src.open("r+b") as f:
+        f.truncate(pos if name == "cut.mov" else pos + size // 2)
+    r = run_make(src, "-o", tmp_path / "o.iso")
+    assert r.returncode == 1
+    assert re.search(rf"{re.escape(name)}: 動画が(途中で切れて|壊れて)います", r.stderr)
+    assert leftovers(tmp_path) == []
+
+
+def test_edit_list_that_trims_the_end(clip, run_make, tmp_path):
+    """終わりを編集情報だけで切り詰めた mov。中のフレームの方が多いのは正常。"""
+    src = clip("trimmed-end.mov", dur=3, size="640x360", audio=False)
+    data = bytearray(src.read_bytes())
+    # 編集情報の長さ（1/1000 秒）を 2 秒にする
+    elst = data.index(b"elst")
+    assert struct.unpack_from(">II", data, elst + 8)[0] == 1
+    struct.pack_into(">I", data, elst + 12, 2000)
+    src.write_bytes(data)
+    out = tmp_path / "o.iso"
+    r = run_make(src, "-o", out, "--keep")
+    assert r.returncode == 0, r.stderr
+    assert 59 <= frame_count(work_of(out) / "v.264") <= 62
+
+
+@pytest.mark.parametrize(
+    "vargs",
+    [["-preset", "veryfast", "-x264-params", "open-gop=1:keyint=30"], [*HEVC, "-preset", "medium"]],
+    ids=["h264", "hevc"],
+)
+def test_trimmed_source_is_not_damaged(clip, run_make, tmp_path, vargs):
+    """圧縮し直さずに途中から切り出した動画。切り落とした部分の参照が無く、ffmpeg が警告を出すことがある。"""
+    whole = clip("whole.mov", dur=4, size="1280x720", vargs=vargs)
+    src = tmp_path / "trimmed.mov"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", "2.3", "-i", str(whole), "-c", "copy", str(src)],
+        check=True,
+    )  # fmt: skip
+    r = run_make(src, "-o", tmp_path / "o.iso")
+    assert r.returncode == 0, r.stderr
+
+
+def test_audio_probe_failure(clip, run_make, tmp_path):
+    """音声を調べられないときに、音声なしとして扱わない。"""
+    fake = tmp_path / "bash_env"
+    fake.write_text('ffprobe() { [[ "$*" != *a:0* ]] && command ffprobe "$@"; }\n')
+    out = tmp_path / "out"
+    out.mkdir()
+    r = run_make(clip("a.mov", dur=1), "-o", out / "o.iso", env={"BASH_ENV": str(fake)})
+    assert r.returncode == 1
+    assert re.search(r"a\.mov: 音声を調べられません", r.stderr)
+    assert leftovers(out) == []
+
+
 # ---------- 音声 ----------
 def test_no_audio(clip, run_make, tmp_path):
     a = clip("silent.mov", dur=1.16, audio=False)
@@ -467,6 +570,14 @@ def test_more_odd_names(clip, run_make, name):
     out = src.with_name(src.stem + "_BD.iso")
     assert out.stat().st_size > 0
     assert re.fullmatch(r"[A-Z0-9_]{1,32}", label(work_of(out)))
+
+
+def test_relative_output_with_colon(clip, run_make, tmp_path):
+    src = clip("a.mov", dur=1)
+    r = run_make(src, "-o", "12:30.iso", "--keep", cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "12:30.iso").stat().st_size > 0
+    assert leftovers(tmp_path / "12:30.work") == ["a.ac3", "bd.meta", "ffmpeg.log", "tsmuxer.log", "v.264"]
 
 
 def test_label_option(clip, run_make, tmp_path):

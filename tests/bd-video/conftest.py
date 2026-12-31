@@ -87,7 +87,7 @@ def run_make(tmp_path_factory):
             f"sys.exit({code})\n"
         )
 
-    def run(*args, check_ok=True, env=None):
+    def run(*args, check_ok=True, env=None, cwd=None):
         full = {
             **os.environ,
             "TSMUXER": str(TSMUXER),
@@ -98,6 +98,7 @@ def run_make(tmp_path_factory):
         return subprocess.run(
             ["/bin/bash", str(BD_VIDEO), "make", *map(str, args)],
             env={k: v for k, v in full.items() if v is not None},
+            cwd=cwd,
             capture_output=True,
             text=True,
         )

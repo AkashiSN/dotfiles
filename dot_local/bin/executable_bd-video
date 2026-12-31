@@ -20,6 +20,7 @@
 #       60i  59.94p / 60p を 59.94i に変換する。変換したことを表示する
 #   - 25p / 50p / 可変フレームレート / インターレース / HDR / BT.709 以外の色は、理由を示して止まる。
 #     黙って画質やフレームレートを落とさない。
+#     壊れている動画や途中で切れた動画でも止まる（非圧縮や MP3 の音声など、壊れても見分けられない形式はある）。
 # 音声: AC-3 448kbps ステレオ 48kHz。動画ごとに映像と同じ長さに揃える（短ければ無音を足し、長ければ切る）。
 #   音声の無い動画には無音を入れる。
 #
@@ -57,12 +58,31 @@ need() {
 
 # ---------- make ----------
 WORK=""
+# 途中で切れた mkv を読んだときの ffmpeg の表示
+CUT_SHORT="File ended prematurely"
 
 # 作業フォルダのうち、make が作るファイルだけを消す（同じ名前のフォルダに別の物があっても残す）
 clean_work() {
 	[[ -n "$WORK" && -d "$WORK" ]] || return 0
-	rm -f "${WORK:?}"/{v.264,a.ac3,bd.meta,bd.iso,tsmuxer.log}
+	rm -f "${WORK:?}"/{v.264,a.ac3,bd.meta,bd.iso,ffmpeg.log,tsmuxer.log}
 	rmdir "$WORK" 2>/dev/null || true
+}
+
+# 動画を ffmpeg に渡す引数を INPUT に入れる。file: を付けて、: や % を含む名前を URL と取り違えさせない。
+# 壊れたデータで止める -xerror は、HEVC だけは explode を付けないと映像の破損に気づかない
+set_input() {
+	INPUT=(-i "file:$1")
+	[[ "$2" != hevc ]] || INPUT=(-err_detect:V:0 explode "${INPUT[@]}")
+}
+
+# ffmpeg が失敗したあとに、動画を 1 本ずつ読み直して壊れているものを探す。
+# 途中で切れた mkv は終了コードに出ないので、表示で見分ける
+damaged() {
+	local log
+	set_input "$1" "$2"
+	log=$(ffmpeg -nostdin -hide_banner -v error -xerror "${INPUT[@]}" -map 0:V:0 -map '0:a:0?' -f null - 2>&1) ||
+		return 0
+	[[ "$log" == *"$CUT_SHORT"* ]]
 }
 
 # 動画を 1 本調べて、P_* に入れる。受け付けないものは理由を出して 1 を返す
@@ -72,9 +92,9 @@ probe() {
 		echo "bd-video: $src: $*" >&2
 		return 1
 	}
-	# file: を付けて、: や % を含む名前を URL と取り違えさせない。V:0 はカバー画像を除いた最初の映像
+	# V:0 はカバー画像を除いた最初の映像
 	if ! info=$(ffprobe -v error -select_streams V:0 -show_entries \
-		"stream=width,height,r_frame_rate,avg_frame_rate,field_order,color_space,color_transfer,color_primaries:format=start_time" \
+		"stream=codec_name,nb_frames,width,height,r_frame_rate,avg_frame_rate,field_order,color_space,color_transfer,color_primaries:format=start_time" \
 		-of default=nw=1 "file:$src"); then
 		reject "動画として読めません"
 		return 1
@@ -87,6 +107,17 @@ probe() {
 		return 1
 	}
 	P_SIZE="$(field width)x$(field height)"
+	P_CODEC=$(field codec_name)
+
+	# 途中で切れた mov / mp4 は、残っている分だけなら正常に読めてしまう。ヘッダーのフレーム数と比べる。
+	# 編集で切り落とされた部分も数えるよう、編集の情報は無視させる
+	local listed stored
+	listed=$(field nb_frames)
+	if [[ "$listed" =~ ^[0-9]+$ ]] && stored=$(ffprobe -v error -ignore_editlist 1 -select_streams V:0 -count_packets \
+		-show_entries stream=nb_read_packets -of default=nw=1:nk=1 "file:$src" 2>/dev/null) && ((stored < listed)); then
+		reject "動画が途中で切れています（$listed フレームのうち $stored フレームしかありません）。コピーし直すか、書き出し直してください"
+		return 1
+	fi
 
 	# 全パケットの表示時刻と長さから、フレーム数・映像の始まり・時刻の刻みの揺れを求める。
 	# D の付いたパケットは編集で切り落とされた部分で、再生されない
@@ -175,7 +206,10 @@ probe() {
 	esac
 
 	# 音声が無ければ P_AUDIO は空。P_CUT は、映像が始まる前にある音声の秒数（1ms 未満なら空）
-	P_AUDIO=$(ffprobe -v error -select_streams a:0 -show_entries stream=start_time -of default=nw=1 "file:$src")
+	if ! P_AUDIO=$(ffprobe -v error -select_streams a:0 -show_entries stream=start_time -of default=nw=1 "file:$src"); then
+		reject "音声を調べられません"
+		return 1
+	fi
 	P_CUT=$(awk -v v="$first" -v a="${P_AUDIO#*=}" 'BEGIN { if (a ~ /^-?[0-9]/ && v - a >= 0.001) printf "%.3f", v - a }')
 }
 
@@ -226,15 +260,15 @@ cmd_make() {
 	fi
 
 	# 動画を全部調べてから、受け付けられないものがあれば止まる
-	local P_RATE P_SIZE P_FORMAT P_SLOW P_FRAMES P_START P_AUDIO P_CUT
-	local rates=() sizes=() formats=() slows=() counts=() starts=() audios=() cuts=() bad=0 mixed=0 i
+	local P_RATE P_SIZE P_FORMAT P_SLOW P_FRAMES P_START P_AUDIO P_CUT P_CODEC INPUT
+	local rates=() sizes=() formats=() slows=() counts=() starts=() audios=() cuts=() codecs=() bad=0 mixed=0 i
 	for src in "${srcs[@]}"; do
 		probe "$src" || {
 			bad=1
 			continue
 		}
 		rates+=("$P_RATE") sizes+=("$P_SIZE") formats+=("$P_FORMAT") slows+=("$P_SLOW")
-		counts+=("$P_FRAMES") starts+=("$P_START") audios+=("$P_AUDIO") cuts+=("$P_CUT")
+		counts+=("$P_FRAMES") starts+=("$P_START") audios+=("$P_AUDIO") cuts+=("$P_CUT") codecs+=("$P_CODEC")
 		[[ "$P_FORMAT" == "${formats[0]}" ]] || mixed=1
 	done
 	((bad == 0)) || die "使えない動画があるので止めます"
@@ -270,7 +304,8 @@ cmd_make() {
 	local inputs=() graph="" vjoin="" ajoin="" chapters="" keys=""
 	local total=0 samples=0 end frames ticks us v a
 	for ((i = 0; i < n; i++)); do
-		inputs+=(-i "file:${srcs[i]}")
+		set_input "${srcs[i]}" "${codecs[i]}"
+		inputs+=("${INPUT[@]}")
 		frames=${counts[i]}
 
 		# チャプターは先頭のフレームより前に来てはいけない（前の動画の終わりから再生が始まりうる）。
@@ -322,17 +357,27 @@ cmd_make() {
 	mkdir -p "$WORK"
 	((keep)) || trap clean_work EXIT
 
-	ffmpeg -nostdin -hide_banner -nostats -loglevel error -y "${inputs[@]}" -filter_complex "$graph" \
+	# -xerror で、壊れたデータを読んだら止める（既定では、乱れた絵や抜けた音のまま続ける）
+	if ! ffmpeg -nostdin -hide_banner -nostats -loglevel error -xerror -y "${inputs[@]}" -filter_complex "$graph" \
 		-map '[v]' -c:v libx264 -preset "${BD_X264_PRESET:-slow}" -crf 16 -profile:v high -level 4.1 \
 		-r "$fps/1001" -forced-idr 1 -force_key_frames "expr:$keys" -x264-params "$x264" ${flags[@]+"${flags[@]}"} \
-		-color_primaries bt709 -color_trc bt709 -colorspace bt709 -f h264 "$WORK/v.264" \
-		-map '[a]' -c:a ac3 -b:a 448k -ar 48000 -ac 2 -f ac3 "$WORK/a.ac3" ||
-		die "変換に失敗しました"
+		-color_primaries bt709 -color_trc bt709 -colorspace bt709 -f h264 "file:$WORK/v.264" \
+		-map '[a]' -c:a ac3 -b:a 448k -ar 48000 -ac 2 -f ac3 "file:$WORK/a.ac3" 2>&1 | tee "$WORK/ffmpeg.log" >&2 ||
+		grep -q "$CUT_SHORT" "$WORK/ffmpeg.log"; then
+		echo "変換を止めました。壊れた動画が無いか調べます" >&2
+		for ((i = 0; i < n; i++)); do
+			damaged "${srcs[i]}" "${codecs[i]}" || continue
+			echo "bd-video: ${srcs[i]}: 動画が壊れています（ffmpeg の表示は上のとおり）。コピーし直すか、書き出し直してください" >&2
+			bad=1
+		done
+		((bad == 0)) || die "壊れた動画があるので止めます"
+		die "変換に失敗しました（原因は上の ffmpeg の表示）"
+	fi
 
 	# チャプターはフレーム数から決めているので、コマの過不足があれば位置がずれる
 	local encoded
 	encoded=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets \
-		-of csv=p=0 "$WORK/v.264")
+		-of csv=p=0 "file:$WORK/v.264")
 	[[ "$encoded" == "$total" ]] ||
 		die "変換後のフレーム数が合いません（予定 ${total}、実際 ${encoded}）。壊れた動画が混ざっていないか確かめてください"
 
