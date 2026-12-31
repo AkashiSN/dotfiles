@@ -295,6 +295,131 @@ def test_missing(image, check, path, new):
     assert_ng(check(image.save()), path, "がある")
 
 
+# ---------- CRC は正しいが規格に合わない値 ----------
+def rewrite(image, places, field, data):
+    """places の各記述子の field に data を書き、CRC を付け直す。"""
+    for pos in places:
+        image.put(pos + field, data)
+        image.seal(pos)
+
+
+def both(find):
+    """主と予備（またはメタデータとミラー）の両方の位置。"""
+    return [find(False), find(True)]
+
+
+@pytest.mark.parametrize("field, size, name", [(498, 4, "割り当て"), (502, 2, "位置揃え")])
+@pytest.mark.parametrize("unit", [0, 1, 16, 48])
+def test_metadata_unit_size(image, check, field, size, name, unit):
+    """単位を小さく書いて、メタデータの位置揃えの検査を素通りさせない。"""
+    rewrite(image, both(lambda r: image.vd(6, r)), field, unit.to_bytes(size, "little"))
+    assert_ng(check(image.save()), "VDS（主）", "LVD", name, "32 の倍数")
+
+
+@pytest.mark.parametrize("value", [0, 2, 3, 4])
+def test_access_type(image, check, value):
+    rewrite(image, both(lambda r: image.vd(5, r)), 184, struct.pack("<I", value))
+    assert_ng(check(image.save()), "VDS（主）", "PD", "読み出し専用", f"（{value}）")
+
+
+@pytest.mark.parametrize("field", [56, 64, 72, 80, 88])
+def test_partition_space_table(image, check, field):
+    rewrite(image, both(lambda r: image.vd(5, r)), field, struct.pack("<II", SECTOR, 1))
+    assert_ng(check(image.save()), "VDS（主）", "PD", "空き領域")
+
+
+def test_partition_start_alignment(image, check):
+    rewrite(image, both(lambda r: image.vd(5, r)), 188, struct.pack("<I", image.partition + 1))
+    assert_ng(check(image.save()), "VDS（主）", "PD", "32 の倍数")
+
+
+def to_long_ad(image, icb, part):
+    """short_ad 1 つの範囲の一覧を、同じ場所を指す long_ad に書き換える。"""
+    image.data[icb + 34] |= 1
+    image.put(icb + 212, struct.pack("<I", 16))
+    image.put(icb + 224, struct.pack("<HHI", part, 0, 0))
+    image.put(icb + 10, struct.pack("<H", 232 - 16))
+    image.seal(icb)
+
+
+@pytest.mark.parametrize("name", ["メタデータファイル", "メタデータのミラー", "BDMV"])
+def test_long_ad_for_metadata(image, check, name):
+    if name == "BDMV":
+        for _fid, icb in both(lambda m: image.find("BDMV", m)):
+            to_long_ad(image, icb, 1)
+    else:
+        to_long_ad(image, image.mirror_icb if "ミラー" in name else image.metadata_icb, 0)
+    assert_ng(check(image.save()), name, "範囲の書き方", "種類に合わない")
+
+
+def test_file_with_stream(image, check):
+    icbs = [icb for _fid, icb in both(lambda m: image.find("BDMV/index.bdmv", m))]
+    rewrite(image, icbs, 152, struct.pack("<IIH", SECTOR, 3, 1))
+    assert_ng(check(image.save()), "BDMV/index.bdmv", "ストリーム")
+
+
+@pytest.mark.parametrize("name", ["ルート", "BDMV/index.bdmv"])
+def test_link_count_zero(image, check, name):
+    if name == "ルート":
+        bases = both(image.metadata)
+        icbs = [base + image.u32(base + 404) * SECTOR for base in bases]
+    else:
+        icbs = [icb for _fid, icb in both(lambda m: image.find(name, m))]
+    rewrite(image, icbs, 48, b"\0\0")
+    assert_ng(check(image.save()), name, "リンク数")
+
+
+def test_metadata_link_count(image, check):
+    rewrite(image, [image.metadata_icb], 48, b"\1\0")
+    assert_ng(check(image.save()), "メタデータファイル", "リンク数")
+
+
+def test_file_version(image, check):
+    fids = [fid for fid, _icb in both(lambda m: image.find("BDMV/index.bdmv", m))]
+    rewrite(image, fids, 16, b"\2\0")
+    assert_ng(check(image.save()), "BDMV", "ファイルの版")
+
+
+def test_overlap_with_anchor(image, check):
+    """パーティションが、末尾から 256 セクタ手前の AVDP だけに重なる。"""
+    length = image.u32(image.vd(5) + 192)
+    new = struct.pack("<I", image.last - 256 + 1 - image.partition)
+    assert image.last - 256 + 1 == image.reserve_vds
+    assert struct.unpack("<I", new)[0] > length
+    rewrite(image, both(lambda r: image.vd(5, r)), 192, new)
+    rewrite(image, [image.lvid], 88, new)
+    r = check(image.save())
+    assert_ng(r, "重な", "パーティション", "末尾から 256 セクタ手前の AVDP")
+    assert len(ng_lines(r)) == 1
+
+
+def test_open_integrity(image, check):
+    rewrite(image, [image.lvid], 28, struct.pack("<I", 0))
+    assert_ng(check(image.save()), "LVID", "close")
+
+
+@pytest.mark.parametrize("field", [128, 132])
+def test_wrong_counts(image, check, field):
+    rewrite(image, [image.lvid], field, struct.pack("<I", image.u32(image.lvid + field) + 1))
+    r = check(image.save())
+    assert_ng(r, "LVID", "ファイルとフォルダの数")
+    assert len(ng_lines(r)) == 1
+
+
+@pytest.mark.parametrize("name", ["メタデータファイル", "メタデータのミラー"])
+def test_metadata_misaligned(image, check, name):
+    icb = image.mirror_icb if "ミラー" in name else image.metadata_icb
+    rewrite(image, [icb], 220, struct.pack("<I", image.u32(icb + 220) + 1))
+    assert_ng(check(image.save()), name, "揃っていない")
+
+
+def test_entry_tag_location(image, check):
+    for _fid, icb in both(lambda m: image.find("BDMV/index.bdmv", m)):
+        image.data[icb + 12] ^= 1
+        image.seal(icb)
+    assert_ng(check(image.save()), "BDMV/index.bdmv", "ファイルエントリ", "番地")
+
+
 # ---------- ISO でないもの・大きさ ----------
 @pytest.mark.parametrize("kind", ["empty", "random", "half", "odd"])
 def test_not_iso(iso_30p, tmp_path, check, kind):

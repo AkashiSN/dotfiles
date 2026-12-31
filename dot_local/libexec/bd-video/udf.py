@@ -1,6 +1,7 @@
 """ISO の UDF 2.50 を、先頭から番地だけをたどって読む・確かめる。
 
-判定の拠り所は ECMA-167 第 3 版と OSTA UDF 2.50。作った側（tsMuxeR）の書き方には合わせない。
+判定の拠り所は ECMA-167 第 3 版と OSTA UDF 2.50（正誤表を含む ECMA TR/112-3）。コメントの節番号もこの 2 つのもの。
+作った側（tsMuxeR）の書き方には合わせない。
 この検査が読み方を知らない構造は、規格が許していても FormatError にする（不合格の側に倒す）。
 
 番地には 3 種類ある。
@@ -17,6 +18,8 @@ BLOCK = 2048
 # 1 層 BD-R の容量
 MAX_BYTES = 25_025_314_816
 REVISION = 0x0250
+# BD の誤り訂正の単位（64KB）をブロック数で表したもの（UDF 2.50 正誤表 7.11）
+ECC_BLOCKS = 32
 # フォルダ 1 つの一覧の大きさの上限。壊れた値で大量に読み込まないための歯止め
 MAX_DIR_BYTES = 1 << 20
 COMPARE_CHUNK = 1 << 20
@@ -204,7 +207,13 @@ def read_vds(image, extent):
     part_number = unpack("H", pd, 22)[0]
     need(unpack("H", pd, 20)[0] & 1, "PD: パーティションの領域が割り当てられていない")
     need(pd[25:48].rstrip(b"\0") == b"+NSR03", "PD: パーティションの中身が NSR03 でない")
+    # メタデータの対応表を置けるのは 1 か 4（UDF 2.2.10）、BD-R は 1 か 2（正誤表 7.11）なので、残るのは 1 だけ
+    access = unpack("I", pd, 184)[0]
+    need(access == 1, f"PD: アクセスの種類が読み出し専用（1）でない（{access}）")
+    # 未割り当て・整合性・解放済みの表とビットマップ（UDF 2.3.3・2.3.3.1、正誤表 7.11）
+    need(not any(pd[56:96]), "PD: 空き領域の表かビットマップがある")
     part_start, part_blocks = unpack("II", pd, 188)
+    need(part_start % ECC_BLOCKS == 0, f"PD: パーティションの先頭 {part_start} が 32 の倍数でない")
 
     lvd = found[TAG_LVD]
     check_charset(lvd, 20, "LVD")
@@ -220,7 +229,8 @@ def read_vds(image, extent):
     need(unpack("HH", lvd, 482) == (1, part_number), "LVD: 対応表の 1 番が PD のパーティションを指していない")
     metadata_icb, mirror_icb, _bitmap_icb, alloc_unit, align_unit = unpack("IIIIH", lvd, 486)
     need(lvd[504] & 1, "LVD: メタデータのミラーが別の場所に写されていない")
-    need(alloc_unit > 0 and align_unit > 0, "LVD: メタデータの割り当ての単位が 0")
+    for unit, name in ((alloc_unit, "割り当て"), (align_unit, "位置揃え")):
+        need(unit > 0 and unit % ECC_BLOCKS == 0, f"LVD: メタデータの{name}の単位が 32 の倍数でない（{unit}）")
     fsd_len, fsd_block, fsd_part = unpack("IIH", lvd, 248)
     need(fsd_part == 1 and BLOCK <= fsd_len < 1 << 30, "LVD: FSD の場所がメタデータパーティションでない")
     integrity_len, integrity = unpack("II", lvd, 432)
@@ -272,9 +282,16 @@ def read_entry(data, location, partition, name):
     check_tag(data, TAG_EFE, location, size, name)
     need(unpack("H", data, 20)[0] == 4, f"{name}: ICB の方式が 4 でない")
     info_len, object_size, recorded = unpack("QQQ", data, 56)
+    file_type = data[27]
+    # メタデータファイルとミラーは 0（UDF 2.2.13）。ほかはフォルダの一覧から指されているので 1 以上
+    links = unpack("H", data, 48)[0]
+    need((links == 0) == (file_type in (TYPE_METADATA, TYPE_MIRROR)), f"{name}: リンク数 {links} がおかしい")
+    need(unpack("I", data, 152)[0] == 0, f"{name}: ストリームのフォルダが付いていて、読み方を知らない")
 
+    # 範囲の書き方は、ファイルの中身が long_ad、ほかは short_ad（UDF 2.2.13・2.2.13.1）
     kind = unpack("H", data, 34)[0] & 7
     need(kind in (0, 1), f"{name}: 範囲の書き方 {kind} を読めない")
+    need((kind == 1) == (file_type in (TYPE_FILE, TYPE_REALTIME)), f"{name}: 範囲の書き方 {kind} が種類に合わない")
     step = 16 if kind else 8
     need(ad_len % step == 0, f"{name}: 範囲の一覧の長さがおかしい")
     extents = []
@@ -287,7 +304,7 @@ def read_entry(data, location, partition, name):
     total = sum(x[2] for x in extents)
     need(info_len == object_size == total, f"{name}: 大きさ {info_len} が範囲の合計 {total} と違う")
     need(recorded == sum(blocks(x[2]) for x in extents), f"{name}: 記録済みのブロック数が範囲と合わない")
-    return Entry(data[27], info_len, extents)
+    return Entry(file_type, info_len, extents)
 
 
 def locate(image, vds, entry, name):
@@ -374,6 +391,8 @@ def read_directory(meta, entry, name):
         size = (name_end + 3) // 4 * 4
         check_tag(rec, TAG_FID, where[pos // BLOCK], size, name)
         pos += size
+        version = unpack("H", rec, 16)[0]
+        need(version == 1, f"{name}: ファイルの版が 1 でない（{version}）")
         flags = rec[18]
         if flags & FID_DELETED:
             continue
@@ -500,25 +519,25 @@ def check_overlap(regions):
 
 
 def check_anchors(image, report):
-    """AVDP を調べ、読めたもののうち最初の 1 つを返す。"""
+    """AVDP を調べ、（読めたもののうち最初の 1 つ, AVDP が置かれた範囲の列）を返す。"""
+    regions = [(256, 1, "256 セクタ目の AVDP")]
     anchors = [attempt(report, "256 セクタ目の AVDP", read_anchor, image, 256)]
     # UDF 2.2.3: 256、N、N-256（N は最後のセクタ）のうち 2 か所以上。使わない場所は 0 で埋まっている
-    recorded = 0
     for lba, name in ((image.last - 256, "末尾から 256 セクタ手前の AVDP"), (image.last, "末尾の AVDP")):
         if lba > 256 and any(image.sector(lba)):
-            recorded += 1
+            regions.append((lba, 1, name))
             anchors.append(attempt(report, name, read_anchor, image, lba))
-    report(recorded > 0, "末尾側にも AVDP がある")
+    report(len(regions) > 1, "末尾側にも AVDP がある")
     good = [a for a in anchors if a]
     if not good:
-        return None
+        return None, regions
     report(all(a == good[0] for a in good), "どの AVDP も同じ VDS を指す")
-    return good[0]
+    return good[0], regions
 
 
 def check_structure(image, report):
     """AVDP からメタデータまでの構造を調べる。"""
-    anchor = check_anchors(image, report)
+    anchor, anchor_regions = check_anchors(image, report)
     if not anchor:
         return
     main = attempt(report, "VDS（主）", read_vds, image, anchor[0])
@@ -546,12 +565,11 @@ def check_structure(image, report):
 
     layout = [
         (0, 19, "ボリューム認識"),
-        (256, 1, "256 セクタ目の AVDP"),
+        *anchor_regions,
         (*anchor[0], "VDS（主）"),
         (*anchor[1], "VDS（予備）"),
         (*vds.integrity, "LVID"),
         (vds.part_start, vds.part_blocks, "パーティション"),
-        (image.last, 1, "末尾の AVDP"),
     ]
     attempt(report, "管理領域とパーティションが互いに重ならない", check_overlap, layout)
     end = max(start + count for start, count, _ in layout)
