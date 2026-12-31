@@ -4,7 +4,7 @@
   多重化  ITU-T H.222.0 | ISO/IEC 13818-1（パケット 2.4.3、PSI 2.4.4、受信側のバッファ 2.4.2、PCR の間隔 2.7.2）
   映像    ITU-T H.264（構文 7.3、アクセスユニットの並び 7.4.1.2.3、絵の番号 7.4.3 と 8.2.1、復号器のバッファの付録 C、
           SEI の付録 D、VUI と HRD の付録 E）
-  音声    ETSI TS 102 366（AC-3 のヘッダー 4.3、フレームの大きさ 表 4.13、PMT の記述子 A.2.3）
+  音声    ETSI TS 102 366（AC-3 のヘッダー 4.3、フレームの大きさ 表 4.13、CRC 6.1.7、PMT の記述子 A.2.3）
   BD      PID と AC-3 の PES の形は FFmpeg の libavformat/mpegts.h・mpegtsenc.c、clpi / mpls の形式の番号と
           EP_map の使われ方は libbluray の bluray.h・bdnav/clpi_parse.c
 ここが読み方を知らない構造は、規格が許していても FormatError にする（不合格の側に倒す）。
@@ -40,8 +40,9 @@ STEREO_48K = 3, 1  # clpi / mpls での音声の形式とレート
 Sps = collections.namedtuple(
     "Sps",
     "profile level chroma depth width height progressive refs aspect full_range color ticks scale fixed hrd "
-    "pic_struct reorder dpb initial_bits delay_bits frame_num_bits poc_bits",
+    "pic_struct reorder dpb initial_bits delay_bits frame_num_bits poc_bits id",
 )
+Pps = collections.namedtuple("Pps", "id bottom_order")
 # head は SPS を持つ（GOP の先頭である）こと、recovery はその SEI があること。initial_delay はバッファの SEI に書かれた、
 # 復号を始める前にためる時間（90kHz。SEI が無ければ None）、size は映像のバイト数。
 # order は表示の順で、（何番目の IDR からか, その中での番号）
@@ -51,11 +52,12 @@ AU = collections.namedtuple(
 )
 Ac3 = collections.namedtuple("Ac3", "rate channels bitrate")
 Pmt = collections.namedtuple("Pmt", "pcr_pid streams")
-# pcr_gap（最後の 1 回を除いた間隔の最大）・pcr_last_gap・pcr_tail・pcr_drift・audio_early・audio_margin は 27MHz の目盛り、max_rate はビット/秒
+# pcr_gap（最後の 1 回を除いた間隔の最大）・pcr_last_gap・pcr_tail・pcr_drift・audio_early・audio_margin・
+# psi_gap（PAT か PMT の無い時間の最大。終わりまでを含む）は 27MHz の目盛り、max_rate はビット/秒。
 Scan = collections.namedtuple(
     "Scan",
     "packets streams pmt sps aus ac3 audio_start audio_end audio_early audio_margin audio_steps_ok "
-    "max_rate pcr_ok pcr_gap pcr_last_gap pcr_tail pcr_drift pts_ok",
+    "max_rate pcr_ok pcr_gap pcr_last_gap pcr_tail pcr_drift pts_ok psi_gap",
 )
 
 
@@ -86,6 +88,16 @@ class Bits:
         n = self.ue()
         return (n + 1) // 2 if n & 1 else -(n // 2)
 
+    def more(self):
+        """終わりの印（1 の後ろに 0）より前に、まだ項目があるか（7.2 の more_rbsp_data）。"""
+        rest = self.value & (1 << self.left) - 1
+        return rest & rest - 1 != 0
+
+    def end(self):
+        """残りが終わりの印（7.3.2.11）だけであること。"""
+        rest = self.value & (1 << self.left) - 1
+        need(0 < self.left <= 8 and rest == 1 << self.left - 1, f"{self.name}: 終わりの印が、あるはずの位置に無い")
+
 
 # ---------- H.264 ----------
 def read_scaling_lists(b, count):
@@ -94,7 +106,9 @@ def read_scaling_lists(b, count):
             last = following = 8
             for _ in range(16 if i < 6 else 64):
                 if following:
-                    following = (last + b.se()) % 256
+                    delta = b.se()
+                    need(-128 <= delta <= 127, f"{b.name}: 量子化の表の値がおかしい")
+                    following = (last + delta) % 256
                 last = following or last
 
 
@@ -113,7 +127,9 @@ def read_hrd(b):
 
 def parse_sps(data):
     b = Bits(data[1:], "SPS")
-    profile, _, level, _ = b.u(8), b.u(8), b.u(8), b.ue()
+    profile, constraints, level, number = b.u(8), b.u(8), b.u(8), b.ue()
+    need(constraints & 3 == 0, "SPS: 予備の領域が 0 でない")
+    need(number <= 31, f"SPS: 番号 {number} が範囲の外")
     need(profile == 100, f"SPS: プロファイルが High（100）でない（{profile}）")
     chroma = b.ue()
     need(chroma == 1, f"SPS: 色の形式が 4:2:0 でない（{chroma}）")
@@ -133,7 +149,7 @@ def parse_sps(data):
     if not progressive:
         height *= 2
         b.u(1)
-    b.u(1)
+    need(b.u(1) or progressive, "SPS: インターレースなのに、8x8 単位の予測の指定が無い")
     if b.u(1):
         left, right, top, bottom = b.ue(), b.ue(), b.ue(), b.ue()
         need(left == top == 0, "SPS: 左か上を切り取っている")
@@ -147,12 +163,12 @@ def parse_sps(data):
         b.u(1)
     full_range, color = 0, None
     if b.u(1):
-        b.u(3)
+        need(b.u(3) <= 5, "SPS: 映像の種類を読めない")
         full_range = b.u(1)
         if b.u(1):
             color = b.u(8), b.u(8), b.u(8)
     if b.u(1):
-        b.ue(), b.ue()
+        need(max(b.ue(), b.ue()) <= 5, "SPS: 色の位置を読めない")
     need(b.u(1), "SPS: フレームレートが無い")
     ticks, scale, fixed = b.u(32), b.u(32), b.u(1)
     need(ticks and scale, "SPS: フレームレートが 0")
@@ -164,12 +180,41 @@ def parse_sps(data):
     pic_struct = b.u(1)
     reorder = dpb = None
     if b.u(1):
-        b.u(1), b.ue(), b.ue(), b.ue(), b.ue()
+        b.u(1)
+        limits = b.ue() <= 16, b.ue() <= 16, b.ue() <= 15, b.ue() <= 15
         reorder, dpb = b.ue(), b.ue()
+        need(all(limits) and max(reorder, refs) <= dpb, "SPS: ビット列の制限の値が範囲の外")
+    b.end()
     return Sps(
         profile, level, chroma, depth, width, height, progressive, refs, aspect, full_range, color, ticks, scale,
         fixed, (rate, size), pic_struct, reorder, dpb, initial_bits, delay_bits, frame_num_bits, poc_bits,
+        number,
     )  # fmt: skip
+
+
+def parse_pps(data, sps):
+    """PPS（7.3.2.2）。High プロファイルで許す形（A.2.4）だけを読む。"""
+    b = Bits(data[1:], "PPS")
+    number, sps_number = b.ue(), b.ue()
+    need(number <= 255, f"PPS: 番号 {number} が範囲の外")
+    need(sps_number == sps.id, f"PPS: 無い SPS（番号 {sps_number}）を指している")
+    b.u(1)  # CABAC か CAVLC か
+    bottom_order = b.u(1)
+    need(b.ue() == 0, "PPS: スライスグループに分かれている")
+    # 参照する絵の数（2 方向）と、重みを付けた予測の種類。その間の 1 ビットは、P の重みの有無
+    good = b.ue() <= 31, b.ue() <= 31, b.u(1) <= 1, b.u(2) <= 2
+    # 量子化の初期値（ふつうの絵、切り替え用の絵）と、色の量子化のずれ
+    good += -26 <= b.se() <= 25, -26 <= b.se() <= 25, abs(b.se()) <= 12
+    b.u(2)  # スライスごとのデブロッキングの設定の有無、イントラ予測の制限
+    need(b.u(1) == 0, "PPS: 予備の絵の番号がある")
+    if b.more():
+        transform = b.u(1)
+        if b.u(1):
+            read_scaling_lists(b, 6 + 2 * transform)
+        good += (abs(b.se()) <= 12,)
+    need(all(good), "PPS: 値が範囲の外")
+    b.end()
+    return Pps(number, bottom_order)
 
 
 def read_sei(data):
@@ -206,7 +251,7 @@ class Pictures:
 
     def __init__(self):
         self.sps = None
-        self.pps_id = self.bottom_order = None
+        self.pps = None
         self.headers = None
         self.idrs = 0
         # 直前の絵の IDR の番号（IDR でなければ None）、直前の参照される絵の frame_num と POC の（上の桁, 下の桁）
@@ -218,17 +263,14 @@ class Pictures:
         if self.headers is None:
             self.headers = sps, pps
             self.sps = parse_sps(sps)
-            b = Bits(pps[1:], "PPS")
-            self.pps_id = b.ue()
-            b.ue(), b.u(1)
-            self.bottom_order = b.u(1)
+            self.pps = parse_pps(pps, self.sps)
         need(self.headers == (sps, pps), "SPS か PPS が途中で変わっている")
 
     def read_slice(self, nal):
         """スライスヘッダー（7.3.3）の頭を読み、（最初のマクロブロック, 種類, 絵の番号の組）を返す。"""
         b = Bits(nal[1:32], "スライス")
         first, kind = b.ue(), b.ue() % 5
-        need(b.ue() == self.pps_id, "スライスが、無い PPS を指している")
+        need(b.ue() == self.pps.id, "スライスが、無い PPS を指している")
         frame_num = b.u(self.sps.frame_num_bits)
         if not self.sps.progressive:
             need(b.u(1) == 0, "1 枚の絵が、2 つのフィールドに分けて符号化されている")
@@ -236,7 +278,7 @@ class Pictures:
         lsb = bottom = 0
         if self.sps.poc_bits:
             lsb = b.u(self.sps.poc_bits)
-            bottom = b.se() if self.bottom_order else 0
+            bottom = b.se() if self.pps.bottom_order else 0
         return first, kind, (frame_num, idr_id, lsb, bottom)
 
     def number(self, numbers, reference):
@@ -279,6 +321,9 @@ class Pictures:
         kinds = bytes(nal[0] & 31 for nal in nals)
         need(not any(nal[0] & 0x80 for nal in nals), "映像の NAL が壊れている")
         need(NAL_ORDER.match(kinds), f"1 つの PES に、読める並びのピクチャーが 1 つ入っていない（NAL の種類 {list(kinds[:12])}）")
+        # 参照される印（nal_ref_idc）は、SPS・PPS・IDR では 0 でなく、AUD と SEI では 0（7.4.1）
+        marked = all((nal[0] >> 5 > 0) == (kind not in (SEI, AUD)) for nal, kind in zip(nals, kinds) if kind != SLICE)
+        need(marked, "映像の NAL の、参照される印が種類と合わない")
         head = kinds[1] == SPS
         if head:
             self.read_headers(nals[1].rstrip(b"\0"), nals[2].rstrip(b"\0"))
@@ -295,7 +340,7 @@ class Pictures:
         initial_delay = None
         if messages and messages[0][0] == SEI_BUFFERING:
             b = Bits(messages[0][1], "SEI のバッファ")
-            b.ue()
+            need(b.ue() == self.sps.id, "SEI のバッファ: 無い SPS を指している")
             initial_delay = b.u(self.sps.initial_bits)
 
         slices = [nal for nal in nals if nal[0] & 31 in (SLICE, IDR_SLICE)]
@@ -325,9 +370,38 @@ AC3_KBPS = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 
 AC3_CHANNELS = (2, 1, 2, 3, 3, 4, 4, 5)
 
 
+def make_crc16_table():
+    """AC-3 の CRC（多項式 x^16 + x^15 + x^2 + 1）を、2 バイトずつ進める表。"""
+    single = []
+    for value in range(256):
+        value <<= 8
+        for _ in range(8):
+            value = (value << 1 ^ (0x18005 if value & 0x8000 else 0)) & 0xFFFF
+        single.append(value)
+    # 上のバイトを進めた結果と下のバイトを足し合わせて、もう 1 バイト進める
+    return [(first << 8 ^ single[first >> 8 ^ low]) & 0xFFFF for first in single for low in range(256)]
+
+
+CRC16 = make_crc16_table()
+
+
+def check_ac3_crc(frame):
+    """2 つの CRC（6.1.7）。同期語の後ろから計算し、前の 5/8 と全体のそれぞれの終わりで 0 になれば正しい。"""
+    words = struct.unpack(f">{len(frame) // 2}H", frame)
+    first = (len(words) >> 1) + (len(words) >> 3)
+    crc = 0
+    for word in words[1:first]:
+        crc = CRC16[crc ^ word]
+    need(crc == 0, "音声: AC-3 のフレームの CRC1 が合わない")
+    for word in words[first:]:
+        crc = CRC16[crc ^ word]
+    need(crc == 0, "音声: AC-3 のフレームの CRC2 が合わない")
+
+
 def read_ac3(data):
     """AC-3 のフレームが隙間なく並ぶデータを読み、（形式, フレームの数）を返す。"""
-    pos = count = 0
+    pos = 0
+    starts = []
     form = None
     while pos < len(data):
         need(data[pos : pos + 2] == b"\x0b\x77", "音声: AC-3 のフレームの先頭でない")
@@ -344,10 +418,12 @@ def read_ac3(data):
         got = Ac3(48000, AC3_CHANNELS[acmod] + lfe, kbps * 1000)
         need(form in (None, got), "音声: 形式が途中で変わっている")
         form = got
+        starts.append(pos)
         pos += kbps * 4
-        count += 1
-    need(count and pos == len(data), "音声: AC-3 のフレームが途中で切れている")
-    return form, count
+    need(starts and pos == len(data), "音声: AC-3 のフレームが途中で切れている")
+    for a, b in zip(starts, [*starts[1:], pos]):
+        check_ac3_crc(data[a:b])
+    return form, len(starts)
 
 
 # ---------- TS ----------
@@ -362,16 +438,17 @@ def crc32(data):
 
 
 def read_section(body, table, name):
-    """1 パケットに収まる PSI の表の、中身（番号の 5 バイトの後ろから CRC の前まで）を返す。"""
+    """1 パケットに収まる PSI の表の、（番組か伝送の番号, 番号の 5 バイトの後ろから CRC の前まで）を返す。"""
     need(body[0] == 0 and body[1] == table, f"{name}: 先頭が表の始まりでない")
     size = int.from_bytes(body[2:4], "big")
     need(size >> 12 == 0b1011, f"{name}: ヘッダーを読めない")
     section = body[1 : 4 + (size & 0xFFF)]
     need(9 + 3 <= len(section) == 3 + (size & 0xFFF), f"{name}: 1 パケットに収まっていない")
     need(crc32(section) == 0, f"{name}: CRC が合わない")
+    need(not body[1 + len(section) :].strip(b"\xff"), f"{name}: 表の後ろに読み方を知らない続きがある")
     # 今有効な表であることと、分割の番号が 0 / 0 であること
     need(section[5] & 1 and section[6:8] == b"\0\0", f"{name}: 分割されているか、まだ有効でない")
-    return section[8:-4]
+    return section[3] << 8 | section[4], section[8:-4]
 
 
 def read_descriptors(data, name):
@@ -384,10 +461,15 @@ def read_descriptors(data, name):
 
 
 def parse_pat(body):
-    data = read_section(body, 0, "PAT")
-    programs = [struct.unpack_from(">HH", data, i) for i in range(0, len(data), 4)]
-    found = [pid & 0x1FFF for number, pid in programs if number]
-    need(found == [PMT_PID], f"PAT: 番組が PID 0x{PMT_PID:04X} の 1 つだけでない（{[hex(p) for p in found]}）")
+    """ただ 1 つの番組の番号を返す。番号 0 は番組でなく、番組の情報（SIT）の PID を指す。"""
+    _, data = read_section(body, 0, "PAT")
+    need(len(data) % 4 == 0, "PAT: 途中で切れている")
+    pairs = [(number, pid & 0x1FFF) for number, pid in struct.iter_unpack(">HH", data)]
+    programs = [(number, pid) for number, pid in pairs if (number, pid) != (0, SIT_PID)]
+    listed = "、".join(f"{number} は 0x{pid:04X}" for number, pid in programs)
+    good = len(programs) == 1 and programs[0][0] and programs[0][1] == PMT_PID
+    need(good, f"PAT: 番組が PID 0x{PMT_PID:04X} の 1 つだけでない（{listed}）")
+    return programs[0][0]
 
 
 def described_attr(pid, kind, descriptors):
@@ -406,12 +488,17 @@ def described_attr(pid, kind, descriptors):
     return StreamAttr(pid, kind, form, rate)
 
 
-def parse_pmt(body):
-    """PCR の PID と、ストリームの形式の列。"""
-    data = read_section(body, 2, "PMT")
+def parse_pmt(body, program):
+    """PCR の PID と、ストリームの形式の列。program は、PAT に書かれた番組の番号。"""
+    number, data = read_section(body, 2, "PMT")
+    need(number == program, f"番組の番号が、PAT（{program}）と PMT（{number}）で違う")
     pcr_pid, size = (x & y for x, y in zip(struct.unpack_from(">HH", data), (0x1FFF, 0xFFF)))
-    program = read_descriptors(data[4 : 4 + size], "PMT")
-    need((5, b"HDMV") in program, "PMT: BD の印（HDMV）が無い")
+    marks = read_descriptors(data[4 : 4 + size], "PMT")
+    need((5, b"HDMV") in marks, "PMT: BD の印（HDMV）が無い")
+    # もう 1 つ書けるのはコピーの制限（FFmpeg の hdmv_copy_control_descriptor）で、制限の無い値だけを認める
+    copy = [data for tag, data in marks if tag == 0x88]
+    need(len(marks) == 1 + len(copy), "PMT: 読み方を知らない記述子がある")
+    need(all(data == b"\x0f\xff\xfc\xfc" for data in copy), "PMT: コピーの制限が付いている")
     pos = 4 + size
     streams = []
     while pos < len(data):
@@ -464,7 +551,9 @@ class Demux:
     """パケットを順に受け取り、PSI・PCR・PES を読む。時刻は 27MHz で、PCR の時計に合わせる。"""
 
     def __init__(self):
-        self.pat = self.pmt = self.pmt_body = None
+        self.program = self.pmt = None
+        # 最初に届いた PAT と PMT の中身と、最後に届いた時刻
+        self.tables, self.table_at, self.psi_gap = {}, {}, 0
         self.counters = {}
         self.units = {VIDEO_PID: None, AUDIO_PID: None}
         self.pcr = self.offset = None
@@ -501,7 +590,7 @@ class Demux:
         if pid in self.units:
             if start:
                 self.finish(pid)
-                need(self.pat and self.pmt, "最初の映像か音声より前に、PAT と PMT が揃っていない")
+                need(self.pmt, "最初の映像か音声より前に、PAT と PMT が揃っていない")
                 need(self.offset is not None, "最初の PCR より前に映像か音声がある")
                 self.units[pid] = Unit(n, t, data)
             else:
@@ -511,14 +600,17 @@ class Demux:
                 unit.last = t
         elif pid in (PAT_PID, PMT_PID) and not start:
             raise FormatError(f"{'PMT' if pid else 'PAT'}: パケット {n} に、表の先頭がある印が無い")
-        elif pid == PAT_PID:
-            if data != self.pat:
-                parse_pat(data)
-                self.pat = data
-        elif pid == PMT_PID:
-            if data != self.pmt_body:
-                need(self.pmt is None, "PMT が途中で変わっている")
-                self.pmt, self.pmt_body = parse_pmt(data), data
+        elif pid in (PAT_PID, PMT_PID):
+            if pid not in self.tables:
+                self.tables[pid] = data
+                if pid == PAT_PID:
+                    self.program = parse_pat(data)
+                else:
+                    need(self.program, "PMT が PAT より前にある")
+                    self.pmt = parse_pmt(data, self.program)
+            need(data == self.tables[pid], f"{'PMT' if pid else 'PAT'} が途中で変わっている")
+            self.psi_gap = max(self.psi_gap, t - self.table_at.get(pid, t))
+            self.table_at[pid] = t
         else:
             # SIT は放送の番組の情報で、再生には使わない
             need(pid == SIT_PID, f"パケット {n}: 知らない PID 0x{pid:04X} がある")
@@ -632,4 +724,5 @@ def scan(file):
         pcr_tail=t - demux.pcr_at,
         pcr_drift=demux.pcr_drift,
         pts_ok=demux.pts_ok,
+        psi_gap=max(demux.psi_gap, *(t - at for at in demux.table_at.values())),
     )

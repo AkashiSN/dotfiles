@@ -799,15 +799,84 @@ def on_second_slice(ts):
     ts.patch(VIDEO, nth, at, (value ^ 1 << 63 - pos).to_bytes(8, "big"))
 
 
-def drop(pid, first=False):
-    """パケットを全部（first なら最初の 1 つだけ）、空のパケットに変える。"""
+def drop(pid, part=slice(None)):
+    """パケットを全部（part があれば、そこだけ）、空のパケットに変える。"""
 
     def change(ts):
-        assert len(ts.where(pid)) > 1
-        for n in ts.where(pid)[: 1 if first else None]:
+        assert len(ts.where(pid)) > 3
+        for n in ts.where(pid)[part]:
             ts.packets[n][:] = b"\x47\x1f\xff\x10" + b"\xff" * 184
 
     return change
+
+
+def on_every_audio(offset, mask):
+    """どの AC-3 のフレームも、同じところのビットを反転する。offset は同期語からの位置（負なら後ろから）。"""
+
+    def change(ts):
+        for nth in range(sum(ts.packets[n][1] >> 6 & 1 for n in ts.where(AUDIO))):
+            at = 17 + offset if offset >= 0 else len(ts.body(AUDIO, nth)) + offset
+            ts.patch(AUDIO, nth, at, bytes([ts.body(AUDIO, nth)[at] ^ mask]))
+
+    return change
+
+
+def ac3_residue(data):
+    """x^16 + x^15 + x^2 + 1 の割り算をそのまま行った余り。"""
+    value = int.from_bytes(data, "big") << 16
+    for n in range(len(data) * 8 + 15, 15, -1):
+        if value >> n & 1:
+            value ^= 0x18005 << n - 16
+    return value
+
+
+def sign_ac3(frame):
+    """2 つの CRC を正しい値にする。"""
+    frame = bytearray(frame)
+    words = len(frame) // 2
+    middle = 2 * (words // 2 + words // 8)
+    frame[2:4] = b"\0\0"
+    want = ac3_residue(frame[2:middle])
+    # CRC1 は先頭にあるので、余りがちょうど打ち消し合うビットの組を選ぶ
+    combos = {0: 0}
+    for bit in range(16):
+        effect = ac3_residue((1 << bit).to_bytes(2, "big") + bytes(middle - 4))
+        combos.update({have ^ effect: used | 1 << bit for have, used in combos.items()})
+    frame[2:4] = combos[want].to_bytes(2, "big")
+    frame[-2:] = ac3_residue(frame[2:-2]).to_bytes(2, "big")
+    return bytes(frame)
+
+
+def mono_frame(ts):
+    """1 つのフレームだけがモノラル。CRC は正しい。"""
+    frame = bytearray(ts.body(AUDIO, 30)[17:])
+    assert sign_ac3(frame) == frame
+    frame[6] = 0x20
+    ts.patch(AUDIO, 30, 17, sign_ac3(frame))
+
+
+def on_every_pps(data):
+    """どの PPS も、NAL のヘッダーのすぐ後ろを data にする。"""
+
+    def change(ts):
+        found = [n for n in range(len(ts.video_starts())) if b"\0\0\1\x68" in ts.body(VIDEO, n)]
+        assert len(found) > 2
+        for n in found:
+            ts.patch(VIDEO, n, ts.body(VIDEO, n).index(b"\0\0\1\x68") + 4, data)
+
+    return change
+
+
+def after_first(pid, change):
+    """最初の表だけは元のまま、残りを変える。"""
+
+    def run(ts):
+        first = ts.where(pid)[0]
+        keep = bytes(ts.packets[first])
+        change(ts)
+        ts.packets[first][:] = keep
+
+    return run
 
 
 def long_adaptation(ts):
@@ -855,16 +924,25 @@ BROKEN = {
     "pcr-value": (at_packet(10, b"\x7f\xff", PCR, 5), ["PCR の値"]),
     "pcr-cut": (short_pcr, ["PCR が途中で切れて"]),
     "no-pcr": (drop(PCR), ["最初の PCR より前"]),
-    "no-pat": (drop(0), ["最初の映像か音声より前", "PAT"]),
+    "no-pat": (drop(0), ["PMT が PAT より前"]),
     "no-pmt": (drop(PMT), ["最初の映像か音声より前", "PMT"]),
-    "late-pat": (drop(0, first=True), ["最初の映像か音声より前", "PAT"]),
-    "late-pmt": (drop(PMT, first=True), ["最初の映像か音声より前", "PMT"]),
+    "late-pat": (drop(0, slice(1)), ["PMT が PAT より前"]),
+    "late-pmt": (drop(PMT, slice(1)), ["最初の映像か音声より前", "PMT"]),
     "no-video": (drop(VIDEO), ["映像が無い"]),
     "no-audio": (drop(AUDIO), ["音声が無い"]),
     "headless-audio": (on_packet(1, 0x40, AUDIO, 0), ["PID 0x1100", "途中から"]),
     "pat-crc": (at_packet(14, b"\x02", 0, 0), ["PAT", "CRC"]),
     "pat-table": (on_section(0, put(0, b"\x01")), ["PAT", "先頭"]),
     "pat-program": (on_section(0, put(14, b"\xe1\x01")), ["PAT", "番組"]),
+    "pat-number": (on_section(0, put(12, b"\0\2")), ["番組の番号", "PAT", "PMT"]),
+    "pmt-number": (on_section(PMT, put(3, b"\0\2")), ["番組の番号", "PAT", "PMT"]),
+    "pat-sit": (on_section(0, put(10, b"\xe0\x10")), ["PAT", "番組"]),
+    "pat-changes": (after_first(0, on_section(0, put(3, b"\0\1"))), ["PAT が途中で"]),
+    "pat-later-pid": (after_first(0, on_section(0, put(14, b"\xe1\x01"))), ["PAT が途中で"]),
+    "pat-stuffing": (at_packet(100, b"\0", 0, 0), ["PAT", "続き"]),
+    "pat-odd": (on_section(0, lambda s: s.extend(b"\0\0")), ["PAT", "切れて"]),
+    "pmt-copy-never": (on_section(PMT, put(22, b"\xfd")), ["PMT", "コピー"]),
+    "pmt-unknown-descriptor": (on_section(PMT, put(18, b"\x89")), ["PMT", "記述子"]),
     "pat-two": (on_section(0, lambda s: s.extend(b"\0\2\xe1\1")), ["PAT", "番組"]),
     "pmt-crc": (at_packet(20, b"\x7f", PMT, 0), ["PMT", "CRC"]),
     "pmt-section": (on_section(PMT, put(6, b"\x01")), ["PMT", "分割"]),
@@ -891,16 +969,25 @@ BROKEN = {
     "filler": (on_es(b"\0\0\1\x06", 3, b"\x0c"), ["NAL の種類"]),
     "sps-changes": (on_es(b"\0\0\1\x67", 5, b"\x10"), ["SPS か PPS が途中で"]),
     "pps-changes": (on_es(b"\0\0\1\x68", 5, b"\xff"), ["SPS か PPS が途中で"]),
+    "pps-review": (on_every_pps(b"\xe0\0\0\0"), ["PPS", "切れて"]),
+    "pps-id": (on_every_pps(b"\x59"), ["PPS"]),
+    "sei-sps": (on_es(b"\0\0\1\x06\0", 6, b"\x5f"), ["SEI", "無い SPS"]),
+    "sps-unreferenced": (on_es(b"\0\0\1\x67", 3, b"\x07"), ["参照"]),
     "slice-order": (on_slice, ["上から順"]),
     "slice-mixed": (on_second_slice, ["1 枚の絵", "番号"]),
     "slice-pps": (on_es(b"\0\0\1\x01", 4, b"\xd7"), ["PPS"]),
     "ac3-sync": (on_pes(AUDIO, 30, 17, b"\0"), ["音声", "フレームの先頭"]),
     "ac3-rate": (on_pes(AUDIO, 30, 21, b"\x5e"), ["音声", "44.1kHz"]),
+    "ac3-crc1": (on_every_audio(2, 0xFF), ["音声", "CRC1"]),
+    "ac3-first-part": (on_every_audio(1100, 0x01), ["音声", "CRC1"]),
+    "ac3-crc2": (on_every_audio(-1, 0x01), ["音声", "CRC2"]),
+    "ac3-last-part": (on_every_audio(1120, 0x01), ["音声", "CRC2"]),
+    "ac3-one-frame": (on_pes(AUDIO, 60, 700, b"\x12\x34\x56"), ["音声", "CRC1"]),
     "ac3-size": (on_pes(AUDIO, 30, 21, b"\x3f"), ["音声", "大きさ"]),
     "ac3-kind": (on_pes(AUDIO, 30, 22, b"\x41"), ["音声", "bsmod 1"]),
     "ac3-bsid": (on_pes(AUDIO, 30, 22, b"\x50"), ["音声", "bsid 10"]),
     "ac3-dual-mono": (on_pes(AUDIO, 30, 23, b"\x00"), ["音声", "デュアルモノ"]),
-    "ac3-mono-midway": (on_pes(AUDIO, 30, 23, b"\x20"), ["音声", "途中で変わって"]),
+    "ac3-mono-midway": (mono_frame, ["音声", "途中で変わって"]),
     "ac3-cut": (on_pes(AUDIO, 30, 21, b"\x20"), ["音声", "切れて"]),
 }
 
@@ -925,6 +1012,23 @@ def test_pmt_changes(ts):
     ts.packets[first][:] = keep
     with pytest.raises(udf.FormatError, match="PMT が途中で"):
         ts.scan()
+
+
+@pytest.mark.parametrize("pid", [0, PMT])
+@pytest.mark.parametrize("part", [slice(1, None), slice(5, 6), slice(-2, None)])
+def test_missing_tables(ts, verdict, pid, part):
+    """最初のものだけ、途中の 1 つだけ、終わりの 2 つだけの欠け。"""
+    drop(pid, part)(ts)
+    # 送られなかっただけで、途中で失われたのではないので、連続番号は続いている
+    for count, n in enumerate(ts.where(pid)):
+        ts.packets[n][3] = ts.packets[n][3] & 0xF0 | count & 15
+    assert_only(verdict(ts), "PAT と PMT", "間隔")
+
+
+@pytest.mark.parametrize("gap, ok", [(150 * 27_000, True), (150 * 27_000 + 1, False)])
+def test_table_gap(genuine, gap, ok):
+    _, playlist, clip, scan = genuine
+    assert_only(judge(scan._replace(psi_gap=gap), playlist, clip), *([] if ok else ["PAT と PMT", "150"]))
 
 
 @pytest.mark.parametrize("bit", [30, 31])
@@ -1031,7 +1135,7 @@ def test_too_many_pictures(genuine, monkeypatch):
         stream.scan(Memory(genuine[0]))
 
 
-# ---------- SPS ----------
+# ---------- SPS と PPS ----------
 # H.264 7.3.2.1.1 と付録 E の並び。値が None の項目は、書かないもの
 SPS_FIELDS = [
     ("profile", 8, 100), ("constraints", 8, 0), ("level", 8, 41), ("sps_id", "ue", 0), ("chroma", "ue", 1),
@@ -1040,7 +1144,7 @@ SPS_FIELDS = [
     ("width", "ue", 119), ("height", "ue", 33), ("frame_mbs_only", 1, 0), ("mbaff", 1, 1), ("direct", 1, 1),
     ("crop", 1, 1), ("left", "ue", 0), ("right", "ue", 0), ("top", "ue", 0), ("bottom", "ue", 2), ("vui", 1, 1),
     ("aspect", 1, 1), ("aspect_idc", 8, 1), ("overscan", 1, 0), ("signal", 1, 1), ("format", 3, 5), ("range", 1, 0),
-    ("color", 1, 1), ("primaries", 8, 1), ("transfer", 8, 1), ("matrix", 8, 1), ("chroma_loc", 1, 0),
+    ("color", 1, 1), ("primaries", 8, 1), ("transfer", 8, 1), ("matrix", 8, 1), ("chroma_loc", 1, 0), ("loc_top", "ue", None), ("loc_bottom", "ue", None),
     ("timing", 1, 1), ("ticks", 32, 1001), ("scale", 32, 60000), ("fixed", 1, 1), ("nal_hrd", 1, 1),
     ("cpb_count", "ue", 0), ("rate_scale", 4, 0), ("size_scale", 4, 0), ("rate", "ue", 468749), ("size", "ue", 312499),
     ("cbr", 1, 0), ("initial", 5, 23), ("removal", 5, 9), ("output", 5, 6), ("offset", 5, 24), ("vcl_hrd", 1, 0),
@@ -1049,26 +1153,49 @@ SPS_FIELDS = [
 ]  # fmt: skip
 
 
+def ue_code(value):
+    code = f"{value + 1:b}"
+    return "0" * (len(code) - 1) + code
+
+
+# 7.3.2.2 の並び。既定は、x264 が 23.976p で書く PPS
+PPS_FIELDS = [
+    ("pps_id", "ue", 0), ("sps_id", "ue", 0), ("cabac", 1, 1), ("bottom", 1, 0), ("groups", "ue", 0),
+    ("l0", "ue", 3), ("l1", "ue", 0), ("weighted", 1, 1), ("bipred", 2, 2), ("qp", "se", -10), ("qs", "se", 0),
+    ("chroma", "se", -2), ("deblocking", 1, 1), ("intra", 1, 0), ("redundant", 1, 0),
+    ("transform", 1, 1), ("scaling", 1, 0), ("lists", "raw", ""), ("second", "se", -2),
+]  # fmt: skip
+
+
 def write_sps(**changes):
-    names = [name for name, _, _ in SPS_FIELDS]
+    return write_nal(0x67, SPS_FIELDS, changes)
+
+
+def write_pps(**changes):
+    return write_nal(0x68, PPS_FIELDS, changes)
+
+
+def write_nal(head, fields, changes):
+    names = [name for name, _, _ in fields]
     assert set(changes) <= set(names)
     bits = ""
-    for name, kind, value in SPS_FIELDS:
+    for name, kind, value in fields:
         value = changes.get(name, value)
         if value is None:
             continue
         if kind == "raw":
             bits += value
         elif kind == "ue":
-            code = f"{value + 1:b}"
-            bits += "0" * (len(code) - 1) + code
+            bits += ue_code(value)
+        elif kind == "se":
+            bits += ue_code(2 * value - 1 if value > 0 else -2 * value)
         else:
             bits += f"{value:0{kind}b}"
     bits += "1"
     bits += "0" * (-len(bits) % 8)
     raw = int(bits, 2).to_bytes(len(bits) // 8, "big")
     # エミュレーション防止バイト（7.4.1）
-    out = bytearray(b"\x67")
+    out = bytearray([head])
     for byte in raw:
         if out[-2:] == b"\0\0" and byte <= 3:
             out.append(3)
@@ -1096,6 +1223,7 @@ NO_CROP = dict(crop=0, left=None, right=None, top=None, bottom=None)
     (dict(aspect=0, aspect_idc=None), dict(aspect=0)),
     (dict(signal=0, format=None, range=None, color=None, primaries=None, transfer=None, matrix=None), dict(color=None)),
     (dict(range=1), dict(full_range=1)),
+    (dict(chroma_loc=1, loc_top=5, loc_bottom=0), {}),
     (dict(primaries=9, transfer=16, matrix=9), dict(color=(9, 16, 9))),
     (dict(rate_scale=1, size_scale=2), dict(hrd=(60_000_000, 20_000_000))),
     (dict(removal=23, output=23), dict(delay_bits=48)),
@@ -1128,17 +1256,85 @@ def test_sps_fields(changes, expected):
     (dict(nal_hrd=0), "HRD が無い"),
     (dict(cpb_count=1), "1 組でない"),
     (dict(low_delay=1), "低遅延"),
+    (dict(constraints=1), "予備"),
+    (dict(sps_id=32), "番号"),
+    (dict(frame_mbs_only=0, direct=0), "8x8"),
+    (dict(format=6), "映像の種類"),
+    (dict(chroma_loc=1, loc_top=6, loc_bottom=0), "色の位置"),
+    (dict(chroma_loc=1, loc_top=0, loc_bottom=6), "色の位置"),
+    (dict(bytes=17), "範囲"),
+    (dict(bits=17), "範囲"),
+    (dict(mv_h=16), "範囲"),
+    (dict(mv_v=16), "範囲"),
+    (dict(reorder=5), "範囲"),
+    (dict(refs=5), "範囲"),
+    (dict(scaling=1, lists="1" + ue_code(257) + "0" * 300), "量子化"),
 ])  # fmt: skip
 def test_bad_sps(changes, words):
-    with pytest.raises(udf.FormatError, match=f"SPS: .*{words}"):
+    with pytest.raises(udf.FormatError, match=f"SPS: .*({words})"):
         stream.parse_sps(write_sps(**changes))
 
 
-def test_truncated_sps():
-    whole = write_sps()
-    for size in range(1, len(whole) - 1):
-        with pytest.raises(udf.FormatError, match="SPS"):
-            stream.parse_sps(whole[:size])
+@pytest.mark.parametrize("name, parse, whole", [
+    ("SPS", stream.parse_sps, write_sps()),
+    ("PPS", lambda data: stream.parse_pps(data, stream.parse_sps(write_sps())), write_pps()),
+])  # fmt: skip
+def test_cut_or_extended_headers(name, parse, whole):
+    """途中で切れたものも、後ろに続きがあるものも読まない。"""
+    parse(whole)
+    for size in range(1, len(whole)):
+        with pytest.raises(udf.FormatError, match=name):
+            parse(whole[:size])
+    for more in (b"\x80", b"\1", b"\0\x80", b"\xff\xff"):
+        with pytest.raises(udf.FormatError, match=f"{name}: .*終わり"):
+            parse(whole + more)
+
+
+def test_pps_same_as_genuine(genuine):
+    """write_pps の並びが、本物の PPS をバイト単位で再現する。"""
+    es = Stream(genuine[0]).body(VIDEO, 0)
+    at = es.index(b"\0\0\1\x68") + 3
+    assert es[at : es.index(b"\0\0\1", at)].rstrip(b"\0") == write_pps(bottom=1, weighted=0)
+
+
+OLD_PPS = dict(transform=None, scaling=None, lists=None, second=None)
+
+
+@pytest.mark.parametrize("changes, expected", [
+    ({}, dict(id=0, bottom_order=0)),
+    (dict(pps_id=255, bottom=1), dict(id=255, bottom_order=1)),
+    (OLD_PPS, {}),
+    (dict(l0=31, l1=31, qp=25, qs=25, chroma=12, second=12), {}),
+    (dict(qp=-26, qs=-26, chroma=-12, second=-12), {}),
+    (dict(scaling=1, lists="0" * 8), {}),
+    (dict(transform=0, scaling=1, lists="0" * 6), {}),
+])  # fmt: skip
+def test_pps_fields(changes, expected):
+    plain = stream.parse_pps(write_pps(), stream.parse_sps(write_sps()))
+    assert stream.parse_pps(write_pps(**changes), stream.parse_sps(write_sps())) == plain._replace(**expected)
+
+
+@pytest.mark.parametrize("changes, words", [
+    (dict(pps_id=256), "番号"),
+    (dict(sps_id=1), "無い SPS"),
+    (dict(groups=1), "スライスグループ"),
+    (dict(l0=32), "範囲"),
+    (dict(l1=32), "範囲"),
+    (dict(bipred=3), "範囲"),
+    (dict(qp=26), "範囲"),
+    (dict(qp=-27), "範囲"),
+    (dict(qs=26), "範囲"),
+    (dict(qs=-27), "範囲"),
+    (dict(chroma=13), "範囲"),
+    (dict(chroma=-13), "範囲"),
+    (dict(second=13), "範囲"),
+    (dict(second=-13), "範囲"),
+    (dict(redundant=1), "予備の絵"),
+    (dict(scaling=1, lists="0" * 6), "終わり|切れて"),
+])  # fmt: skip
+def test_bad_pps(changes, words):
+    with pytest.raises(udf.FormatError, match=f"PPS: .*({words})"):
+        stream.parse_pps(write_pps(**changes), stream.parse_sps(write_sps()))
 
 
 # ---------- 絵の番号 ----------
@@ -1156,13 +1352,8 @@ def picture(kind, frame_num, lsb, *, ref=1, idr_id=0, bottom=None, first=0, fiel
     aud = bytes([0x09, {"I": 0x10, "P": 0x30, "B": 0x50}[kind]])
     out = b"\0\0\0\1" + aud
     if nal == 5:
-        out += b"\0\0\1" + write_sps(poc_lsb=0) + b"\0\0\1\x68" + (b"\xce" if bottom is None else b"\xde") + b"\x80"
+        out += b"\0\0\1" + write_sps(poc_lsb=0) + b"\0\0\1" + write_pps(bottom=int(bottom is not None))
     return out + b"\0\0\1" + bytes([ref << 5 | nal]) + data
-
-
-def ue_code(value):
-    code = f"{value + 1:b}"
-    return "0" * (len(code) - 1) + code
 
 
 def orders(*pictures):

@@ -27,6 +27,11 @@ PCR_TOLERANCE = 13
 # 7000 + 2880 = 9880 目盛り（109.8 ミリ秒）まで延びうる。後ろに絵がほとんど無いこの 1 回に限って認める。
 # 最後の PCR から終わりまでは H.222.0 に決まりが無いが、時計の無いまま続くデータを通さないよう、同じ値で抑える
 MAX_LAST_PCR_GAP = (7000 + 2880) * 300
+# PAT か PMT の無い時間の上限（150 ミリ秒）。H.222.0 に間隔の決まりは無い。tsMuxeR は PCR を書くときに、その
+# 数パケット手前に 2 つの表を書くので、間隔も PCR と同じ 109.8 ミリ秒までに、パケットの間の数ミリ秒を足した長さに
+# 収まる（実測の最長は 108.5、最後の表から終わりまでが 106.5）。1 回抜けると、短くても 2 フレーム × 2 の 166 ミリ秒に
+# なるので、間の値にすれば、正しいものを落とさずに 1 回の抜けも見つかる
+MAX_PSI_GAP = 150 * 27_000
 # 復号より早く届きすぎると受信側のバッファがあふれる。音声は 1 秒まで（H.222.0 2.4.2.6）。映像も 1 秒にする
 # （48Mbps で 1 秒なら 48Mbit で、レベル 4.1 の CPB の上限 75Mbit に収まる）
 MAX_EARLY = 27_000_000
@@ -207,6 +212,10 @@ def check_multiplex(scan, clip, report):
         scan.pcr_gap <= MAX_PCR_GAP and max(scan.pcr_last_gap, scan.pcr_tail) <= MAX_LAST_PCR_GAP,
         f"PCR の間隔が {MAX_PCR_GAP / 27_000:.1f} ミリ秒以下で（最後だけ {MAX_LAST_PCR_GAP / 27_000:.1f}）、終わりまで続く"
         f"（最長 {scan.pcr_gap / 27_000:.1f}、最後 {scan.pcr_last_gap / 27_000:.1f}、その後ろ {scan.pcr_tail / 27_000:.1f}）",
+    )
+    report(
+        scan.psi_gap <= MAX_PSI_GAP,
+        f"PAT と PMT が {MAX_PSI_GAP / 27_000:.0f} ミリ秒以内の間隔で、終わりまで続く（最長 {scan.psi_gap / 27_000:.1f}）",
     )
     margin = min(au.dts * 300 - au.last_arrival for au in scan.aus)
     early = max(au.dts * 300 - au.first_arrival for au in scan.aus)
