@@ -42,6 +42,15 @@ def fps(path):
     return field("time_scale") // 2, field("num_units_in_tick")
 
 
+def hrd(path):
+    """SPS に書かれた最大レートとバッファ（ビット）。"""
+    field = sps(path)
+    return (
+        (field("bit_rate_value_minus1[0]") + 1) << (6 + field("bit_rate_scale")),
+        (field("cpb_size_value_minus1[0]") + 1) << (4 + field("cpb_size_scale")),
+    )
+
+
 def frame_count(path):
     return int(video_info(path)["nb_read_frames"])
 
@@ -176,9 +185,7 @@ def test_30p(iso_30p):
     assert field("frame_mbs_only_flag") == 0
     assert field("nal_hrd_parameters_present_flag") == 1
     assert field("cbr_flag[0]") == 0
-    # bit_rate / cpb_size は 30Mbps / 30Mbit を超えない
-    assert (field("bit_rate_value_minus1[0]") + 1) << (6 + field("bit_rate_scale")) <= 30_000_000
-    assert (field("cpb_size_value_minus1[0]") + 1) << (4 + field("cpb_size_scale")) <= 30_000_000
+    assert hrd(v) == (30_000_000, 5_000_000)
     assert {n for _, n in slice_types(v)} == {4}
 
 
@@ -674,6 +681,46 @@ def test_check_failure(clip, run_make, tmp_path):
     assert r.returncode == 1
     assert out.read_text() == "前の ISO"
     assert leftovers(tmp_path) == ["o.failed.iso", "o.iso"]
+
+
+@pytest.mark.parametrize(
+    "codes, checks, ok, buffer",
+    [
+        ((3, 0), 2, True, 1_500_000),
+        ((3, 3), 2, False, 1_500_000),
+        ((3, 1), 2, False, 1_500_000),
+        ((1, 0), 1, False, 5_000_000),
+    ],
+)
+def test_retry_when_rate_is_too_high(clip, run_make, tmp_path, codes, checks, ok, buffer):
+    """転送レートだけで落ちたとき（終了コード 3）に限り、バッファを小さくして 1 回だけ作り直す。"""
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    fake = tmp_path / "fake.py"
+    fake.write_text(
+        "import pathlib, sys\n"
+        f"calls = pathlib.Path({str(calls)!r})\n"
+        "n = len(list(calls.iterdir()))\n"
+        "(calls / str(n)).touch()\n"
+        f"sys.exit({codes}[n])\n"
+    )
+    folder = tmp_path / "out"
+    folder.mkdir()
+    out = folder / "o.iso"
+    out.write_text("前の ISO")
+    r = run_make(clip("a.mov", dur=1), "-o", out, "--keep", env={"BD_CHECK_ISO": str(fake)})
+    assert len(leftovers(calls)) == checks
+    assert ("絵が細かく" in r.stderr) == (checks == 2)
+    assert hrd(work_of(out) / "v.264") == (30_000_000, buffer)
+    if ok:
+        assert r.returncode == 0, r.stderr
+        assert out.stat().st_size > 1_000_000
+        assert leftovers(folder) == ["o.iso", "o.work"]
+    else:
+        assert r.returncode == 1
+        assert "検査に落ちました" in r.stderr
+        assert out.read_text() == "前の ISO"
+        assert leftovers(folder) == ["o.failed.iso", "o.iso", "o.work"]
 
 
 def test_too_big(clip, run_make, tmp_path):

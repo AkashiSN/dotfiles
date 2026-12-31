@@ -12,7 +12,8 @@
 #          最後に検査を通す。落ちた ISO は <出力名>.failed.iso になり、前からある <出力名>.iso は変わらない。
 #
 # 映像:
-#   - H.264 High@4.1、CRF 16、最大 30Mbps。縦横比が合わない分は黒帯を入れる。
+#   - H.264 High@4.1、CRF 16、最大 30Mbps、バッファ 5Mbit。縦横比が合わない分は黒帯を入れる。
+#     絵が細かくて BD の転送レートの上限を超えたときは、バッファを 1.5Mbit にして 1 回だけ作り直す。作り直すことを表示する。
 #   - ディスク上の形式は 3 つ。動画どうしで違うときは止まる。
 #       24p  23.976p のまま。24p ちょうどは 0.1% 遅くする
 #       30p  29.97p を 59.94i の形で格納する（2 つのフィールドは同じ時刻なので画質は落ちない）。
@@ -281,7 +282,7 @@ cmd_make() {
 
 	# 形式ごとの違い。1 フレームは 1001/fps 秒
 	local format="${formats[0]}" fps meta_fps x264 flags=()
-	x264="bluray-compat=1:vbv-maxrate=30000:vbv-bufsize=30000:open-gop=1:slices=4:nal-hrd=vbr:aud=1:force-cfr=1:bframes=3:ref=4:min-keyint=1"
+	x264="bluray-compat=1:vbv-maxrate=30000:open-gop=1:slices=4:nal-hrd=vbr:aud=1:force-cfr=1:bframes=3:ref=4:min-keyint=1"
 	case "$format" in
 	24p)
 		fps=24000 meta_fps=23.976
@@ -357,50 +358,60 @@ cmd_make() {
 	mkdir -p "$WORK"
 	((keep)) || trap clean_work EXIT
 
-	# -xerror で、壊れたデータを読んだら止める（既定では、乱れた絵や抜けた音のまま続ける）
-	if ! ffmpeg -nostdin -hide_banner -nostats -loglevel error -xerror -y "${inputs[@]}" -filter_complex "$graph" \
-		-map '[v]' -c:v libx264 -preset "${BD_X264_PRESET:-slow}" -crf 16 -profile:v high -level 4.1 \
-		-r "$fps/1001" -forced-idr 1 -force_key_frames "expr:$keys" -x264-params "$x264" ${flags[@]+"${flags[@]}"} \
-		-color_primaries bt709 -color_trc bt709 -colorspace bt709 -f h264 "file:$WORK/v.264" \
-		-map '[a]' -c:a ac3 -b:a 448k -ar 48000 -ac 2 -f ac3 "file:$WORK/a.ac3" 2>&1 | tee "$WORK/ffmpeg.log" >&2 ||
-		grep -q "$CUT_SHORT" "$WORK/ffmpeg.log"; then
-		echo "変換を止めました。壊れた動画が無いか調べます" >&2
-		for ((i = 0; i < n; i++)); do
-			damaged "${srcs[i]}" "${codecs[i]}" || continue
-			echo "bd-video: ${srcs[i]}: 動画が壊れています（ffmpeg の表示は上のとおり）。コピーし直すか、書き出し直してください" >&2
-			bad=1
-		done
-		((bad == 0)) || die "壊れた動画があるので止めます"
-		die "変換に失敗しました（原因は上の ffmpeg の表示）"
-	fi
+	# tsMuxeR は、およそ 0.1 秒（PCR の間隔）ごとの絵をその 0.1 秒のうちに送り、転送レートを抑えない。
+	# x264 のバッファ（vbv-bufsize）が大きいと、細かい絵が続くところで BD の上限 48Mbps を超える。
+	# 5Mbit でたいていは収まる。それでも超えたら、計算の上では必ず収まる 1.5Mbit で作り直す
+	# （0.1 秒に最大 1.5 + 30 × 0.1 = 4.5Mbit。パケットのヘッダーと音声を足しても 4.8Mbit に届かない）
+	local bufsize encoded bytes code
+	for bufsize in 5000 1500; do
+		# -xerror で、壊れたデータを読んだら止める（既定では、乱れた絵や抜けた音のまま続ける）
+		if ! ffmpeg -nostdin -hide_banner -nostats -loglevel error -xerror -y "${inputs[@]}" -filter_complex "$graph" \
+			-map '[v]' -c:v libx264 -preset "${BD_X264_PRESET:-slow}" -crf 16 -profile:v high -level 4.1 \
+			-r "$fps/1001" -forced-idr 1 -force_key_frames "expr:$keys" -x264-params "$x264:vbv-bufsize=$bufsize" ${flags[@]+"${flags[@]}"} \
+			-color_primaries bt709 -color_trc bt709 -colorspace bt709 -f h264 "file:$WORK/v.264" \
+			-map '[a]' -c:a ac3 -b:a 448k -ar 48000 -ac 2 -f ac3 "file:$WORK/a.ac3" 2>&1 | tee "$WORK/ffmpeg.log" >&2 ||
+			grep -q "$CUT_SHORT" "$WORK/ffmpeg.log"; then
+			echo "変換を止めました。壊れた動画が無いか調べます" >&2
+			for ((i = 0; i < n; i++)); do
+				damaged "${srcs[i]}" "${codecs[i]}" || continue
+				echo "bd-video: ${srcs[i]}: 動画が壊れています（ffmpeg の表示は上のとおり）。コピーし直すか、書き出し直してください" >&2
+				bad=1
+			done
+			((bad == 0)) || die "壊れた動画があるので止めます"
+			die "変換に失敗しました（原因は上の ffmpeg の表示）"
+		fi
 
-	# チャプターはフレーム数から決めているので、コマの過不足があれば位置がずれる
-	local encoded
-	encoded=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets \
-		-of csv=p=0 "file:$WORK/v.264")
-	[[ "$encoded" == "$total" ]] ||
-		die "変換後のフレーム数が合いません（予定 ${total}、実際 ${encoded}）。壊れた動画が混ざっていないか確かめてください"
+		# チャプターはフレーム数から決めているので、コマの過不足があれば位置がずれる
+		encoded=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets \
+			-of csv=p=0 "file:$WORK/v.264")
+		[[ "$encoded" == "$total" ]] ||
+			die "変換後のフレーム数が合いません（予定 ${total}、実際 ${encoded}）。壊れた動画が混ざっていないか確かめてください"
 
-	# --no-pcr-on-video-pid は、時刻の基準（PCR）を BD の決まりの PID 0x1001 に置く。付けないと映像の PID に載り、
-	# tsMuxeR が clpi に書く 0x1001 と食い違う。
-	# --new-audio-pes は、AC-3 のパケットを stream_id 0xFD・拡張 0x71 にする。0xBD だと、BD ビデオとして再生したときに
-	# 音の出ないプレーヤーがある。--blu-ray だけでは、どちらも有効にならない
-	cat >"$WORK/bd.meta" <<META
+		# --no-pcr-on-video-pid は、時刻の基準（PCR）を BD の決まりの PID 0x1001 に置く。付けないと映像の PID に載り、
+		# tsMuxeR が clpi に書く 0x1001 と食い違う。
+		# --new-audio-pes は、AC-3 のパケットを stream_id 0xFD・拡張 0x71 にする。0xBD だと、BD ビデオとして再生したときに
+		# 音の出ないプレーヤーがある。--blu-ray だけでは、どちらも有効にならない
+		cat >"$WORK/bd.meta" <<META
 MUXOPT --no-pcr-on-video-pid --new-audio-pes --blu-ray --custom-chapters=$chapters --label=$label
 V_MPEG4/ISO/AVC, "v.264", fps=$meta_fps
 A_AC3, "a.ac3"
 META
-	(cd "$WORK" && "$TSMUXER" bd.meta bd.iso >tsmuxer.log 2>&1) && [[ -s "$WORK/bd.iso" ]] || {
-		tail -n 20 "$WORK/tsmuxer.log" >&2
-		die "tsMuxeR で ISO を作れませんでした"
-	}
+		(cd "$WORK" && "$TSMUXER" bd.meta bd.iso >tsmuxer.log 2>&1) && [[ -s "$WORK/bd.iso" ]] || {
+			tail -n 20 "$WORK/tsmuxer.log" >&2
+			die "tsMuxeR で ISO を作れませんでした"
+		}
 
-	local bytes
-	bytes=$(wc -c <"$WORK/bd.iso" | tr -d ' ')
-	((bytes <= MAX_BYTES)) ||
-		die "1 層の BD-R に収まりません（ISO は $bytes バイト、上限は $MAX_BYTES バイト）。動画を減らすか、ディスクを分けてください"
+		bytes=$(wc -c <"$WORK/bd.iso" | tr -d ' ')
+		((bytes <= MAX_BYTES)) ||
+			die "1 層の BD-R に収まりません（ISO は $bytes バイト、上限は $MAX_BYTES バイト）。動画を減らすか、ディスクを分けてください"
 
-	if ! python3 -I "$CHECK_ISO" "$WORK/bd.iso" --chapters "$n"; then
+		code=0
+		python3 -I "$CHECK_ISO" "$WORK/bd.iso" --chapters "$n" || code=$?
+		# 3 は、転送レートだけで落ちたとき
+		((code == 3 && bufsize == 5000)) || break
+		echo "絵が細かく、BD の転送レートの上限を超えました。バッファを小さくして作り直します（画質が少し落ちることがあります）" >&2
+	done
+	if ((code != 0)); then
 		mv -f "$WORK/bd.iso" "${out%.iso}.failed.iso"
 		die "検査に落ちました。この ISO は焼かないでください（${out%.iso}.failed.iso）"
 	fi
