@@ -15,6 +15,7 @@ uv pip compile --universal --generate-hashes --python-version=3.13 --exclude-new
 
 - `--python-version` は `dot_config/uv/dot_python-version` と揃える
 - `--universal` は mac と Linux の両方で同じ lockfile を使うため（環境マーカー付きの依存も落とさない）
+- `--exclude-newer` の日数は `.github/renovate.json` の pip-compile の `minimumReleaseAge` と揃える
 - オプションは `--<名前>=<値>` の形にする（Renovate の pip-compile manager が空白区切りの値を読めない）
 
 作り直したら、lockfile の版がパッケージの依存条件を満たすか確かめる（PR では `.github/workflows/check-uv-lock.yaml` が同じものを流す）。メタデータを読むだけで、何もインストールしない。

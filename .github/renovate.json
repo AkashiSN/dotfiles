@@ -74,6 +74,11 @@
       "rangeStrategy": "pin"
     },
     {
+      "description": "bootstrap/uv の版は公開から 3 日経ったものだけを選ぶ。lockfile のヘッダの --exclude-newer=P3D と揃える（uv が使えない新しい版を選ぶと lockfile を作り直せない）",
+      "matchManagers": ["pip-compile"],
+      "minimumReleaseAge": "3 days"
+    },
+    {
       "description": "minor / patch は種別（aqua / npm / フォント / GitHub Actions）を問わず 1 本の PR にまとめる。新しい PR を作るのは月曜 0〜8 時台だけ（既存 PR の rebase は毎回の実行で行う）",
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "deps",
