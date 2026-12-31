@@ -113,8 +113,11 @@ def read_object_ref(r, name):
     # 上から 種類 2 ビット（1 = HDMV）、タイトルなら選択の制限 2 ビット、予備
     kind = r.uint(4)
     need(kind == 1 << 30, f"{name}: 制限の無い HDMV の項目でない（0x{kind:08X}）")
-    playback = r.uint(2) >> 14
+    # 上から 再生の種類 2 ビット、予備
+    value = r.uint(2)
+    playback = value >> 14
     need(playback in (0, 1), f"{name}: 再生の種類 {playback} を読めない")
+    need(value & 0x3FFF == 0, f"{name}: 予備の領域が 0 でない")
     ref = r.uint(2)
     r.reserved(4)
     return ref
@@ -217,21 +220,24 @@ def check_user_operations(r):
 
 
 def read_stn(r):
-    """再生するストリームの一覧（STN_table）を読む。"""
+    """再生するストリームの一覧（STN_table）を読む。映像 1 本、音声 1 本の順に並ぶ。"""
     r.reserved(2)
     videos, audios = r.uint(1), r.uint(1)
     need(not any(r.take(6)), f"{r.name}: 映像と音声のほか（字幕・メニュー・副音声など）がある")
+    need((videos, audios) == (1, 1), f"{r.name}: 映像と音声が 1 本ずつでない（映像 {videos} 本、音声 {audios} 本）")
     r.reserved(4)
     streams = []
-    for _ in range(videos + audios):
+    for name, coding in (("映像", CODING_H264), ("音声", CODING_AC3)):
         entry = r.block(1, "ストリーム")
         kind = entry.uint(1)
         need(kind == 1, f"{entry.name}: 置き場所の種類 {kind} を読めない")
         pid = entry.uint(2)
         entry.end()
         attr = r.block(1, "ストリーム")
-        streams.append(read_attr(attr, pid))
+        stream = read_attr(attr, pid)
+        need(stream.coding == coding, f"{r.name}: {name}の形式が 0x{coding:02X} でない（0x{stream.coding:02X}）")
         attr.end()
+        streams.append(stream)
     r.end()
     return streams
 
@@ -256,7 +262,7 @@ def read_play_item(r):
 
 def read_mark(r, n):
     name = f"チャプター {n}"
-    r.take(1)
+    need(r.uint(1) == 0, f"{name}: 予備の領域が 0 でない")
     mark = Mark(r.uint(1), r.uint(2), r.uint(4))
     need(mark.type == MARK_ENTRY, f"{name}: 種類 {mark.type} が頭出し（1）でない")
     need(r.uint(2) == 0xFFFF, f"{name}: 特定のストリームに付いている")
@@ -342,14 +348,19 @@ def read_ep_map(r, streams):
 
     粗い表に PTS の上位 14 ビットとパケット番号の全部、細かい表に PTS の 9〜19 ビット目とパケット番号の
     下位 17 ビットがある。粗い表の 1 行は、細かい表の何行目から有効かを持つ。
+
+    細かい表の 28〜30 ビット目（I_end_position_offset）は、I ピクチャーの終わりのおおよその位置を示す手がかりで、
+    頭出しの位置には関わらないので見ない。
     """
-    kind = r.uint(2) & 15
+    kind = r.uint(2)
+    need(kind >> 4 == 0, f"{r.name}: 予備の領域が 0 でない")
     base = r.pos
     r.reserved(1)
     need((kind, r.uint(1)) == (1, 1), f"{r.name}: 1 本のストリームの EP_map でない")
     pid = r.uint(2)
     counts = r.uint(6)
     stream_type, coarse_count, fine_count = counts >> 34 & 15, counts >> 18 & 0xFFFF, counts & 0x3FFFF
+    need(counts >> 38 == 0, "EP_map: 予備の領域が 0 でない")
     videos = [s.pid for s in streams if s.coding == CODING_H264]
     need(stream_type == EP_STREAM_VIDEO and pid in videos, "EP_map: 映像のストリームの表でない")
     start = base + r.uint(4)
@@ -363,6 +374,8 @@ def read_ep_map(r, streams):
     table.take(fine_start - table.pos)
     fine = [table.uint(4) for _ in range(fine_count)]
     table.end()
+
+    need(not any(value >> 31 for value in fine), "EP_map: アングルの切り替え点がある")
 
     refs = [head >> 14 for head, _ in coarse]
     need(

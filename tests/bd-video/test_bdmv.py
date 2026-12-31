@@ -181,6 +181,8 @@ def test_no_first_play(iso_30p, damage, check):
         (INDEX, 0x6A, "0000", ["index.bdmv", "続き"]),
         (INDEX, FIRST_PLAY, "80", ["First Playback", "HDMV"]),
         (INDEX, FIRST_PLAY + 4, "80", ["First Playback", "再生の種類"]),
+        (INDEX, FIRST_PLAY + 4, "4001", ["First Playback", "予備"]),
+        (INDEX, TITLE_1 + 4, "2000", ["Title 1", "予備"]),
         (INDEX, FIRST_PLAY + 6, "0003", ["First Playback", "MovieObject 3"]),
         (INDEX, TOP_MENU + 6, "ffff", ["タイトル 0"]),
         (INDEX, TITLE_1 + 6, "ffff", ["Title 1", "MovieObject 65535"]),
@@ -307,15 +309,21 @@ def test_missing_clip(iso_30p, damage, check):
         # ストリームの一覧
         (STN + 2, "01", ["STN", "予備"]),
         (STN + 12, "01", ["STN", "予備"]),
-        (STN + 4, "0100", ["STN", "続き"]),
-        (STN + 4, "0102", ["切れて"]),
+        (STN + 4, "0100", ["STN", "映像 1 本、音声 0 本"]),
+        (STN + 4, "0102", ["STN", "映像 1 本、音声 2 本"]),
+        (STN + 4, "0002", ["STN", "映像 0 本、音声 2 本"]),
+        (STN + 4, "0200", ["STN", "映像 2 本、音声 0 本"]),
+        (STN + 27, "81", ["STN", "映像", "0x81"]),
+        (STN + 43, "1b", ["STN", "音声", "0x1B"]),
         (STN + 6, "01", ["映像と音声のほか"]),
+        (STN + 42, "028131000001", ["STN", "続き"]),
         (STN + 17, "02", ["種類 2"]),
         (STN + 27, "24", ["形式 0x24"]),
         # PlayListMark
         (MARKS, "0000001f", ["外"]),
         (MARKS + 4, "0001", ["PlayListMark", "続き"]),
         (MARKS + 4, "0003", ["PlayListMark", "切れて"]),
+        (mark(1), "01", ["チャプター 2", "予備"]),
         (mark(1) + 1, "02", ["チャプター 2", "種類 2"]),
         (mark(1) + 2, "0001", ["チャプター 2", "PlayItem 1"]),
         (mark(1) + 4, "019bfcc0", ["時刻の順"]),
@@ -369,9 +377,12 @@ def test_bad_playlist(iso_30p, damage, check, offset, data, words):
         # CPI
         (CPI, "00000000", ["CPI", "切れて"]),
         (CPI + 5, "02", ["CPI", "EP_map"]),
+        (CPI + 4, "0011", ["CPI", "予備"]),
         (CPI + 7, "02", ["CPI", "EP_map"]),
         (CPI + 8, "1100", ["EP_map", "映像"]),
         (CPI + 11, "0c", ["EP_map", "映像"]),
+        (CPI + 10, "80", ["EP_map", "予備"]),
+        (CPI + 11, "44", ["EP_map", "予備"]),
         (CPI + 16, "00000005", ["EP_map", "番地"]),
         (CPI + 16, "00007000", ["EP_map", "切れて"]),
         (CPI + 20, "00000004", ["EP_map", "番地"]),
@@ -387,6 +398,21 @@ def test_bad_playlist(iso_30p, damage, check, offset, data, words):
 def test_bad_clip_info(iso_30p, damage, check, offset, data, words):
     r = check(damage(iso_30p, CLPI, offset, bytes.fromhex(data)))
     assert_ng(r, CLPI, *words)
+    assert len(ng_lines(r)) == 1
+
+
+def test_angle_change(iso_30p, damage, check):
+    at = EP_FINE + 4 * 2
+    first = read(iso_30p, CLPI)[at]
+    r = check(damage(iso_30p, CLPI, at, bytes([first | 0x80])))
+    assert_ng(r, CLPI, "EP_map", "アングル")
+    assert len(ng_lines(r)) == 1
+
+
+def test_swapped_streams(iso_30p, damage, check):
+    """本数は合っているが、映像と音声の形式が入れ替わっている。"""
+    r = check(damage(damage(iso_30p, MPLS, STN + 27, b"\x81"), MPLS, STN + 43, b"\x1b"))
+    assert_ng(r, MPLS, "STN", "映像", "0x81")
     assert len(ng_lines(r)) == 1
 
 
