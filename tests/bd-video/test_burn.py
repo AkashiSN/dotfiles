@@ -5,6 +5,7 @@
   - 本物の drutil / hdiutil / diskutil の実行を sandbox-exec で禁じる（PATH の差し替えが壊れても届かない）
 """
 
+import hashlib
 import os
 import platform
 import re
@@ -89,8 +90,9 @@ FAKES = {
     "hdiutil": """
         case "$1" in
         burn)
-            [[ ! -e "$FAKE/burn-fails" ]] || exit 1
-            cat "$FAKE/status-after" >"$FAKE/status" ;;
+            cat "$FAKE/status-after" >"$FAKE/status"
+            [[ ! -e "$FAKE/burn-fails" ]] ;;
+        info) [[ ! -e "$FAKE/info-fails" ]] && cat "$FAKE/images" ;;
         attach) printf '/dev/disk986          \\t                               \\t%s\\n' "$FAKE/iso-mount" ;;
         detach) ;;
         *) exit 99 ;;
@@ -128,6 +130,7 @@ class Burner:
         self.put("status", status())
         self.put("status-after", WRITTEN)
         self.put("log", "")
+        self.put("images", "framework       : 710.60.3\ndriver          : 710.60.3\n")
         for side in ("iso-mount", "disc-mount"):
             for name in ("BDMV/index.bdmv", "BDMV/STREAM/00000.m2ts"):
                 path = self.dir / side / name
@@ -413,9 +416,98 @@ def test_bdre_with_y(burner):
     assert len(burner.calls("hdiutil burn")) == 1
 
 
-def test_failed_burn(burner):
+# ---------- 焼く直前にもう一度ディスクを見る ----------
+@pytest.mark.parametrize(
+    "text, words",
+    [
+        (WRITTEN, ["書き込み済み"]),
+        (NO_DISC, ["ディスクが入っていません"]),
+        (status("DVD-R"), ["DVD-R"]),
+        (status("BD-RE"), ["BD-R から BD-RE に"]),
+        (status(blocks=514), ["収まりません"]),
+        ("", ["読み取れません"]),
+    ],
+    ids=["written", "none", "dvd-r", "bd-re", "small", "unknown"],
+)
+def test_disc_swapped_during_the_second_hash(burner, text, words):
+    burner.put("swap", text)
+    (burner.bin / "shasum").unlink()
+    burner.tool(
+        "shasum",
+        LOG + '[[ $(grep -c ^shasum "$FAKE/log") != 2 ]] || cat "$FAKE/swap" >"$FAKE/status"\n'
+        'exec /usr/bin/shasum "$@"',
+    )
+    r = burner.burn(answer="y\n")
+    assert len(burner.calls("shasum")) == 2
+    refused(burner, r, *words)
+
+
+def test_nothing_but_the_disc_check_runs_right_before_the_burn(burner):
+    (burner.bin / "shasum").unlink()
+    burner.tool("shasum", LOG + 'exec /usr/bin/shasum "$@"')
+    assert burner.burn().returncode == 0
+    log = [line.split()[0:2] for line in burner.calls()]
+    at = log.index(["hdiutil", "burn"])
+    assert log[at - 3 : at] == [["shasum", "-a"], ["drutil", "list"], ["drutil", "status"]]
+
+
+# ---------- hdiutil burn の失敗 ----------
+@pytest.fixture
+def failing(burner):
     burner.put("burn-fails", "")
-    burned_but_failed(burner, burner.burn(), "書き込みに失敗")
+    return burner
+
+
+DO_NOT_USE = "このディスクは使わないでください"
+
+
+def test_failed_burn_with_the_disc_still_blank(failing):
+    failing.put("status-after", status())
+    r = failing.burn()
+    burned_but_failed(failing, r, "何も書かれていないようです", "bd-video status")
+    assert DO_NOT_USE not in r.stderr
+    assert not failing.calls("dd")
+
+
+def test_failed_burn_with_matching_contents(failing):
+    r = failing.burn()
+    burned_but_failed(failing, r, "書き込みか照合に失敗", "ISO と一致しています", "成功とはみなしません")
+
+
+def test_failed_burn_with_different_contents(failing):
+    failing.put("disc", b"x" + failing.data[1:])
+    r = failing.burn()
+    burned_but_failed(failing, r, "書き込みか照合に失敗", "一致しません", DO_NOT_USE)
+
+
+def test_failed_burn_that_cannot_be_compared(failing):
+    failing.put("dd-errors", "Input/output error\n")
+    failing.put("dd-always", "")
+    r = failing.burn()
+    burned_but_failed(failing, r, "書き込みか照合に失敗", "突き合わせは未実施", "Input/output error")
+
+
+@pytest.mark.parametrize("after", [NO_DISC, BUSY, "", "drutil: 知らない表示"], ids=["none", "busy", "empty", "other"])
+def test_failed_burn_with_unreadable_state(failing, after):
+    failing.put("status-after", after)
+    r = failing.burn()
+    burned_but_failed(failing, r, "ディスクの状態を読み取れません", after.rstrip("\n"))
+    assert "一致" not in r.stderr.replace("一致を確かめる", "")
+    assert failing.calls("sleep") == ["sleep 1"] * 60
+
+
+def test_failed_burn_with_a_state_not_understood_but_a_device(failing):
+    text = without("Writability")
+    failing.put("status-after", text)
+    r = failing.burn()
+    burned_but_failed(failing, r, "ディスクの状態を読み取れません", text.rstrip("\n"), "ISO と一致しています")
+
+
+def test_failed_burn_waits_until_the_state_is_known(failing):
+    failing.put("status-after", BUSY)
+    failing.tool("sleep", LOG + f"cat <<'END' >\"$FAKE/status\"\n{status()}\nEND")
+    burned_but_failed(failing, failing.burn(), "何も書かれていないようです")
+    assert len(failing.calls("sleep")) == 1
 
 
 # ---------- ISO が途中で変わる ----------
@@ -487,6 +579,51 @@ def test_disc_never_becomes_readable(burner):
     assert not burner.calls("hdiutil attach")
 
 
+def manual_command(result):
+    """表示された、手で突き合わせるコマンド。"""
+    (line,) = [x.strip() for x in result.stderr.splitlines() if x.strip().startswith("sudo ")]
+    return line
+
+
+@pytest.mark.parametrize("extra", [3 * BLOCK, 0, BLOCK - (1 << 20)], ids=["both", "whole-mib", "small"])
+def test_manual_comparison_is_shown(burner, extra):
+    data = os.urandom((1 << 20) + extra)
+    burner.iso.write_bytes(data)
+    burner.put("disc", data + os.urandom(5 * BLOCK))
+    burner.put("dd-errors", "Input/output error\n")
+    burner.put("dd-always", "")
+    r = burner.burn()
+    digest = hashlib.sha256(data).hexdigest()
+    burned_but_failed(burner, r, "突き合わせは未実施", digest, "bd-video status")
+
+    # 表示されたものを、そのまま偽物で動かす
+    command = manual_command(r)
+    assert "of=" not in command
+    burner.put("dd-errors", "")
+    burner.tool("sudo", 'exec "$@"')
+    burner.tool("sh", 'exec /bin/sh "$@"')
+    out = subprocess.run(
+        ["/usr/bin/sandbox-exec", "-p", SANDBOX, "/bin/bash", "-c", command],
+        env={"PATH": str(burner.bin), "FAKE": str(burner.dir)}, capture_output=True, text=True,
+    )  # fmt: skip
+    assert out.stdout.split()[0] == digest, out.stderr
+
+
+def test_manual_comparison_without_a_device_name(burner):
+    burner.put("status-after", NO_DISC)
+    r = burner.burn()
+    burned_but_failed(burner, r, hashlib.sha256(burner.data).hexdigest())
+    assert "if=/dev/rdiskN " in manual_command(r)
+    assert DISK not in manual_command(r)
+
+
+def test_manual_comparison_is_not_shown_after_a_match_or_a_mismatch(burner):
+    assert "sudo" not in burner.burn().stderr
+    burner.put("status", status())
+    burner.put("disc", b"x" + burner.data[1:])
+    assert "sudo" not in burner.burn().stderr
+
+
 # ---------- デバイスを直接読めないとき ----------
 @pytest.fixture(params=["Permission denied", "Operation not permitted"])
 def unreadable(burner, request):
@@ -528,6 +665,28 @@ def test_iso_without_files_is_not_a_match(unreadable):
         shutil.rmtree(unreadable.dir / side / "BDMV")
         (unreadable.dir / side / "BDMV").mkdir()
     burned_but_failed(unreadable, unreadable.burn())
+
+
+def test_iso_mounted_by_the_owner_stays_mounted(unreadable):
+    unreadable.put("images", "image-path      : /x.iso\n/dev/disk986\t\t/Volumes/X\n")
+    r = unreadable.burn()
+    assert r.returncode == 0, r.stderr
+    assert not unreadable.calls("hdiutil detach")
+    assert "マウントしたまま" in r.stderr
+
+
+def test_other_images_do_not_matter(unreadable):
+    unreadable.put("images", "/dev/disk98\t\t/Volumes/X\n/dev/disk9861\t\t/Volumes/Y\n")
+    assert unreadable.burn().returncode == 0
+    assert unreadable.calls("hdiutil detach") == ["hdiutil detach -quiet /dev/disk986"]
+
+
+def test_iso_stays_mounted_when_the_owner_is_unknown(unreadable):
+    unreadable.put("info-fails", "")
+    r = unreadable.burn()
+    assert r.returncode == 0, r.stderr
+    assert not unreadable.calls("hdiutil detach")
+    assert "マウントしたまま" in r.stderr
 
 
 def test_disc_is_never_mounted(unreadable):

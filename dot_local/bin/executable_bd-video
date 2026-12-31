@@ -514,7 +514,7 @@ read_disc() {
 
 # 入っているディスクに size バイトの ISO を焼けるか確かめる。焼けなければ理由を出して止まる
 need_blank_disc() {
-	local size="$1" drives reply=""
+	local size="$1" drives
 	drives=$(drutil list | awk '/^ *[0-9]+ /{ n++ } END { print n + 0 }') || drives=0
 	((drives > 0)) || die "BD ドライブが見つかりません（直挿しで認識しないときは USB ハブ経由で繋ぐ）"
 	((drives == 1)) || die "ドライブが $drives 台つながっています。取り違えないよう、使う 1 台だけにしてください"
@@ -535,13 +535,6 @@ need_blank_disc() {
 		die "ディスクに収まりません（ISO は $size バイト、空きは $((D_FREE * 2048)) バイト）"
 	((D_FREE * 2048 <= MAX_BYTES)) ||
 		die "1 層（25GB）のディスクではありません（空きは $((D_FREE * 2048)) バイト）。1 層の BD-R を入れてください"
-
-	if [[ "$D_TYPE" == BD-RE ]]; then
-		echo "入っているのは BD-RE です。試し焼きには使えますが、配布用ではありません（再生できない機器があります）" >&2
-		printf '続けて焼きますか？ [y/N] ' >&2
-		read -r reply || reply=""
-		[[ "$reply" == y ]] || die "焼かずに終わります"
-	fi
 }
 
 # デバイスの先頭から size バイトを出す。/dev/rdiskN は 2048 バイトの倍数でしか読めないので、
@@ -553,6 +546,21 @@ read_device() {
 	((rest == 0)) || dd if="$dev" bs=2048 skip=$((full * 512)) count="$rest" status=none
 }
 
+# 焼いたディスクを手で突き合わせる方法を出す。read_device と同じ範囲を読む
+show_manual_compare() {
+	local size="$1" sum="$2" dev="/dev/rdisk${3#disk}" mib=1048576 reads=""
+	local full=$((size / mib)) rest=$((size % mib / 2048))
+	((full == 0)) || reads="dd if=$dev bs=$mib count=$full"
+	((rest == 0)) || reads+="${reads:+; }dd if=$dev bs=2048 skip=$((full * 512)) count=$rest"
+	cat >&2 <<EOF
+焼き直さなくても、次のコマンドでディスクを読み直して確かめられます（読むだけで、書き込みません）。
+  sudo sh -c '$reads' | shasum -a 256
+表示がこの値（ISO の SHA-256）と同じなら、ディスクの中身は ISO と同じです。
+  ${sum%% *}
+rdisk の番号は、ディスクを入れ直すと変わります。先に bd-video status の Name: /dev/diskN で確かめてください。
+EOF
+}
+
 ISO_DEV=""
 detach_iso() {
 	[[ -n "$ISO_DEV" ]] || return 0
@@ -560,15 +568,27 @@ detach_iso() {
 	ISO_DEV=""
 }
 
-# ISO とディスクを、マウントした全ファイルで突き合わせる
+# ISO とディスクを、マウントした全ファイルで突き合わせる。同じなら 0、違えば 1。
+# 突き合わせられなければ DISC_WHY に理由を入れて 2 を返す
 compare_mounted() {
-	local iso="$1" disc="$2" attached img f files=0 others bad=0
-	attached=$(hdiutil attach -readonly -nobrowse "$iso" 2>/dev/null) ||
-		die "書き込みは終わりましたが、ISO をマウントできません（ISO との突き合わせは未実施）"
-	ISO_DEV=$(awk 'NR == 1 { print $1 }' <<<"$attached")
-	trap detach_iso EXIT
+	local iso="$1" disc="$2" images attached dev img f files=0 others bad=0
+	# すでにマウントされている ISO を attach すると、成功して同じデバイスが返る。
+	# 取り外すのは、attach の前に無かったデバイスだけにする
+	images=$(hdiutil info 2>/dev/null) || images="unknown"
+	DISC_WHY="ISO をマウントできません"
+	attached=$(hdiutil attach -readonly -nobrowse "$iso" 2>/dev/null) || return 2
+	dev=$(awk 'NR == 1 { print $1 }' <<<"$attached")
+	if [[ "$images" == unknown ]] || awk -v d="$dev" '$1 == d { found = 1 } END { exit !found }' <<<"$images"; then
+		echo "この ISO は前からマウントされていたか、確かめられないので、マウントしたままにします（${dev}）" >&2
+	else
+		ISO_DEV="$dev"
+		trap detach_iso EXIT
+	fi
 	img=$(awk -F'\t' 'END { print $NF }' <<<"$attached")
-	[[ -d "$img/BDMV" ]] || die "書き込みは終わりましたが、ISO をマウントできません（ISO との突き合わせは未実施）"
+	if [[ ! -d "$img/BDMV" ]]; then
+		detach_iso
+		return 2
+	fi
 	while IFS= read -r -d '' f; do
 		files=$((files + 1))
 		if cmp -s "$f" "$disc/${f#"$img"/}"; then
@@ -581,6 +601,111 @@ compare_mounted() {
 	others=$(find "$disc" -type f -print0 | tr -dc '\0' | wc -c) || others=-1
 	detach_iso
 	((bad == 0 && files > 0 && others == files))
+}
+
+# 焼いたディスクを、検査した ISO（大きさ size、ハッシュ sum）と突き合わせて DISC_RESULT に入れる。
+#   match  同じ
+#   differ 違う
+#   undone 突き合わせられなかった（理由は DISC_WHY）
+compare_disc() {
+	local iso="$1" size="$2" sum="$3"
+	# 書き込みの直後はドライブがディスクを読み直していて、デバイス名もマウント先もしばらく出ない。
+	# 読めるまで取り直す。権限が無くてデバイスを読めないときは、マウントを待つ
+	local dev="" disc="" err disc_sum code=0 i
+	DISC_RESULT=undone DISC_WHY="焼いたディスクが見つかりません" DISC_NAME=""
+	for ((i = 0; i < 60; i++)); do
+		read_disc
+		case "$D_STATE" in
+		none | busy | blank) D_NAME="" ;;
+		esac
+		if [[ -n "$D_NAME" ]]; then
+			DISC_NAME="$D_NAME"
+			if err=$(LC_ALL=C dd if="/dev/r$D_NAME" bs=2048 count=1 2>&1 >/dev/null); then
+				dev="/dev/r$D_NAME"
+				break
+			fi
+			case "$err" in
+			*"Permission denied"* | *"Operation not permitted"*)
+				disc=$(diskutil info "/dev/$D_NAME" 2>/dev/null | sed -n 's/^ *Mount Point: *//p') || disc=""
+				[[ -z "$disc" || ! -d "$disc/BDMV" ]] || break
+				disc=""
+				DISC_WHY="焼いたディスクがマウントされません"
+				;;
+			*) DISC_WHY="焼いたディスクを読めません（${err}）" ;;
+			esac
+		fi
+		sleep 1
+	done
+
+	if [[ -n "$dev" ]]; then
+		echo "ディスクを読み直して、検査した ISO と突き合わせています" >&2
+		if ! disc_sum=$(read_device "$dev" "$size" | shasum -a 256); then
+			DISC_WHY="焼いたディスクを最後まで読めません"
+		elif [[ "$disc_sum" == "$sum" ]]; then
+			DISC_RESULT=match
+		else
+			DISC_RESULT=differ
+		fi
+	elif [[ -n "$disc" ]]; then
+		echo "/dev/r$D_NAME を読む権限が無いので、マウントした全ファイルの突き合わせに切り替えます" >&2
+		compare_mounted "$iso" "$disc" || code=$?
+		if ((code == 2)); then
+			return 0
+		elif [[ "$(shasum -a 256 <"$iso")" != "$sum" ]]; then
+			# ディスクと比べた相手が、検査した ISO ではなかった
+			DISC_WHY="書き込みの間に $iso の中身が変わりました"
+		elif ((code == 0)); then
+			DISC_RESULT=match
+		else
+			DISC_RESULT=differ
+		fi
+	fi
+}
+
+# 突き合わせが一致でなかったときの説明を出す
+report_mismatch() {
+	local size="$1" sum="$2"
+	if [[ "$DISC_RESULT" == differ ]]; then
+		echo "ディスクの中身が、検査した ISO と一致しません。このディスクは使わないでください" >&2
+	else
+		echo "${DISC_WHY}。ISO との突き合わせは未実施です。同じ中身だと確かめるまで、このディスクは配らないでください" >&2
+		show_manual_compare "$size" "$sum" "${DISC_NAME:-N}"
+	fi
+}
+
+# hdiutil burn が失敗したあとに、ディスクがどうなったかを調べて伝える。中身が合っていても成功とはみなさない
+explain_failed_burn() {
+	local iso="$1" size="$2" sum="$3" i
+	for ((i = 0; i < 60; i++)); do
+		read_disc
+		case "$D_STATE" in
+		blank | written | other) break ;;
+		unknown) [[ -z "$D_NAME" ]] || break ;;
+		esac
+		sleep 1
+	done
+
+	case "$D_STATE" in
+	blank)
+		die "書き込みを始められませんでした。ディスクは空のままで、何も書かれていないようです。使い回す前に、bd-video status で空（blank）と出ることを確かめてください"
+		;;
+	written | other) echo "書き込みか照合に失敗しました。ディスクの中身を調べます" >&2 ;;
+	*)
+		printf '%s\n' "$D_RAW" >&2
+		echo "書き込みか照合に失敗しました。ディスクの状態を読み取れません（drutil status の表示は上のとおり）" >&2
+		;;
+	esac
+	if [[ -n "$D_NAME" ]]; then
+		compare_disc "$iso" "$size" "$sum"
+	else
+		DISC_RESULT=undone DISC_WHY="焼いたディスクが見つかりません" DISC_NAME=""
+	fi
+	if [[ "$DISC_RESULT" == match ]]; then
+		echo "ディスクの中身は、検査した ISO と一致しています。ただし hdiutil が失敗を返したので、成功とはみなしません" >&2
+	else
+		report_mismatch "$size" "$sum"
+	fi
+	die "書き込みは失敗として終わります"
 }
 
 cmd_burn() {
@@ -615,57 +740,33 @@ cmd_burn() {
 		die "$iso は検査に合格していないので焼きません（結果は上のとおり）"
 	}
 
-	local D_STATE D_TYPE D_NAME D_FREE D_SPEED D_RAW
+	local D_STATE D_TYPE D_NAME D_FREE D_SPEED D_RAW DISC_RESULT DISC_WHY DISC_NAME type reply=""
 	need_blank_disc "$size"
-	speed="${speed:-$D_SPEED}"
+	type="$D_TYPE"
+	if [[ "$type" == BD-RE ]]; then
+		echo "入っているのは BD-RE です。試し焼きには使えますが、配布用ではありません（再生できない機器があります）" >&2
+		printf '続けて焼きますか？ [y/N] ' >&2
+		read -r reply || reply=""
+		[[ "$reply" == y ]] || die "焼かずに終わります"
+	fi
 	[[ "$(shasum -a 256 <"$iso")" == "$sum" ]] ||
 		die "検査している間に $iso の中身が変わりました。焼かずに終わります"
+
+	# 質問への答えやハッシュを待つ間にディスクが入れ替わっていないか、焼く直前にもう一度見る
+	need_blank_disc "$size"
+	[[ "$D_TYPE" == "$type" ]] ||
+		die "ディスクが $type から $D_TYPE に入れ替わっています。焼かずに終わります"
+	speed="${speed:-$D_SPEED}"
 
 	# -noaddpmap -nosynthesize は、パーティションマップや別のファイルシステムを足さず、ISO をそのまま書かせる
 	echo "書き込み（${speed} 倍速・ファイナライズ・照合。数十分かかることがある。途中で抜かない）" >&2
 	hdiutil burn -noaddpmap -nosynthesize -forceclose -verifyburn -noeject -speed "$speed" "$iso" ||
-		die "書き込みに失敗しました。このディスクは使わないでください"
+		explain_failed_burn "$iso" "$size" "$sum"
 
-	# 書き込みの直後はドライブがディスクを読み直していて、デバイス名もマウント先もしばらく出ない。
-	# 読めるまで取り直す。権限が無くてデバイスを読めないときは、マウントを待つ
-	local dev="" disc="" err="" why="焼いたディスクが見つかりません" i
-	for ((i = 0; i < 60; i++)); do
-		read_disc
-		case "$D_STATE" in
-		none | busy | blank) D_NAME="" ;;
-		esac
-		if [[ -n "$D_NAME" ]]; then
-			if err=$(LC_ALL=C dd if="/dev/r$D_NAME" bs=2048 count=1 2>&1 >/dev/null); then
-				dev="/dev/r$D_NAME"
-				break
-			fi
-			case "$err" in
-			*"Permission denied"* | *"Operation not permitted"*)
-				disc=$(diskutil info "/dev/$D_NAME" 2>/dev/null | sed -n 's/^ *Mount Point: *//p') || disc=""
-				[[ -z "$disc" || ! -d "$disc/BDMV" ]] || break
-				disc=""
-				why="焼いたディスクがマウントされません"
-				;;
-			*) why="焼いたディスクを読めません（${err}）" ;;
-			esac
-		fi
-		sleep 1
-	done
-
-	echo "ディスクを読み直して、検査した ISO と突き合わせています" >&2
-	local mismatch="ディスクの中身が、検査した ISO と一致しません。このディスクは使わないでください" disc_sum
-	if [[ -n "$dev" ]]; then
-		disc_sum=$(read_device "$dev" "$size" | shasum -a 256) ||
-			die "焼いたディスクを最後まで読めません。このディスクは使わないでください"
-		[[ "$disc_sum" == "$sum" ]] || die "$mismatch"
-	elif [[ -n "$disc" ]]; then
-		echo "/dev/r$D_NAME を読む権限が無いので、マウントした全ファイルの突き合わせに切り替えます" >&2
-		compare_mounted "$iso" "$disc" || die "$mismatch"
-		# ディスクと比べた相手が、検査した ISO だったことを確かめる
-		[[ "$(shasum -a 256 <"$iso")" == "$sum" ]] ||
-			die "書き込みの間に $iso の中身が変わりました。このディスクは使わないでください"
-	else
-		die "書き込みは終わりましたが、${why}（ISO との突き合わせは未実施）"
+	compare_disc "$iso" "$size" "$sum"
+	if [[ "$DISC_RESULT" != match ]]; then
+		report_mismatch "$size" "$sum"
+		die "書き込みは終わりましたが、ISO と同じだと確かめられませんでした"
 	fi
 
 	drutil eject || echo "ディスクを取り出せませんでした。Finder などから取り出してください" >&2
