@@ -684,16 +684,18 @@ def test_check_failure(clip, run_make, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "codes, checks, ok, buffer",
+    "codes, ok, buffer",
     [
-        ((3, 0), 2, True, 1_500_000),
-        ((3, 3), 2, False, 1_500_000),
-        ((3, 1), 2, False, 1_500_000),
-        ((1, 0), 1, False, 5_000_000),
+        ((3, 0), True, 3_000_000),
+        ((3, 3, 0), True, 1_500_000),
+        ((3, 3, 3), False, 1_500_000),
+        ((3, 1), False, 3_000_000),
+        ((3, 3, 1), False, 1_500_000),
+        ((1,), False, 5_000_000),
     ],
 )
-def test_retry_when_rate_is_too_high(clip, run_make, tmp_path, codes, checks, ok, buffer):
-    """転送レートだけで落ちたとき（終了コード 3）に限り、バッファを小さくして 1 回だけ作り直す。"""
+def test_retry_when_rate_is_too_high(clip, run_make, tmp_path, codes, ok, buffer):
+    """転送レートだけで落ちたとき（終了コード 3）に限り、バッファを段階的に小さくして作り直す。"""
     calls = tmp_path / "calls"
     calls.mkdir()
     fake = tmp_path / "fake.py"
@@ -709,8 +711,11 @@ def test_retry_when_rate_is_too_high(clip, run_make, tmp_path, codes, checks, ok
     out = folder / "o.iso"
     out.write_text("前の ISO")
     r = run_make(clip("a.mov", dur=1), "-o", out, "--keep", env={"BD_CHECK_ISO": str(fake)})
-    assert len(leftovers(calls)) == checks
-    assert ("絵が細かく" in r.stderr) == (checks == 2)
+    assert len(leftovers(calls)) == len(codes)
+    # 作り直すたびに、理由と次のバッファを 1 行で知らせる
+    said = [line for line in r.stderr.splitlines() if "転送レートの上限" in line]
+    assert len(said) == len(codes) - 1
+    assert all(f"{size}Mbit" in line for size, line in zip(("3", "1.5"), said))
     assert hrd(work_of(out) / "v.264") == (30_000_000, buffer)
     if ok:
         assert r.returncode == 0, r.stderr
