@@ -2,7 +2,7 @@
 
 動画ファイルから、家庭用の DVD プレーヤーで再生できる DVD-Video（NTSC）を作って焼く。
 結婚式場など「DVD-Video で持ち込み」と指定される上映向け。メニューは作らず、ディスクを入れると
-本編が始まり、終わると止まる。
+本編が始まり、終わると止まる。画質を優先し、相手が BD を再生できるなら `bd-video`（[bd-cheatsheet.md](bd-cheatsheet.md)）を使う。
 
 実体は `dot_local/bin/executable_dvd-video`（`~/.local/bin/dvd-video`）。ISO の確認は
 `dot_local/libexec/dvd-video/executable_check-iso.py`（`~/.local/libexec/dvd-video/check-iso.py`）。
