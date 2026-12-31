@@ -307,7 +307,7 @@ URL は `http://127.0.0.1:8766/<秘密>/` で、秘密は実行ごとに作り�
   Content-Type が `application/json` のものだけ。違えば 403（DNS rebinding とほかのサイトからのフォーム送信を防ぐ）。
 - サムネイルはサーバが `GET /assets/{id}/thumbnail?size=thumbnail` をトークン付きで取って返す。ブラウザへトークンを
   渡さない。返すのは scan の保存に載っている id だけで、ほかは Immich へ送らずに 404。Immich が失敗したら 502。
-  `size` は `thumbnail` / `preview` / `fullsize` / `original`（v3.4.2 の OpenAPI。`original` は非推奨）で、一覧には
+  `size` は `thumbnail` / `preview` / `fullsize` / `original`（v3.4.2 の OpenAPI。`original` は v4 で削除）で、一覧には
   いちばん小さい `thumbnail` を使う。
 - 外せるのは候補の id、確認済みにできるのは保存にあるまとまりだけ（ほかは 400）。保存は 1 つずつ行う。
 
@@ -419,7 +419,7 @@ v4 の移行ガイドには載っていない）。v3.4.2 には `PATCH` が無�
 書かずに止める。専用サブコマンドだけの扱いで、素の API 呼び出しは渡したメソッドをそのまま送る。
 
 実機の v4.0.1 では、`set-time --apply` で 1 件に今と同じ日時を書き、`updatedAt` 以外が変わらないことを確かめた
-（2026-12-31。1 件ずつ書く `takeout fix` の `PATCH /assets/{id}` は、v4 の実機ではまだ試していない）。
+（2026-12-31。1 件ずつ書く `takeout fix` と `fix-offset apply` の `PATCH /assets/{id}` は、v4 の実機ではまだ試していない）。
 
 ### 日時の判断（mediaferry から）
 

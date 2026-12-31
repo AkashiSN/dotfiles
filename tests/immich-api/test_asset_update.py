@@ -1,5 +1,6 @@
 """資産の更新に使うメソッド（v3 は PUT、v4 からは PATCH）の選び分け。"""
 
+import datetime
 import os
 import sys
 import unittest
@@ -8,6 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "dot_loca
 sys.path.insert(0, os.path.dirname(__file__))
 
 import client  # noqa: E402
+import offset  # noqa: E402
 import takeout  # noqa: E402
 import timefix  # noqa: E402
 from fake_immich import FakeImmich  # noqa: E402
@@ -74,6 +76,18 @@ class CommandsOnV4Test(unittest.TestCase):
             result = takeout.apply_fix(client.Client(srv.url, "t"), [{"id": "a", "latitude": 35.0, "longitude": 139.0}], {})
             self.assertEqual(result, (1, 0))
             self.assertEqual(writes(srv), [("PATCH", "/api/assets/a", {"latitude": 35.0, "longitude": 139.0})])
+
+    def test_fix_offset(self):
+        taken = datetime.datetime.fromisoformat("2010-06-05T20:43:06+09:00")
+        fixed = taken - datetime.timedelta(hours=9)
+        data = {"assets": {"a": {"name": "A.JPG", "taken": taken.isoformat(), "fixed": fixed.isoformat()}}}
+        with FakeImmich() as srv:
+            srv.serve_version(4, 0, 1)
+            srv.routes[("GET", "/api/assets/a")] = (200, {"id": "a", "exifInfo": {"dateTimeOriginal": taken.isoformat()}})
+            srv.routes[("PATCH", "/api/assets/a")] = (200, {})
+            result = offset.apply_fix(client.Client(srv.url, "t"), data, ["a"])
+            self.assertEqual((result.written, result.failed), (["a"], []))
+            self.assertEqual(writes(srv), [("PATCH", "/api/assets/a", {"dateTimeOriginal": "2010-06-05T11:43:06.000+09:00"})])
 
 
 if __name__ == "__main__":
