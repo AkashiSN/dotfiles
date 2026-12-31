@@ -27,9 +27,9 @@ jobs:
         with:
           persist-credentials: false
       # uv は共有ストアと同じ aqua.yaml のピンを使う。
-      - uses: aquaproj/aqua-installer@v4.1.2
+      - uses: aquaproj/aqua-installer@v4.2.1
         with:
-          aqua_version: v2.66.1
+          aqua_version: v2.66.7
       # リンクだけを作り、実体は使う uv だけを初回の実行時に取得する。
       - run: aqua install --all --only-link
       - run: python3 -I bootstrap/uv/check_lock.py
