@@ -195,7 +195,8 @@ def test_old_ffmpeg_is_refused_with_a_reason(tmp_path):
     clip(src, "24000/1001", 1)
     # スクリプトは PATH の先頭に Homebrew などを足すので、関数で置き換える
     code = "ffmpeg() { [[ $* == *bsf=setts* ]] || exit 99; }; export -f ffmpeg; exec bash \"$@\""
-    p = subprocess.run(["bash", "-c", code, "x", str(TOOL), "make", str(src)], capture_output=True, text=True)
+    p = subprocess.run(["bash", "-c", code, "x", str(TOOL), "make", str(src)], capture_output=True, text=True,
+                       env={**os.environ, "DVD_CHECK_ISO": str(LIB / "executable_check-iso.py")})
     assert p.returncode == 1 and "ffmpeg が古く" in p.stderr
 
 
