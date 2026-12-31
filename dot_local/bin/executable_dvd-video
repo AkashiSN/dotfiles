@@ -242,12 +242,21 @@ cmd_burn() {
 	hdiutil burn -speed "$speed" -forceclose -verifyburn -noeject "$iso"
 
 	# 焼いたディスクと ISO の中身を突き合わせる
-	local disc img
-	disc=$(drutil status | awk '/Name: \/dev\//{print $NF}')
-	sleep 3
-	disc=$(diskutil info "$disc" 2>/dev/null | awk -F': *' '/Mount Point/{print $2}')
-	[[ -n "$disc" && -d "$disc/VIDEO_TS" ]] || die "焼いたディスクがマウントされていません（照合は省略）"
-	img=$(hdiutil attach -readonly -nobrowse "$iso" 2>/dev/null | awk -F'\t' 'END{print $NF}')
+	# 書き込みの直後はドライブがディスクを読み直していて、デバイス名もマウント先もしばらく出ない。
+	# 両方が揃うまで取り直す（set -e で黙って終わらないよう、失敗は || で受ける）
+	local disc="" dev img i
+	for ((i = 0; i < 60; i++)); do
+		dev=$(drutil status | awk '/Name: \/dev\//{print $NF}') || dev=""
+		if [[ -n "$dev" ]]; then
+			disc=$(diskutil info "$dev" 2>/dev/null | awk -F': *' '/Mount Point/{print $2}') || disc=""
+			[[ -n "$disc" && -d "$disc/VIDEO_TS" ]] && break
+		fi
+		disc=""
+		sleep 1
+	done
+	[[ -n "$disc" ]] || die "書き込みは終わりましたが、焼いたディスクがマウントされません（ISO との突き合わせは未実施）"
+	img=$(hdiutil attach -readonly -nobrowse "$iso" 2>/dev/null | awk -F'\t' 'END{print $NF}') ||
+		die "書き込みは終わりましたが、ISO をマウントできません（ISO との突き合わせは未実施）"
 	local f bad=0
 	for f in "$img"/VIDEO_TS/*; do
 		if [[ "$(shasum <"$f")" == "$(shasum <"$disc/VIDEO_TS/${f##*/}")" ]]; then
