@@ -419,6 +419,8 @@ META
 	done
 	if ((code != 0)); then
 		mv -f "$WORK/bd.iso" "${out%.iso}.failed.iso"
+		((code != 3)) ||
+			echo "絵が細かすぎて、一番小さいバッファでも BD の転送レートの上限を超えました。元の動画のフィルムグレインやノイズ、細かく動く模様を減らして（ノイズ除去や軽いぼかしをかけて）書き出し直してください" >&2
 		die "検査に落ちました。この ISO は焼かないでください（${out%.iso}.failed.iso）"
 	fi
 	mv -f "$WORK/bd.iso" "$out"

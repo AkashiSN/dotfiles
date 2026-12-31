@@ -714,10 +714,14 @@ def test_retry_when_rate_is_too_high(clip, run_make, tmp_path, codes, ok, buffer
     r = run_make(clip("a.mov", dur=1), "-o", out, "--keep", env={"BD_CHECK_ISO": str(fake)})
     assert len(leftovers(calls)) == len(codes)
     # 作り直すたびに、理由と次のバッファを 1 行で知らせる
-    said = [line for line in r.stderr.splitlines() if "転送レートの上限" in line]
+    said = [line for line in r.stderr.splitlines() if "作り直します" in line]
     assert len(said) == len(codes) - 1
-    assert all(f"{size}Mbit" in line for size, line in zip(("3", "1.5"), said))
+    assert all("転送レートの上限" in line and f"{size}Mbit" in line for size, line in zip(("3", "1.5"), said))
     assert hrd(work_of(out) / "v.264") == (30_000_000, buffer)
+    # 一番小さいバッファでも超えたときだけ、直し方を知らせる
+    advice = [line for line in r.stderr.splitlines() if "ノイズ" in line]
+    assert len(advice) == (codes == (3, 3, 3))
+    assert all("減らして" in line and "書き出し直して" in line for line in advice)
     if ok:
         assert r.returncode == 0, r.stderr
         assert out.stat().st_size > 1_000_000
