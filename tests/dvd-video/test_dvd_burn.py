@@ -251,10 +251,26 @@ def test_failed_check(dvd):
     refused(dvd, dvd.burn(), "焼きません")
 
 
-def test_iso_rejected_by_make(dvd):
-    dvd.iso = dvd.out / "a.failed.iso"
-    refused(dvd, dvd.burn(), "make の検査に落ちた")
-    assert not dvd.calls()
+FAILED_NAMES = ["a.failed.iso", "a.FAILED.iso", "a.2.FaIlEd.iso", "a.failed.ISO"]
+
+
+@pytest.mark.parametrize("name", FAILED_NAMES)
+@pytest.mark.parametrize("how", ["direct", "link", "other-case"])
+def test_iso_rejected_by_make(dvd, name, how):
+    real = dvd.out / name
+    real.write_bytes(dvd.data)
+    dvd.iso = real
+    if how == "link":
+        dvd.iso = dvd.out / "good.iso"
+        dvd.iso.symlink_to(real)
+    elif how == "other-case":
+        dvd.iso = dvd.out / name.swapcase()
+        if not dvd.iso.exists():
+            pytest.skip("大文字と小文字を区別するボリューム")
+    r = dvd.burn()
+    assert r.returncode == 1
+    assert "make の検査に落ちた" in r.stderr
+    assert not dvd.calls("check") and not dvd.calls("hdiutil")
 
 
 def test_missing_checker(dvd):
@@ -272,9 +288,64 @@ def test_failed_list_is_no_drive(dvd):
     refused(dvd, dvd.burn(), "ドライブが見つかりません")
 
 
+TWO_DRIVES = "   Vendor   Product\n1  FAKE\n2  FAKE\n"
+
+
+def test_two_drives(dvd):
+    dvd.put("list", TWO_DRIVES)
+    refused(dvd, dvd.burn("--test"), "ドライブが 2 台")
+
+
+def test_second_drive_appears_before_the_burn(dvd):
+    """1 回目の確認のあとで 2 台目がつながる。"""
+    dvd.put("more", TWO_DRIVES)
+    dvd.tool("drutil", LOG + FAKES["drutil"] + '\nrc=$?; [[ "$1" != status ]] || cat "$FAKE/more" >"$FAKE/list"; exit $rc')
+    refused(dvd, dvd.burn(), "ドライブが 2 台")
+
+
+def test_second_drive_appears_during_the_test_burn(dvd):
+    dvd.put("more", TWO_DRIVES)
+    dvd.tool("hdiutil", LOG + 'cat "$FAKE/more" >"$FAKE/list"\n' + FAKES["hdiutil"])
+    r = dvd.burn("--test")
+    assert r.returncode == 1
+    assert "ドライブが 2 台" in r.stderr
+    assert dvd.calls("hdiutil burn") == ["hdiutil burn -testburn -noeject -speed 4 SNAP"]
+
+
+def test_drives_and_disc_are_checked_right_before_each_burn(dvd):
+    assert dvd.burn("--test").returncode == 0
+    log = [" ".join(line.split()[:2]) for line in dvd.calls()]
+    for at in [n for n, line in enumerate(log) if line == "hdiutil burn"]:
+        assert log[at - 2 : at] == ["drutil list", "drutil status"]
+
+
+def test_real_blank_status_is_blank(dvd):
+    dvd.put("status", REAL_BLANK_DVDR)
+    r = dvd.burn("--test")
+    assert len(dvd.calls("hdiutil burn")) == 2, r.stderr
+
+
 def test_default_status_is_the_real_one():
     assert status().replace("disk987", "disk5") == REAL_BLANK_DVDR
 
+
+USED = "     Space Used:   00:00:00         blocks:        0 /   0.00MB /   0.00MiB\n"
+FREE = next(line for line in status().splitlines(True) if "Space Free" in line)
+WRITABLE = "    Writability: appendable, blank, overwritable\n"
+# 空のように見えても、行の重複・欠け・食い違いがある表示
+CONTRADICTIONS = {
+    "used-1": status().replace(USED, USED.replace("       0 /", "       1 /")),
+    "used-time": status().replace(USED, USED.replace("00:00:00", "00:00:01")),
+    "used-missing": status().replace(USED, ""),
+    "used-twice": status().replace(USED, USED * 2),
+    "used-other": status().replace(USED, USED + USED.replace("       0 /", "     500 /")),
+    "used-strange": status().replace(USED, "     Space Used: ?\n"),
+    "free-twice": status().replace(FREE, FREE * 2),
+    "free-strange": status().replace(FREE, FREE + "     Space Free: ?\n"),
+    "writability-twice": status().replace(WRITABLE, WRITABLE * 2),
+    "writability-before": status().replace(WRITABLE, "    Writability: appendable\n" + WRITABLE),
+    "writability-empty-after": status().replace(WRITABLE, WRITABLE + "    Writability: \n"),
+}
 
 UNUSABLE = {
     "none": (NO_DISC, ["ディスクが入っていません"]),
@@ -295,7 +366,8 @@ UNUSABLE = {
             "no-writability": without("Writability"),
             "no-free": without("Space Free"),
             "not-blank": status(writability="not blank"),
-            "two-drives": status() + status(),
+            "two-discs": status() + status(),
+            **CONTRADICTIONS,
         }.items()
     },
 }  # fmt: skip
@@ -401,6 +473,24 @@ def test_partial_listing_is_not_a_match(dvd):
         more.chmod(0o755)
 
 
+@pytest.mark.parametrize("extra", [False, True])
+@pytest.mark.parametrize(
+    "broken, word", [("exit 1", "数えられません"), ("exit 0", "件数が合いません")], ids=["fails", "prints-nothing"]
+)
+def test_count_failure_is_not_a_match(dvd, extra, broken, word):
+    if extra:
+        (dvd.dir / "disc-mount/VIDEO_TS/extra").write_text("x")
+    (dvd.bin / "tr").unlink()
+    dvd.tool("tr", f'[[ "$1" != -dc ]] || {{ {broken}; }}\nexec /usr/bin/tr "$@"')
+    failed(dvd, dvd.burn(), word, "突き合わせは未実施")
+
+
+def test_wrong_count_is_not_a_match(dvd):
+    (dvd.bin / "wc").unlink()
+    dvd.tool("wc", 'n=$(/usr/bin/wc "$@"); [[ $n -gt 9 ]] || n=$((n + 1)); echo "$n"')
+    failed(dvd, dvd.burn(), "件数が合いません", "突き合わせは未実施")
+
+
 def test_eject_failure_is_not_a_burn_failure(dvd):
     dvd.put("eject-fails")
     r = dvd.burn()
@@ -469,12 +559,28 @@ def test_make_check_failure(dvd):
     assert dvd.left() == ["a.2.failed.iso", "a.failed.iso", "a.iso"]
 
 
-@pytest.mark.parametrize("name", ["a.failed.iso", "a.mov"])
+@pytest.mark.parametrize("name", ["a.failed.iso", "a.FAILED.iso", "a.2.FaIlEd.iso", "a.mov"])
 def test_make_bad_output_name(dvd, name):
     r = dvd.make(out=name)
     assert r.returncode == 1
     assert "名前" in r.stderr
     assert dvd.left() == []
+
+
+def test_make_does_not_overwrite_an_old_failed_iso_in_another_case(dvd):
+    (dvd.out / "foot.failed.iso").write_text("mine")
+    r = dvd.make(out="foot.FAILED.iso")
+    assert r.returncode == 1
+    assert (dvd.out / "foot.failed.iso").read_text() == "mine"
+
+
+def test_make_lists_old_failed_isos_in_any_case(dvd):
+    names = ["A.FAILED.ISO", "a.2.FaIlEd.iso"]
+    for name in names:
+        (dvd.out / name).write_text("前の失敗作")
+    r = dvd.make()
+    assert r.returncode == 0, r.stderr
+    assert all(f"{dvd.out / name} が残っています" in r.stderr for name in names)
 
 
 def test_make_output_is_the_source(dvd):
