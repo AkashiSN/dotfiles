@@ -447,6 +447,7 @@ def read_section(body, table, name):
     need(9 + 3 <= len(section) == 3 + (size & 0xFFF), f"{name}: 1 パケットに収まっていない")
     need(crc32(section) == 0, f"{name}: CRC が合わない")
     need(not body[1 + len(section) :].strip(b"\xff"), f"{name}: 表の後ろに読み方を知らない続きがある")
+    need(section[5] >> 6 == 0b11, f"{name}: 予約のビットが 1 でない")
     # 今有効な表であることと、分割の番号が 0 / 0 であること
     need(section[5] & 1 and section[6:8] == b"\0\0", f"{name}: 分割されているか、まだ有効でない")
     return section[3] << 8 | section[4], section[8:-4]
