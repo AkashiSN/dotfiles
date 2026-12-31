@@ -42,7 +42,7 @@ def set_time_plan(c, ids, value, from_id):
 
 
 class PutResult:
-    """一括 PUT の結果。ids を「書けた / 断られた / 未確認 / 送っていない」に分ける。"""
+    """一括更新の結果。ids を「書けた / 断られた / 未確認 / 送っていない」に分ける。"""
 
     def __init__(self):
         self.written = []
@@ -57,7 +57,7 @@ class PutResult:
 
 
 def _put_batches(c, ids, extra):
-    """500 件ずつ PUT /assets し、PutResult を返す。
+    """500 件ずつ資産を更新し、PutResult を返す。
 
     断られた・応答が無い組があっても残りは送る。401 を受けたら、残りは送らずに止める。
     """
@@ -68,7 +68,7 @@ def _put_batches(c, ids, extra):
             result.unsent.extend(chunk)
             continue
         try:
-            c.request("PUT", "/assets", dict(extra, ids=chunk))
+            c.update_assets(dict(extra, ids=chunk))
         except client.AuthError as e:
             result.auth = True
             result.failed.append((chunk, "HTTP 401: %s" % e))

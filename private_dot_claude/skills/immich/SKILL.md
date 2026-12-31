@@ -58,6 +58,9 @@ immich-api GET /albums                                                         #
 immich-api DELETE /duplicates/<duplicateId>                                    # 「重複ではない」として組を外す
 ```
 
+資産の更新（`/assets`・`/assets/{id}`）は、サーバが v3 なら `PUT`、v4 以降なら `PATCH`。素の API 呼び出しでは
+CLI が読み替えないので、版を見て選ぶ（専用サブコマンドは自動で選ぶ）。アルバムやタグへの追加は v4 でも `PUT`。
+
 撮影日時の個別修正は素の API でなく `set-time` を使う（下）。
 
 ## 専用サブコマンド
