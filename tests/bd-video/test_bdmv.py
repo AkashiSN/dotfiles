@@ -231,8 +231,10 @@ def test_mark_out_of_range(iso_30p, damage, check):
     out_time = bdmv.parse_mpls(read(iso_30p, MPLS)).items[0].out_time
     r = check(damage(iso_30p, MPLS, mark(1) + 4, struct.pack(">I", out_time)))
     assert_ng(r, MPLS, "チャプター 2", "範囲")
-    assert len(ng_lines(r)) == 1
-    assert check(damage(iso_30p, MPLS, mark(1) + 4, struct.pack(">I", out_time - 1))).returncode == 0
+    # 範囲の中でも、IDR に無いので映像の検査には落ちる
+    r = check(damage(iso_30p, MPLS, mark(1) + 4, struct.pack(">I", out_time - 1)))
+    (line,) = ng_lines(r)
+    assert "チャプター 2" in line and "IDR" in line
 
 
 def test_first_mark_not_start(iso_30p, damage, check):

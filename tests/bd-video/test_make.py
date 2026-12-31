@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 import udf
+from conftest import CHECK_ISO
 
 AC3_FRAME = 1536 / 48000
 
@@ -726,6 +727,36 @@ def test_retry_when_rate_is_too_high(clip, run_make, tmp_path, codes, ok, buffer
         assert "検査に落ちました" in r.stderr
         assert out.read_text() == "前の ISO"
         assert leftovers(folder) == ["o.failed.iso", "o.iso", "o.work"]
+
+
+# ---------- 本物の検査 ----------
+def test_end_to_end(clip, run_make, tmp_path):
+    """本物の検査で、作るところから合格まで通す。圧縮も既定の設定。"""
+    a = clip("opening.mov", dur=2)
+    b = clip("profile.mov", rate="30", dur=1.5, size="1440x1080", audio=False)
+    out = tmp_path / "o.iso"
+    r = run_make(a, b, "-o", out, env={"BD_CHECK_ISO": str(CHECK_ISO), "BD_X264_PRESET": None})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "結果: 合格" in r.stdout
+    assert re.search(r"^OK .*チャプターの数が 2", r.stdout, re.M)
+    assert "NG   " not in r.stdout
+    assert leftovers(tmp_path) == ["o.iso"]
+
+
+def test_fine_detail(clip, run_make, tmp_path):
+    """粒状のノイズが乗った絵。5Mbit のバッファでは転送レートを超え、小さくすると本物の検査に通る。"""
+    src = clip("grain.mov", rate="24000/1001", dur=5, vf="noise=alls=12:allf=t", vargs=["-qp", "6"])
+    out = tmp_path / "o.iso"
+    r = run_make(src, "-o", out, "--keep", env={"BD_CHECK_ISO": str(CHECK_ISO), "BD_X264_PRESET": None})
+    assert r.returncode == 0, r.stdout + r.stderr
+    results = re.findall(r"^結果: .*$", r.stdout, re.M)
+    assert len(results) > 1
+    assert results[-1] == "結果: 合格"
+    # 落ちた回の理由は、どれも転送レートだけ
+    ng = re.findall(r"^NG .*$", r.stdout, re.M)
+    assert len(ng) == len(results) - 1
+    assert all("転送レート" in line for line in ng)
+    assert hrd(work_of(out) / "v.264")[1] < 5_000_000
 
 
 def test_too_big(clip, run_make, tmp_path):
