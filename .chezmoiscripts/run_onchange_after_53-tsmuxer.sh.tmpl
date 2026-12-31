@@ -1,0 +1,32 @@
+{{ if and (eq .chezmoi.os "darwin") (eq .chezmoi.arch "arm64") -}}
+#!/bin/sh
+# bd-video が BD の ISO を作るのに使う tsMuxeR を、版とハッシュを固定して入れる。
+# run_onchange: 下の版かハッシュが変わると入れ直す。
+set -eu
+
+{{ template "shell-log" }}
+VERSION=2.7.0
+SHA256=bf90b608321f491b955fd9432000a8370c048e9c306e3a5833dfd75e5fa530e1
+URL="https://github.com/justdan96/tsMuxer/releases/download/2.7.0/tsMuxer-2.7.0-mac.zip"
+DIR="$HOME/.local/libexec/bd-video"
+
+step "tsMuxeR $VERSION を導入中"
+mkdir -p "$DIR"
+# 置き先がフォルダだと、下の mv は中へ移して成功してしまう。リンクも、誰かが意図して置いたものなので替えない。
+if [ -L "$DIR/tsMuxeR" ] || { [ -e "$DIR/tsMuxeR" ] && [ ! -f "$DIR/tsMuxeR" ]; }; then
+	echo "$DIR/tsMuxeR が普通のファイルではないため、導入を中止します。どけてから chezmoi apply をやり直してください" >&2
+	exit 1
+fi
+# 差し替えを mv 1 回で済ませるため、置き先と同じフォルダで展開する。
+tmp="$(mktemp -d "$DIR/.tsmuxer.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL -o "$tmp/tsmuxer.zip" "$URL"
+if ! echo "$SHA256  $tmp/tsmuxer.zip" | shasum -a 256 -c - >/dev/null; then
+	echo "tsMuxeR の zip のハッシュが一致しないため、導入を中止します ($URL)" >&2
+	exit 1
+fi
+unzip -q "$tmp/tsmuxer.zip" tsMuxeR -d "$tmp"
+chmod 755 "$tmp/tsMuxeR"
+mv -f "$tmp/tsMuxeR" "$DIR/tsMuxeR"
+echo "bd-video: tsMuxeR $VERSION を入れました ($DIR/tsMuxeR)"
+{{- end }}

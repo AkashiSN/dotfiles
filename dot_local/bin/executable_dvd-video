@@ -4,27 +4,33 @@
 # 使い方:
 #   dvd-video make <動画> [-o <出力.iso>] [--label <ボリューム名>] [--keep]
 #   dvd-video check <ISO>
-#   dvd-video burn <ISO> [--speed <倍速>] [--no-test]
+#   dvd-video burn <ISO> [--speed <倍速>] [--test]
 #   dvd-video status
 #
 #   make   動画を MPEG-2（720x480）にして dvdauthor で VIDEO_TS にまとめ、ISO にする。
 #          メニューは作らない。ディスクを入れると本編が始まり、終わると止まる。
 #          出力の既定は <動画と同じ場所>/<動画名>_DVD.iso。
 #          --keep を付けると途中のファイル（movie.mpg / VIDEO_TS）を <出力名>.work/ に残す。
-#          最後に check を通す。
+#          <出力名>.work が前からあれば、何もせずに止まる。
+#          最後に check を通す。落ちた ISO は <出力名>.failed.iso（あれば <出力名>.2.failed.iso …）になり、
+#          前からある <出力名>.iso は変わらない。出力以外の、前からあるファイルは消さず、上書きもしない。
 #   check  ISO を家庭用プレーヤーと同じ見方で確かめる。IFO に書かれたセクタの番地と、ISO の中の
 #          実際のファイルの位置が一致するか、UDF 1.02 と ISO9660 の両方があるかを見る。
 #          パソコンの再生ソフトはファイル名で探すので、番地がずれた ISO でも再生できてしまう。
-#   burn   DVD-R に焼く。check を通らない ISO は焼かない。先にレーザーを点けないテスト書き込み（-testburn）を通し、
-#          本番は指定速度（既定 4 倍）で書いてファイナライズし、書いた内容を照合する。
-#          最後にディスクと ISO の中のファイルをハッシュで突き合わせる。
+#   burn   空の DVD-R に焼く。ほかの種類のディスクや、ISO が収まらないディスクには焼かない。
+#          check を通らない ISO と、make の検査に落ちた <名前>.failed.iso は焼かない。
+#          始めに ISO を複製し、検査から突き合わせまで同じ複製を使う。終わると複製は消す。
+#          指定速度（既定 4 倍）で書いてファイナライズし、書いた内容を照合する。最後にディスクと ISO の中のファイルを突き合わせて、取り出す。
+#          --test を付けると、先にレーザーを点けないテスト書き込み（-testburn）を通す。macOS は、-noeject を
+#          付けてもテストの後にディスクを出すことがあり、そのときは入れ直しが要る。
 #   status ドライブとディスクの状態を出す（drutil status）。
 #
 # 映像:
 #   - 4:3 に近い横長の元動画は 4:3、それ以外（16:9 や縦長）は 16:9 ワイドで作る（どちらも 720x480）。
 #     縦横比が合わない分は黒帯を入れる。
 #   - 色は HD の BT.709 から SD の BT.601 に変換する。
-#   - 23.976/24fps は 2-3 プルダウンで 29.97i（トップフィールド先）にする。
+#   - 23.976/24fps は 24 コマのまま圧縮し、29.97fps で表示する目印（2-3 プルダウンの RFF / TFF フラグ）を付ける。
+#     コマを増やさないので、1 コマに使えるデータが多く、縞の混ざった絵も圧縮せずに済む。
 #     29.97fps はそのまま、それ以外は 29.97fps に変換する。
 #   - 2 パスで、平均 8Mbps（ピーク 8.5Mbps）まで使う。量子化の下限は 1（静止した場面はそこで頭打ちになり、
 #     平均はもっと低くなる）。長い動画は 4.3GB に収まるよう平均を下げる。
@@ -37,14 +43,23 @@
 # ディスクは「データ用」の DVD-R を使う（DVD+R / RW / 録画用 CPRM は避ける）。
 # 外付けドライブは Mac に直挿しで認識しないことがある。そのときは USB ハブ経由で繋ぐ。
 #
-# 前提: ffmpeg / ffprobe / dvdauthor / mkisofs（cdrtools）/ python3（chezmoi の install-packages で導入）、
+# 前提: ffmpeg（24p の動画には setts フィルタの prescale が要る。8.1 で確認） / ffprobe / dvdauthor / mkisofs（cdrtools）/ python3（chezmoi の install-packages で導入）、
 #       hdiutil / drutil（macOS 標準）
+#
+# テスト用の環境変数: DVD_CHECK_ISO（検査の場所）、
+#   DVD_TEST_BIN（コマンドを探す唯一のフォルダ。ここに無いものは本物があっても使わない）
 
 set -euo pipefail
 
-export PATH="/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:$PATH"
+if [[ -n "${DVD_TEST_BIN+x}" ]]; then
+	export PATH="${DVD_TEST_BIN:?}"
+else
+	export PATH="/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:$PATH"
+fi
 
-CHECK_ISO="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/../libexec/dvd-video/check-iso.py"
+LIBEXEC="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/../libexec/dvd-video"
+CHECK_ISO="${DVD_CHECK_ISO:-$LIBEXEC/check-iso.py}"
+PULLDOWN="$LIBEXEC/pulldown.py"
 
 usage() {
 	sed -n '4,9p' "$0" | sed 's/^# \{0,1\}//'
@@ -63,7 +78,73 @@ need() {
 	done
 }
 
+need_checker() {
+	need python3
+	[[ -f "$CHECK_ISO" ]] || die "検査のプログラムがありません（${CHECK_ISO}）。chezmoi apply で入ります"
+}
+
 # ---------- make ----------
+WORK=""
+KEEP_AS=""
+FAILED=""
+
+# 出力先に使える場所か確かめる。新しく作るか、前からある普通のファイルを置き換えるときだけ通す
+check_target() {
+	[[ ! -L "$1" ]] || die "$1 はリンクです。別の名前にするか、リンクをどけてください"
+	[[ ! -d "$1" ]] || die "$1 はフォルダです"
+	[[ ! -e "$1" || -f "$1" ]] || die "$1 は普通のファイルではありません"
+}
+
+# 今回の作業フォルダを、出力と同じ場所に新しく作って WORK に入れる（同じ場所なら、できた ISO を一瞬で差し替えられる）
+make_work() {
+	local dir
+	dir=$(cd "$(dirname "$1")" >/dev/null && pwd) || die "出力先のフォルダを開けません（${1}）"
+	WORK=$(mktemp -d "$dir/.dvd-video.XXXXXX") || die "出力先に作業フォルダを作れません（${dir}）"
+}
+
+# 作業フォルダを片付ける。--keep なら KEEP_AS の名前に変えて残す
+finish_work() {
+	[[ -n "$WORK" ]] || return 0
+	if [[ -z "$KEEP_AS" ]]; then
+		rm -rf "$WORK"
+	elif [[ -e "$KEEP_AS" || -L "$KEEP_AS" ]] || ! mv "$WORK" "$KEEP_AS"; then
+		echo "$KEEP_AS に名前を変えられないので、途中のファイルは $WORK に残します" >&2
+	fi
+	WORK=""
+}
+
+# 検査に落ちた ISO に付ける名前か。macOS のファイル名は大文字と小文字を区別しないので、どちらでも同じに扱う
+is_failed_name() {
+	[[ "$1" == *.[Ff][Aa][Ii][Ll][Ee][Dd].[Ii][Ss][Oo] ]]
+}
+
+# 検査に落ちた ISO を、空いている <名前>.failed.iso か <名前>.2.failed.iso … に置き、その場所を FAILED に入れる
+place_failed() {
+	local base="$2" i=1
+	FAILED="$base.failed.iso"
+	# noclobber の > は、ファイルが無いときだけ作る。先に名前を取ってから、そこへ移す
+	while [[ -e "$FAILED" || -L "$FAILED" ]] || ! (set -C && : >"$FAILED") 2>/dev/null; do
+		i=$((i + 1))
+		((i <= 999)) || die "検査に落ちた ISO を置く名前がありません（${base}.failed.iso など）"
+		FAILED="$base.$i.failed.iso"
+	done
+	mv -f "$1" "$FAILED" || {
+		rm -f "$FAILED"
+		die "検査に落ちた ISO を $FAILED に移せませんでした"
+	}
+}
+
+# 前に検査に落ちた ISO が残っていれば知らせる。消すかどうかは持ち主が決める
+mention_failed() {
+	(
+		# [f] は、ディスク上の名前と照らし合わせて展開させるため（記号が無いと、書いた文字のまま使われる）
+		shopt -s nocaseglob
+		for f in "$1".[f]ailed.iso "$1".[0-9]*.failed.iso; do
+			[[ ! -f "$f" ]] || echo "前に検査に落ちた $f が残っています。要らなければ消してください" >&2
+		done
+	)
+}
+
 cmd_make() {
 	local src="" out="" label="" keep=0
 	while [[ $# -gt 0 ]]; do
@@ -90,11 +171,22 @@ cmd_make() {
 	done
 	[[ -n "$src" ]] || usage
 	[[ -f "$src" ]] || die "$src がありません"
-	need ffmpeg ffprobe dvdauthor mkisofs python3
+	need ffmpeg ffprobe dvdauthor mkisofs
+	need_checker
 
 	local base
 	base=$(basename "${src%.*}")
 	[[ -n "$out" ]] || out="$(cd "$(dirname "$src")" && pwd)/${base}_DVD.iso"
+	[[ "$out" == *.iso ]] || die "出力の名前は .iso で終わらせてください（${out}）"
+	! is_failed_name "$out" || die "出力の名前を .failed.iso で終わらせないでください（${out}）。検査に落ちた ISO に付ける名前で、burn は焼きません"
+	[[ -d "$(dirname "$out")" ]] || die "出力先のフォルダがありません（$(dirname "$out")）"
+	check_target "$out"
+	[[ ! "$out" -ef "$src" ]] || die "出力が、渡された動画と同じファイルです（${out}）。別の名前にしてください"
+	if ((keep)); then
+		KEEP_AS="${out%.iso}.work"
+		[[ ! -e "$KEEP_AS" && ! -L "$KEEP_AS" ]] ||
+			die "$KEEP_AS が前からあります。--keep はこの名前に途中のファイルを残すので、名前を変えるか消してからやり直してください"
+	fi
 	# UDF のボリューム名は英数字と _ で 32 文字まで
 	if [[ -z "$label" ]]; then
 		label=$(printf '%s' "$base" | LC_ALL=C tr -c 'A-Za-z0-9_' '_' | tr '[:lower:]' '[:upper:]' | cut -c1-32)
@@ -102,11 +194,14 @@ cmd_make() {
 	fi
 
 	# 元動画の情報
-	local w h rate dur has_audio
-	IFS=, read -r w h rate < <(ffprobe -v error -select_streams v:0 \
-		-show_entries stream=width,height,r_frame_rate -of csv=p=0 "$src")
-	dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$src")
-	has_audio=$(ffprobe -v error -select_streams a:0 -show_entries stream=index -of csv=p=0 "$src")
+	local info w h rate dur has_audio
+	if ! info=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate -of csv=p=0 "$src") ||
+		! dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$src") ||
+		! has_audio=$(ffprobe -v error -select_streams a:0 -show_entries stream=index -of csv=p=0 "$src"); then
+		die "$src を動画として読めません"
+	fi
+	IFS=, read -r w h rate <<<"$info"
+	[[ -n "$rate" ]] || die "$src に映像がありません"
 
 	# 縦横比: 横長 1.25〜1.55 は 4:3、それ以外（16:9 や縦長）は 16:9 にする。
 	# 縦横比がそのまま合うときは 720x480 へ直接縮める。合わないときは表示上の大きさ
@@ -123,10 +218,20 @@ cmd_make() {
 		sizevf="scale=${dw}:480:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,pad=${dw}:480:(ow-iw)/2:(oh-ih)/2"
 	fi
 
-	# フレームレート
-	local fpsvf
+	# フレームレート。film=1 は 24 コマのまま圧縮し、あとで pulldown.py が 29.97fps で表示する目印を付ける。
+	# NTSC の DVD の GOP は 36 フィールドまで。24p の 12 コマは 30 フィールド、29.97fps の 15 コマも 30 フィールド。
+	# 24p はコマの表示時間が 2 と 3 フィールドで交互に変わり、バッファの残りが均等なときより最大 71kbit（8.5Mbps の
+	# 半フィールド分）ずれるので、その分バッファを小さく見積もる（映像に書く大きさは pulldown.py が上限の値にする）
+	# timing は、n 番目のコマの時刻を目印と同じ並び（それより前に (5n+1)/2 フィールド。90kHz で 1 フィールドは 1501.5、1 コマは 3753.75）にする
+	local fpsvf film=0 timing=() ratevopt=(-r 30000/1001 -g 15 -flags +ilme+ildct -top 1 -bufsize 1835k)
 	case "$rate" in
-	24000/1001 | 24/1) fpsvf="telecine=first_field=top:pattern=23" ;;
+	24000/1001 | 24/1)
+		film=1 fpsvf="fps=24000/1001"
+		grep -q prescale < <(ffmpeg -hide_banner -h bsf=setts 2>/dev/null) ||
+			die "ffmpeg が古く、24p の動画を扱えません（setts フィルタの prescale が要ります。8.1 で確認）"
+		ratevopt=(-r 24000/1001 -g 12 -bufsize 1750k)
+		timing=(-bsf:v "setts=time_base=1/90000:prescale=1:pts=round(floor((5*round(PTS/3753.75)+1)/2)*1501.5):dts=round(floor((5*round(DTS/3753.75)+1)/2)*1501.5)")
+		;;
 	30000/1001) fpsvf="null" ;;
 	*)
 		fpsvf="fps=30000/1001"
@@ -141,10 +246,9 @@ cmd_make() {
 	vk=$(awk -v d="$dur" -v a="$audio_k" 'BEGIN{v=int(4.3e9*8/d/1000) - a - 300; if (v>8000) v=8000; print v}')
 	((vk >= 2000)) || die "動画が長すぎて 1 枚の DVD に収まりません（${dur} 秒）"
 
-	local work
-	work="${out%.iso}.work"
-	rm -rf "$work"
-	mkdir -p "$work"
+	trap finish_work EXIT
+	make_work "$out"
+	local work="$WORK"
 
 	echo "変換: ${w}x${h} ${rate}fps → 720x480 ${aspect} 29.97fps、映像 ${vk}kbps" >&2
 	local amap=() acodec=()
@@ -153,8 +257,8 @@ cmd_make() {
 		acodec=(-c:a ac3 -b:a 448k -ar 48000 -ac 2)
 	fi
 	local vf="${sizevf},scale=720:480:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt601:out_range=tv,setsar=${sar},format=yuv420p,${fpsvf}"
-	local vopt=(-c:v mpeg2video -r 30000/1001 -b:v "${vk}k" -maxrate 8500k -minrate 0 -bufsize 1835k -g 15 -bf 2
-		-flags +ilme+ildct -top 1 -aspect "$aspect" -intra_dc_precision 2 -trellis 2 -mbd rd -cmp 2 -subcmp 2
+	local vopt=(-c:v mpeg2video "${ratevopt[@]}" -b:v "${vk}k" -maxrate 8500k -minrate 0 -bf 2
+		-aspect "$aspect" -intra_dc_precision 2 -trellis 2 -mbd rd -cmp 2 -subcmp 2
 		-qmin 1 -lmin 118
 		-color_primaries smpte170m -color_trc smpte170m -colorspace smpte170m
 		-passlogfile "$work/pass")
@@ -162,9 +266,12 @@ cmd_make() {
 	ffmpeg -hide_banner -nostats -loglevel error -y -i "$src" \
 		-map 0:v:0 -vf "$vf" "${vopt[@]}" -pass 1 -an -f null /dev/null
 	ffmpeg -hide_banner -nostats -loglevel error -y -i "$src" \
-		-map 0:v:0 "${amap[@]}" -vf "$vf" "${vopt[@]}" -pass 2 \
-		"${acodec[@]}" \
+		-map 0:v:0 ${amap[@]+"${amap[@]}"} -vf "$vf" "${vopt[@]}" ${timing[@]+"${timing[@]}"} -pass 2 \
+		${acodec[@]+"${acodec[@]}"} \
 		-f dvd -muxrate 10080000 -packetsize 2048 "$work/movie.mpg"
+	if ((film)); then
+		python3 -I "$PULLDOWN" "$work/movie.mpg" || die "29.97fps で表示する目印を付けられませんでした"
+	fi
 
 	local widescreen=""
 	[[ "$aspect" == "16:9" ]] && widescreen=' widescreen="nopanscan"'
@@ -184,33 +291,180 @@ cmd_make() {
   </titleset>
 </dvdauthor>
 EOF
-	(cd "$work" && VIDEO_FORMAT=NTSC dvdauthor -x dvd.xml >dvdauthor.log 2>&1) ||
-		die "dvdauthor に失敗しました（$work/dvdauthor.log）"
+	(cd "$work" && VIDEO_FORMAT=NTSC dvdauthor -x dvd.xml >dvdauthor.log 2>&1) || {
+		tail -n 20 "$work/dvdauthor.log" >&2
+		die "dvdauthor に失敗しました"
+	}
 
-	rm -f "$out"
-	mkisofs -quiet -dvd-video -udf -V "$label" -o "$out" "$work/DVD"
-	((keep)) || rm -rf "$work"
+	mkisofs -quiet -dvd-video -udf -V "$label" -o "$work/dvd.iso" "$work/DVD" || die "mkisofs で ISO を作れませんでした"
+	if ! python3 -I "$CHECK_ISO" "$work/dvd.iso"; then
+		place_failed "$work/dvd.iso" "${out%.iso}"
+		[[ ! -e "$out" ]] || echo "$out は前に作ったもので、今回は変えていません" >&2
+		die "検査に落ちました。ISO が家庭用プレーヤーで読める並びになっていないので、焼かないでください（${FAILED}）"
+	fi
+	# 作っている間に、同じ名前のリンクやフォルダができていないか見直す
+	check_target "$out"
+	mv -f "$work/dvd.iso" "$out" || die "できた ISO を $out に置けませんでした"
+	mention_failed "${out%.iso}"
 	ls -lh "$out"
-	python3 -I "$CHECK_ISO" "$out" || die "ISO が家庭用プレーヤーで読める並びになっていません"
 }
 
 # ---------- check ----------
 cmd_check() {
 	[[ $# -eq 1 && -f "$1" ]] || usage
-	need python3
+	need_checker
 	python3 -I "$CHECK_ISO" "$1"
 }
 
 # ---------- burn ----------
+# ISO を自分だけのフォルダに複製し、そのファイルを SNAP_ISO に入れる。検査・書き込み・突き合わせは同じ複製を使うので、
+# 途中で元の ISO が書き換わったり差し替わったりしても、検査していない中身を焼くことは無い。
+# 同じボリュームの APFS では、clonefile がデータを写さずに一瞬で複製する。できないときは普通に写す
+SNAP="" SNAP_ISO=""
+take_snapshot() {
+	local iso="$1" dir size free
+	dir=$(cd "$(dirname "$iso")" >/dev/null && pwd) || die "$iso のあるフォルダを開けません"
+	SNAP=$(mktemp -d "$dir/.dvd-video.XXXXXX" 2>/dev/null) ||
+		SNAP=$(mktemp -d "${TMPDIR:-/tmp}/dvd-video.XXXXXX") || die "ISO を複製するフォルダを作れません"
+	SNAP_ISO="$SNAP/disc.iso"
+	if ! python3 -I -c 'import ctypes, os, sys
+sys.exit(ctypes.CDLL(None).clonefile(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0) != 0)' \
+		"$iso" "$SNAP_ISO" 2>/dev/null; then
+		size=$(wc -c <"$iso" | tr -d ' ') || die "$iso を読めません"
+		# df の空き（KB）は、使用率（% の付いた欄）の 1 つ前
+		free=$(df -Pk "$SNAP" | awk 'END { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i - 1); exit } }') || free=""
+		[[ "$free" =~ ^[0-9]+$ ]] || die "$SNAP の空き容量を調べられません"
+		((free * 1024 > size)) ||
+			die "ISO を複製する空きがありません（要るのは $size バイト、$(dirname "$SNAP") の空きは $((free * 1024)) バイト）"
+		echo "ISO を $(dirname "$SNAP") に複製しています（終わると消します）" >&2
+		cat "$iso" >"$SNAP_ISO" || die "$iso を複製できません"
+	fi
+	# 複製には、元のファイルのロック（uchg）も付いてくる。外さないと、終わったあとで消せない
+	chflags 0 "$SNAP_ISO" || die "複製した ISO のロックを外せません"
+	chmod 400 "$SNAP_ISO" || die "複製した ISO を読み取り専用にできません"
+}
+
+ISO_DEV=""
+detach_iso() {
+	[[ -n "$ISO_DEV" ]] || return 0
+	hdiutil detach -quiet "$ISO_DEV" || hdiutil detach -quiet -force "$ISO_DEV" ||
+		echo "ISO の取り外しに失敗しました。hdiutil detach $ISO_DEV で外してください" >&2
+	ISO_DEV=""
+}
+
+# burn が終わるときの後始末
+finish_burn() {
+	detach_iso
+	[[ -z "$SNAP" ]] || rm -rf "$SNAP"
+	SNAP=""
+}
+
+# drutil status を読んで D_* に入れる。drutil の文字列を焼く前の判定に使うのはここだけ。
+#   D_STATE  none     ディスクが無い
+#            busy     ドライブがディスクを調べている
+#            blank    空の DVD-R
+#            written  書き込み済みの DVD-R
+#            other    DVD-R 以外の CD / DVD / BD
+#            unknown  読み取れない。知らない表示や drutil の失敗は、空とみなさず、こちらに倒す
+#   D_TYPE   ディスクの種類、D_FREE  空きのブロック数（1 ブロック 2048 バイト）、D_RAW  表示そのもの
+# 空の DVD-R を入れた実機（PIONEER BDR-UD02）の表示:
+#              Type: DVD-R                Name: /dev/disk5
+#        Space Free:  510:38:38         blocks:  2297888 /   4.71GB /   4.38GiB
+#        Space Used:   00:00:00         blocks:        0 /   0.00MB /   0.00MiB
+#       Writability: appendable, blank, overwritable
+read_disc() {
+	local parsed failed=0
+	D_RAW=$(drutil status 2>&1) || failed=1
+	parsed=$(awk '
+		function value(s) { sub(/^[^:]*: */, "", s); sub(/ +$/, "", s); return s }
+		/^ *Type:/ {
+			types++
+			type = value($0)
+			sub(/ *Name:.*/, "", type)
+		}
+		/^ *Space Free:/ { frees++ }
+		/^ *Space Free:.*blocks: *[0-9]+ / {
+			free = $0
+			sub(/.*blocks: */, "", free)
+			free = sprintf("%d", free)
+		}
+		/^ *Space Used:/ { useds++ }
+		/^ *Space Used: *00:00:00 +blocks: *0 / { unused = 1 }
+		/^ *Writability:/ {
+			writabilities++
+			n = split(value($0), list, /, */)
+			for (i = 1; i <= n; i++) {
+				if (list[i] == "blank") blank = 1
+				else if (list[i] !~ /^(appendable|erasable|overwritable)$/) strange = 1
+			}
+		}
+		END {
+			if (types != 1) state = "unknown"
+			else if (type == "No Media Inserted") state = "none"
+			else if (type == "Media Is Busy") state = "busy"
+			else if (type != "DVD-R") state = (type ~ /^(CD|DVD|HD DVD|BD)/ ? "other" : "unknown")
+			# 使った量が 0 でないのに空と出るような、食い違う表示も空とみなさない
+			else if (frees != 1 || useds != 1 || writabilities != 1 || strange || free == "") state = "unknown"
+			else if (blank) state = unused ? "blank" : "unknown"
+			else state = "written"
+			print state "|" type "|" free
+		}' <<<"$D_RAW")
+	IFS='|' read -r D_STATE D_TYPE D_FREE <<<"$parsed"
+	((failed == 0)) || D_STATE="unknown"
+}
+
+# ドライブが 1 台だけで、入っているのが空の DVD-R で、size バイトの ISO が収まるか確かめる。だめなら理由を出して止まる
+need_blank_disc() {
+	local size="$1" drives
+	drives=$(drutil list | awk '/^ *[0-9]+ /{ n++ } END { print n + 0 }') || drives=0
+	((drives > 0)) || die "DVD ドライブが見つかりません（直挿しで認識しないときは USB ハブ経由で繋ぐ）"
+	((drives == 1)) || die "ドライブが $drives 台つながっています。取り違えないよう、使う 1 台だけにしてください"
+
+	read_disc
+	case "$D_STATE" in
+	blank) ;;
+	none) die "ディスクが入っていません。空の DVD-R を入れてください" ;;
+	busy) die "ドライブがディスクを読み込んでいます。少し待ってからやり直してください" ;;
+	other) die "入っているディスクは $D_TYPE です。空の DVD-R を入れてください" ;;
+	written) die "入っている DVD-R は書き込み済みです。空の DVD-R を入れてください" ;;
+	*)
+		printf '%s\n' "$D_RAW" >&2
+		die "ディスクの状態を読み取れません（drutil status の表示は上のとおり）。空の DVD-R だと確かめられないので焼きません"
+		;;
+	esac
+	((D_FREE * 2048 >= size)) ||
+		die "ディスクに収まりません（ISO は $size バイト、空きは $((D_FREE * 2048)) バイト）"
+}
+
+# find -print0 の一覧の件数を出す
+count_files() {
+	tr -dc '\0' <"$1" | wc -c | awk '{ print $1 }'
+}
+
+# make が検査で落とした ISO なら止まる。打った名前だけでなく、リンクをたどった先の、ディスク上の名前（F_GETPATH = 50）も見る
+refuse_failed_iso() {
+	local real
+	real=$(python3 -I -c 'import fcntl, os, sys
+sys.stdout.buffer.write(fcntl.fcntl(os.open(sys.argv[1], os.O_RDONLY), 50, bytes(1024)).split(b"\0")[0])' "$1") ||
+		die "$1 を開けません"
+	if is_failed_name "$1" || is_failed_name "$real"; then
+		die "$1 は焼きません。.failed.iso は、make の検査に落ちた ISO に付く名前です。make で作り直してください"
+	fi
+}
+
 cmd_burn() {
-	local iso="" speed=4 test=1
+	local iso="" speed=4 test=0
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
 		--speed)
 			speed="${2:?}"
 			shift 2
 			;;
-		--no-test)
+		--test)
+			test=1
+			shift
+			;;
+		--no-test) # 既定と同じ
 			test=0
 			shift
 			;;
@@ -223,28 +477,40 @@ cmd_burn() {
 		esac
 	done
 	[[ -n "$iso" && -f "$iso" ]] || usage
-	need hdiutil drutil shasum python3
-	python3 -I "$CHECK_ISO" "$iso" >/dev/null ||
+	need hdiutil drutil diskutil cmp chflags
+	need_checker
+	refuse_failed_iso "$iso"
+	trap finish_burn EXIT
+	take_snapshot "$iso"
+	python3 -I "$CHECK_ISO" "$SNAP_ISO" >/dev/null ||
 		die "$iso は家庭用プレーヤーで読めないおそれがあるので焼きません（dvd-video check で詳細）"
 
-	if ! grep -q . < <(drutil list | tail -n +2); then
-		die "DVD ドライブが見つかりません（直挿しで認識しないときは USB ハブ経由で繋ぐ）"
-	fi
-	grep -q 'Writability: .*blank' < <(drutil status) ||
-		die "空の DVD-R が入っていません（dvd-video status で確認）"
+	local size D_STATE D_TYPE D_FREE D_RAW
+	size=$(wc -c <"$SNAP_ISO" | tr -d ' ')
+	need_blank_disc "$size"
 
 	if ((test)); then
 		echo "テスト書き込み（レーザーは点けない）" >&2
-		hdiutil burn -testburn -noeject -speed "$speed" "$iso"
+		hdiutil burn -testburn -noeject -speed "$speed" "$SNAP_ISO" || die "テスト書き込みに失敗しました。本番は書き込んでいません"
 		echo "ディスクが出てきたら入れ直してください（本番の書き込みは入れるまで待ちます）" >&2
 	fi
+
+	# テスト書き込みでディスクが出てきたときは、入れ直すまで待つ
+	while ((test)); do
+		read_disc
+		[[ "$D_STATE" == none || "$D_STATE" == busy ]] || break
+		sleep 1
+	done
+	# 焼く直前に、ドライブとディスクをもう一度見る
+	need_blank_disc "$size"
 	echo "書き込み（${speed} 倍速・ファイナライズ・照合。十数分かかることがある。途中で抜かない）" >&2
-	hdiutil burn -speed "$speed" -forceclose -verifyburn -noeject "$iso"
+	hdiutil burn -speed "$speed" -forceclose -verifyburn -noeject "$SNAP_ISO" ||
+		die "書き込みか照合に失敗しました。このディスクは使わないでください"
 
 	# 焼いたディスクと ISO の中身を突き合わせる
 	# 書き込みの直後はドライブがディスクを読み直していて、デバイス名もマウント先もしばらく出ない。
 	# 両方が揃うまで取り直す（set -e で黙って終わらないよう、失敗は || で受ける）
-	local disc="" dev img i
+	local disc="" dev attached img i
 	for ((i = 0; i < 60; i++)); do
 		dev=$(drutil status | awk '/Name: \/dev\//{print $NF}') || dev=""
 		if [[ -n "$dev" ]]; then
@@ -255,20 +521,38 @@ cmd_burn() {
 		sleep 1
 	done
 	[[ -n "$disc" ]] || die "書き込みは終わりましたが、焼いたディスクがマウントされません（ISO との突き合わせは未実施）"
-	img=$(hdiutil attach -readonly -nobrowse "$iso" 2>/dev/null | awk -F'\t' 'END{print $NF}') ||
-		die "書き込みは終わりましたが、ISO をマウントできません（ISO との突き合わせは未実施）"
-	local f bad=0
-	for f in "$img"/VIDEO_TS/*; do
-		if [[ "$(shasum <"$f")" == "$(shasum <"$disc/VIDEO_TS/${f##*/}")" ]]; then
-			echo "一致   ${f##*/}"
+	local undone="（ISO との突き合わせは未実施）"
+	attached=$(hdiutil attach -readonly -nobrowse "$SNAP_ISO" 2>/dev/null) ||
+		die "書き込みは終わりましたが、ISO をマウントできません$undone"
+	ISO_DEV=$(awk 'NR == 1 { print $1 }' <<<"$attached")
+	img=$(awk -F'\t' 'END { print $NF }' <<<"$attached")
+	# 一覧が途中で切れると、読めた分だけを比べて一致とみなしてしまうので、両方とも最後まで取れたことを確かめる
+	(cd "$img/VIDEO_TS" && find . -type f -print0) >"$SNAP/iso.list" && [[ -s "$SNAP/iso.list" ]] ||
+		die "書き込みは終わりましたが、ISO のファイルの一覧を取れません$undone"
+	(cd "$disc/VIDEO_TS" && find . -type f -print0) >"$SNAP/disc.list" ||
+		die "書き込みは終わりましたが、ディスクのファイルの一覧を取れません$undone"
+	local f bad=0 compared=0 listed on_disc
+	while IFS= read -r -d '' f; do
+		compared=$((compared + 1))
+		# 読めないファイルも、一致とはみなさない
+		if cmp -s "$img/VIDEO_TS/$f" "$disc/VIDEO_TS/$f"; then
+			echo "一致   ${f#./}"
 		else
-			echo "不一致 ${f##*/}"
+			echo "不一致 ${f#./}"
 			bad=1
 		fi
-	done
-	hdiutil detach -quiet "$img"
-	((bad == 0)) || die "ディスクの中身が ISO と一致しません"
-	drutil eject
+	done <"$SNAP/iso.list"
+	local mismatch="ディスクの中身が ISO と一致しません。このディスクは使わないでください"
+	((bad == 0)) || die "$mismatch"
+	if ! listed=$(count_files "$SNAP/iso.list") || ! on_disc=$(count_files "$SNAP/disc.list"); then
+		die "書き込みは終わりましたが、ファイルの一覧を数えられません$undone"
+	fi
+	[[ "$compared" == "$listed" ]] ||
+		die "書き込みは終わりましたが、比べたファイルと一覧の件数が合いません（比べたのは ${compared}、一覧は ${listed}）$undone"
+	# ISO のファイルが全部ディスクにあるので、数が同じなら、ディスクにだけあるファイルも無い
+	[[ "$on_disc" == "$listed" ]] || die "$mismatch"
+	detach_iso
+	drutil eject || echo "ディスクを取り出せませんでした。Finder などから取り出してください" >&2
 	echo "完了。家庭用の DVD プレーヤーで再生を確かめてください" >&2
 }
 

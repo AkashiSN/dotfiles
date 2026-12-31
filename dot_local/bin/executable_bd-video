@@ -1,0 +1,957 @@
+#!/bin/bash
+# bd-video — 動画ファイルから家庭用の BD レコーダー / プレーヤーで再生できる BD ビデオ（BDMV）を作って焼く
+#
+# 使い方:
+#   bd-video make <動画...> [-o <出力.iso>] [--label <ボリューム名>] [--keep]
+#   bd-video check <ISO>
+#   bd-video burn <ISO> [--speed <倍速>]
+#   bd-video status
+#
+#   make   動画を 1 本の H.264（1920x1080）と AC-3 につなぎ、tsMuxeR で BDMV の ISO にする。
+#          動画は渡した順に並び、それぞれの先頭がチャプターになる（リモコンの「次へ / 前へ」で飛べる）。
+#          メニューは作らない。ディスクを入れると本編が始まり、最後まで続けて再生して止まる。
+#          出力の既定は <1 本目と同じ場所>/<1 本目の名前>_BD.iso。
+#          --keep を付けると途中のファイル（v.264 / a.ac3 / bd.meta）を <出力名>.work/ に残す。
+#          <出力名>.work が前からあれば、何もせずに止まる。
+#          最後に検査を通す。落ちた ISO は <出力名>.failed.iso（あれば <出力名>.2.failed.iso …）になり、
+#          前からある <出力名>.iso は変わらない。出力以外の、前からあるファイルは消さず、上書きもしない。
+#   check  ISO を家庭用プレーヤーと同じ見方で確かめ、項目ごとの合否を出す。終了コードは検査のもの
+#          （0 合格、3 転送レートだけ不合格、1 そのほかの不合格、2 ISO を開けない）。
+#   burn   1 層の BD-R に焼く。先に必ず check を通し、合格しなかった ISO は焼かない（飛ばす方法は無い）。
+#          make の検査に落ちた <名前>.failed.iso も焼かない。
+#          始めに ISO を複製し、検査から突き合わせまで同じ複製を使う。終わると複製は消す。
+#          空の BD-R に収まることを確かめてから、ファイナライズと照合を付けて書く。BD-RE は警告を出し、y と答えたときだけ焼く。
+#          速さの既定は、ディスクが対応する 4 倍以下で一番速いもの。
+#          最後に、ディスクが検査した ISO と 1 バイトも違わないことを確かめて取り出す。違えば取り出さずに失敗で終わる。
+#   status ドライブとディスクの状態を出す（drutil status）。
+#
+# 映像:
+#   - H.264 High@4.1、CRF 16、最大 30Mbps、バッファ 5Mbit。縦横比が合わない分は黒帯を入れる。
+#     絵が細かくて BD の転送レートの上限を超えたときは、バッファを 2.5Mbit、それでも超えれば 1.5Mbit にして作り直す。
+#     作り直すたびに、理由を表示する。
+#   - ディスク上の形式は 3 つ。動画どうしで違うときは止まる。
+#       24p  23.976p のまま。24p ちょうどは 0.1% 遅くする
+#       30p  29.97p を 59.94i の形で格納する（2 つのフィールドは同じ時刻なので画質は落ちない）。
+#            30p ちょうどは 0.1% 遅くする
+#       60i  59.94p / 60p を 59.94i に変換する。変換したことを表示する
+#   - 25p / 50p / 可変フレームレート / インターレース / HDR / BT.709 以外の色は、理由を示して止まる。
+#     黙って画質やフレームレートを落とさない。
+#     壊れている動画や途中で切れた動画でも止まる（非圧縮や MP3 の音声など、壊れても見分けられない形式はある）。
+# 音声: AC-3 448kbps ステレオ 48kHz。動画ごとに映像と同じ長さに揃える（短ければ無音を足し、長ければ切る）。
+#   音声の無い動画には無音を入れる。
+#
+# 前提: macOS の Apple Silicon（tsMuxeR の Mac 版が arm64 のみ）、
+#       ffmpeg / ffprobe / python3 / tsMuxeR（chezmoi で導入）、hdiutil / drutil / diskutil / caffeinate（macOS 標準）
+# 外付けドライブは Mac に直挿しで認識しないことがある。そのときは USB ハブ経由で繋ぐ。
+#
+# テスト用の環境変数: TSMUXER（tsMuxeR の場所）、BD_CHECK_ISO（検査の場所）、BD_MAX_BYTES（ISO の上限）、
+#   BD_X264_PRESET（x264 の preset）、BD_TEST_BIN（コマンドを探す唯一のフォルダ。ここに無いものは本物があっても使わない）
+
+set -euo pipefail
+
+if [[ -n "${BD_TEST_BIN+x}" ]]; then
+	export PATH="${BD_TEST_BIN:?}"
+else
+	export PATH="/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:$PATH"
+fi
+
+CHECK_ISO="${BD_CHECK_ISO:-$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/../libexec/bd-video/check-iso.py}"
+TSMUXER="${TSMUXER:-$HOME/.local/libexec/bd-video/tsMuxeR}"
+# 1 層 BD-R の容量
+MAX_BYTES="${BD_MAX_BYTES:-25025314816}"
+
+usage() {
+	sed -n '4,8p' "$0" | sed 's/^# \{0,1\}//'
+	exit 1
+}
+
+die() {
+	echo "bd-video: $*" >&2
+	exit 1
+}
+
+need() {
+	local c
+	for c in "$@"; do
+		command -v "$c" >/dev/null 2>&1 || die "$c が見つかりません"
+	done
+}
+
+need_checker() {
+	need python3
+	[[ -f "$CHECK_ISO" ]] || die "検査のプログラムがありません（${CHECK_ISO}）。chezmoi apply で入ります"
+}
+
+# 検査の表示から、落ちた項目だけをもう一度出す。40 以上ある OK の行に埋もれさせない
+repeat_ng() {
+	local ng
+	ng=$(grep -a '^NG ' <<<"$1") || return 0
+	printf '検査に落ちた項目:\n%s\n' "$ng" >&2
+}
+
+# ---------- make ----------
+WORK=""
+KEEP_AS=""
+FAILED=""
+# 出力と同じ名前で、make の前からある ISO。新しい ISO に置き換えたら空にする
+OLD_ISO=""
+# 途中で切れた mkv を読んだときの ffmpeg の表示
+CUT_SHORT="File ended prematurely"
+
+# 出力先に使える場所か確かめる。新しく作るか、前からある普通のファイルを置き換えるときだけ通す
+check_target() {
+	[[ ! -L "$1" ]] || die "$1 はリンクです。別の名前にするか、リンクをどけてください"
+	[[ ! -d "$1" ]] || die "$1 はフォルダです"
+	[[ ! -e "$1" || -f "$1" ]] || die "$1 は普通のファイルではありません"
+}
+
+# 今回の作業フォルダを、出力と同じ場所に新しく作って WORK に入れる（同じ場所なら、できた ISO を一瞬で差し替えられる）
+make_work() {
+	local dir
+	dir=$(cd "$(dirname "$1")" >/dev/null && pwd) || die "出力先のフォルダを開けません（${1}）"
+	WORK=$(mktemp -d "$dir/.bd-video.XXXXXX") || die "出力先に作業フォルダを作れません（${dir}）"
+}
+
+# 作業フォルダを片付ける。--keep なら KEEP_AS の名前に変えて残す
+finish_work() {
+	[[ -n "$WORK" ]] || return 0
+	if [[ -z "$KEEP_AS" ]]; then
+		rm -rf "$WORK"
+	elif [[ -e "$KEEP_AS" || -L "$KEEP_AS" ]] || ! mv "$WORK" "$KEEP_AS"; then
+		echo "$KEEP_AS に名前を変えられないので、途中のファイルは $WORK に残します" >&2
+	fi
+	WORK=""
+}
+
+# 検査に落ちた ISO に付ける名前か。macOS のファイル名は大文字と小文字を区別しないので、どちらでも同じに扱う
+is_failed_name() {
+	[[ "$1" == *.[Ff][Aa][Ii][Ll][Ee][Dd].[Ii][Ss][Oo] ]]
+}
+
+# 検査に落ちた ISO を、空いている <名前>.failed.iso か <名前>.2.failed.iso … に置き、その場所を FAILED に入れる
+place_failed() {
+	local base="$2" i=1
+	FAILED="$base.failed.iso"
+	# noclobber の > は、ファイルが無いときだけ作る。先に名前を取ってから、そこへ移す
+	while [[ -e "$FAILED" || -L "$FAILED" ]] || ! (set -C && : >"$FAILED") 2>/dev/null; do
+		i=$((i + 1))
+		((i <= 999)) || die "検査に落ちた ISO を置く名前がありません（${base}.failed.iso など）"
+		FAILED="$base.$i.failed.iso"
+	done
+	mv -f "$1" "$FAILED" || {
+		rm -f "$FAILED"
+		die "検査に落ちた ISO を $FAILED に移せませんでした"
+	}
+}
+
+# 前に検査に落ちた ISO が残っていれば知らせる。消すかどうかは持ち主が決める
+mention_failed() {
+	(
+		# [f] は、ディスク上の名前と照らし合わせて展開させるため（記号が無いと、書いた文字のまま使われる）
+		shopt -s nocaseglob
+		for f in "$1".[f]ailed.iso "$1".[0-9]*.failed.iso; do
+			[[ ! -f "$f" ]] || echo "前に検査に落ちた $f が残っています。要らなければ消してください" >&2
+		done
+	)
+}
+
+# make が終わるときの後始末。失敗したときは、残っている ISO を今回のものと取り違えさせない
+finish_make() {
+	finish_work
+	[[ -z "$OLD_ISO" ]] || echo "$OLD_ISO は前に作ったもので、今回は変えていません" >&2
+}
+
+# 動画を ffmpeg に渡す引数を INPUT に入れる。file: を付けて、: や % を含む名前を URL と取り違えさせない。
+# 壊れたデータで止める -xerror は、HEVC だけは explode を付けないと映像の破損に気づかない
+set_input() {
+	INPUT=(-i "file:$1")
+	[[ "$2" != hevc ]] || INPUT=(-err_detect:V:0 explode "${INPUT[@]}")
+}
+
+# ffmpeg が失敗したあとに、動画を 1 本ずつ読み直して壊れているものを探す。
+# 途中で切れた mkv は終了コードに出ないので、表示で見分ける
+damaged() {
+	local log
+	set_input "$1" "$2"
+	log=$(ffmpeg -nostdin -hide_banner -v error -xerror "${INPUT[@]}" -map 0:V:0 -map '0:a:0?' -f null - 2>&1) ||
+		return 0
+	[[ "$log" == *"$CUT_SHORT"* ]]
+}
+
+# 動画を 1 本調べて、P_* に入れる。受け付けないものは理由を出して 1 を返す
+probe() {
+	local src="$1" info
+	reject() {
+		echo "bd-video: $src: $*" >&2
+		return 1
+	}
+	# V:0 はカバー画像を除いた最初の映像
+	if ! info=$(ffprobe -v error -select_streams V:0 -show_entries \
+		"stream=codec_name,nb_frames,width,height,r_frame_rate,avg_frame_rate,field_order,color_space,color_transfer,color_primaries:format=start_time" \
+		-of default=nw=1 "file:$src"); then
+		reject "動画として読めません"
+		return 1
+	fi
+	field() { awk -F= -v k="$1" '$1 == k { print $2; exit }' <<<"$info"; }
+
+	P_RATE=$(field r_frame_rate)
+	[[ -n "$P_RATE" ]] || {
+		reject "映像がありません"
+		return 1
+	}
+	P_SIZE="$(field width)x$(field height)"
+	P_CODEC=$(field codec_name)
+
+	# 途中で切れた mov / mp4 は、残っている分だけなら正常に読めてしまう。ヘッダーのフレーム数と比べる。
+	# 編集で切り落とされた部分も数えるよう、編集の情報は無視させる
+	local listed stored
+	listed=$(field nb_frames)
+	if [[ "$listed" =~ ^[0-9]+$ ]] && stored=$(ffprobe -v error -ignore_editlist 1 -select_streams V:0 -count_packets \
+		-show_entries stream=nb_read_packets -of default=nw=1:nk=1 "file:$src" 2>/dev/null) && ((stored < listed)); then
+		reject "動画が途中で切れています（$listed フレームのうち $stored フレームしかありません）。コピーし直すか、書き出し直してください"
+		return 1
+	fi
+
+	# 全パケットの表示時刻と長さから、フレーム数・映像の始まり・時刻の刻みの揺れを求める。
+	# D の付いたパケットは編集で切り落とされた部分で、再生されない
+	local packets jitter first
+	if ! packets=$(ffprobe -v error -select_streams V:0 -show_entries packet=pts,pts_time,duration,flags \
+		-of csv=p=0 "file:$src" | awk -F, '$4 !~ /D/' | sort -t, -k1,1n); then
+		reject "映像を最後まで読めません"
+		return 1
+	fi
+	read -r P_FRAMES first jitter < <(awk -F, '
+		function widen(k, v) {
+			if (!(k in lo) || v < lo[k]) lo[k] = v
+			if (!(k in hi) || v > hi[k]) hi[k] = v
+		}
+		NF >= 3 {
+			n++
+			if ($3 != "N/A") widen("duration", $3 + 0)
+			if ($1 == "N/A") next
+			if (seen) widen("step", $1 - prev); else first = $2
+			prev = $1; seen = 1
+		}
+		END {
+			for (k in lo) if (hi[k] - lo[k] > jitter) jitter = hi[k] - lo[k]
+			print n + 0, (seen ? first : 0), jitter + 0
+		}' <<<"$packets")
+	((P_FRAMES > 0)) || {
+		reject "映像のフレームがありません"
+		return 1
+	}
+	# ffmpeg は全ストリームの一番早い時刻を 0 とみなすので、映像の始まりもそこから測る
+	P_START=$(awk -v v="$first" -v f="$(field start_time)" 'BEGIN { d = v - f; printf "%.6f", (d > 0 ? d : 0) }')
+
+	# 可変フレームレート: 刻みの揺れが時刻の 1 目盛りを超えるか、平均が 0.1% より大きく外れる
+	local avg rn rd an ad
+	avg=$(field avg_frame_rate)
+	rn=${P_RATE%/*} rd=${P_RATE#*/} an=${avg%/*} ad=${avg#*/}
+	if ((jitter > 1 || ad == 0 || (an * rd - rn * ad) * 1000 > rn * ad || (rn * ad - an * rd) * 1000 > rn * ad)); then
+		reject "可変フレームレートの動画は使えません（公称 ${P_RATE}、平均 ${avg}）。固定のフレームレートで書き出し直してください"
+		return 1
+	fi
+
+	P_SLOW=0
+	case "$P_RATE" in
+	24000/1001) P_FORMAT=24p ;;
+	24/1) P_FORMAT=24p P_SLOW=1 ;;
+	30000/1001) P_FORMAT=30p ;;
+	30/1) P_FORMAT=30p P_SLOW=1 ;;
+	60000/1001) P_FORMAT=60i ;;
+	60/1) P_FORMAT=60i P_SLOW=1 ;;
+	*)
+		reject "フレームレート $P_RATE は使えません（使えるのは 23.976 / 24 / 29.97 / 30 / 59.94 / 60fps）"
+		return 1
+		;;
+	esac
+
+	local scan space transfer primaries
+	scan=$(field field_order)
+	case "$scan" in
+	progressive | unknown | "") ;;
+	*)
+		reject "インターレースの動画は使えません（field_order=${scan}）。プログレッシブで書き出し直してください"
+		return 1
+		;;
+	esac
+
+	space=$(field color_space) transfer=$(field color_transfer) primaries=$(field color_primaries)
+	case "$transfer" in
+	smpte2084 | arib-std-b67)
+		reject "HDR の動画は使えません（color_transfer=${transfer}）。SDR の BT.709 で書き出し直してください"
+		return 1
+		;;
+	esac
+	case "$primaries" in
+	bt709 | unknown | "") ;;
+	*)
+		reject "BT.709 以外の色の動画は使えません（color_primaries=${primaries}）"
+		return 1
+		;;
+	esac
+	case "$space" in
+	bt709 | gbr | unknown | "") ;;
+	*)
+		reject "BT.709 以外の色の動画は使えません（color_space=${space}）"
+		return 1
+		;;
+	esac
+
+	# 音声が無ければ P_AUDIO は空。P_CUT は、映像が始まる前にある音声の秒数（1ms 未満なら空）
+	if ! P_AUDIO=$(ffprobe -v error -select_streams a:0 -show_entries stream=start_time -of default=nw=1 "file:$src"); then
+		reject "音声を調べられません"
+		return 1
+	fi
+	P_CUT=$(awk -v v="$first" -v a="${P_AUDIO#*=}" 'BEGIN { if (a ~ /^-?[0-9]/ && v - a >= 0.001) printf "%.3f", v - a }')
+}
+
+cmd_make() {
+	local srcs=() out="" label="" keep=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		-o)
+			out="${2:?}"
+			shift 2
+			;;
+		--label)
+			label="${2:?}"
+			shift 2
+			;;
+		--keep)
+			keep=1
+			shift
+			;;
+		-*) usage ;;
+		*)
+			srcs+=("$1")
+			shift
+			;;
+		esac
+	done
+	local n=${#srcs[@]} src
+	((n > 0)) || usage
+	for src in "${srcs[@]}"; do
+		[[ -f "$src" ]] || die "$src がありません"
+	done
+	need ffmpeg ffprobe
+	[[ -f "$TSMUXER" && -x "$TSMUXER" ]] || die "tsMuxeR がありません（${TSMUXER}）。chezmoi apply で入ります。
+一度入れたあとに消した場合は、それだけでは入りません。先に、導入スクリプトを実行した記録を消してください:
+  chezmoi state delete --bucket=entryState --key=\"\$HOME/.chezmoiscripts/53-tsmuxer.sh\""
+	need_checker
+
+	local base
+	base=$(basename "${srcs[0]%.*}")
+	[[ -n "$out" ]] || out="$(cd "$(dirname "${srcs[0]}")" && pwd)/${base}_BD.iso"
+	[[ "$out" == *.iso ]] || die "出力の名前は .iso で終わらせてください（${out}）"
+	! is_failed_name "$out" || die "出力の名前を .failed.iso で終わらせないでください（${out}）。検査に落ちた ISO に付ける名前で、burn は焼きません"
+	[[ -d "$(dirname "$out")" ]] || die "出力先のフォルダがありません（$(dirname "$out")）"
+	check_target "$out"
+	for src in "${srcs[@]}"; do
+		[[ ! "$out" -ef "$src" ]] || die "出力が、渡された動画と同じファイルです（${out}）。別の名前にしてください"
+	done
+	if ((keep)); then
+		KEEP_AS="${out%.iso}.work"
+		[[ ! -e "$KEEP_AS" && ! -L "$KEEP_AS" ]] ||
+			die "$KEEP_AS が前からあります。--keep はこの名前に途中のファイルを残すので、名前を変えるか消してからやり直してください"
+	fi
+	[[ ! -e "$out" ]] || OLD_ISO="$out"
+	trap finish_make EXIT
+	# ボリューム名は英大文字・数字・_ で 32 文字まで
+	if [[ -z "$label" ]]; then
+		label=$(printf '%s' "$base" | LC_ALL=C tr -c 'A-Za-z0-9_' '_' | tr '[:lower:]' '[:upper:]' | cut -c1-32)
+		[[ "$label" =~ [A-Z0-9] ]] || label="BD_VIDEO"
+	elif [[ -n "$(printf '%s' "$label" | LC_ALL=C tr -d 'A-Z0-9_')" || ${#label} -gt 32 ]]; then
+		die "--label は英大文字・数字・_ で 32 文字までにしてください（${label}）"
+	fi
+
+	# 動画を全部調べてから、受け付けられないものがあれば止まる
+	local P_RATE P_SIZE P_FORMAT P_SLOW P_FRAMES P_START P_AUDIO P_CUT P_CODEC INPUT
+	local rates=() sizes=() formats=() slows=() counts=() starts=() audios=() cuts=() codecs=() bad=0 mixed=0 i
+	for src in "${srcs[@]}"; do
+		probe "$src" || {
+			bad=1
+			continue
+		}
+		rates+=("$P_RATE") sizes+=("$P_SIZE") formats+=("$P_FORMAT") slows+=("$P_SLOW")
+		counts+=("$P_FRAMES") starts+=("$P_START") audios+=("$P_AUDIO") cuts+=("$P_CUT") codecs+=("$P_CODEC")
+		[[ "$P_FORMAT" == "${formats[0]}" ]] || mixed=1
+	done
+	((bad == 0)) || die "使えない動画があるので止めます"
+	if ((mixed)); then
+		for ((i = 0; i < n; i++)); do
+			echo "  ${srcs[i]}: ${rates[i]}fps → ${formats[i]}" >&2
+		done
+		die "ディスク上の形式が動画どうしで違います。DaVinci Resolve で同じフレームレートに揃えて書き出してください"
+	fi
+
+	# 形式ごとの違い。1 フレームは 1001/fps 秒
+	local format="${formats[0]}" fps meta_fps x264 flags=()
+	# b-pyramid=none: 他の絵から参照される B フレームを作らせない。tsMuxeR は絵の並べ替えの深さを先頭の 2MB だけで
+	# 決め、そのあとで初めてこの形が現れると、途中から DTS を 1 フレームずらして同じ DTS の絵を 2 枚作る
+	x264="bluray-compat=1:vbv-maxrate=30000:open-gop=1:slices=4:nal-hrd=vbr:aud=1:force-cfr=1:bframes=3:b-pyramid=none"
+	x264+=":ref=4:min-keyint=1"
+	case "$format" in
+	24p)
+		fps=24000 meta_fps=23.976
+		x264+=":keyint=24"
+		;;
+	30p)
+		fps=30000 meta_fps=29.97
+		x264+=":keyint=30:fake-interlaced=1:pic-struct=1"
+		;;
+	60i)
+		fps=30000 meta_fps=29.97
+		x264+=":keyint=30:tff=1:pic-struct=1"
+		flags=(-flags +ilme+ildct)
+		;;
+	esac
+
+	# 動画ごとに映像と音声の長さを揃えてから、つないで 1 回だけ圧縮する。
+	# 映像は時刻をフレーム番号から付け直す。ちょうど 24 / 30 / 60fps の動画は、これで 0.1% 遅くなる。
+	# 音声の長さは、つないだ全体の境目を 48kHz のサンプルに丸めた差にして、端数を溜めない
+	local inputs=() graph="" vjoin="" ajoin="" chapters="" keys=""
+	local total=0 samples=0 end frames ticks us v a
+	for ((i = 0; i < n; i++)); do
+		set_input "${srcs[i]}" "${codecs[i]}"
+		inputs+=("${INPUT[@]}")
+		frames=${counts[i]}
+
+		# チャプターは先頭のフレームより前に来てはいけない（前の動画の終わりから再生が始まりうる）。
+		# ディスク上の単位（45kHz）に切り上げる。tsMuxeR は受け取った秒を 45kHz に切り捨てるので、
+		# 1/4 目盛り足した時刻をマイクロ秒で渡し、狙った目盛りに落とす
+		ticks=$(((total * 1001 * 45000 + fps - 1) / fps))
+		us=$((ticks > 0 ? (4 * ticks + 1) * 100 / 18 : 0))
+		chapters+="${chapters:+;}$(printf '%02d:%02d:%02d.%06d' \
+			$((us / 3600000000)) $((us / 60000000 % 60)) $((us / 1000000 % 60)) $((us % 1000000)))"
+		keys+="${keys:++}eq(n,$total)"
+
+		v="scale=w='2*round(min(1920,1080*dar)/2)':h='2*round(min(1080,1920/dar)/2)'"
+		v+=":flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv"
+		v+=",setsar=1,format=yuv420p,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
+		if [[ "$format" == 60i ]]; then
+			echo "${srcs[i]}: ${rates[i]}fps を 59.94i に変換します" >&2
+			# 2 フレームで 1 枚になる。奇数のときは最後のフレームを 1 つ足し、次の動画と混ぜない
+			((frames % 2 == 0)) || v+=",tpad=stop=1:stop_mode=clone"
+			frames=$(((frames + 1) / 2))
+			v+=",interlace=scan=tff:lowpass=complex"
+		fi
+		v+=",settb=1001/$fps,setpts=N"
+		v+=",setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+		graph+="[$i:V:0]${v}[v$i];"
+		vjoin+="[v$i]"
+
+		total=$((total + frames))
+		end=$(((total * 1001 * 48000 * 2 + fps) / (2 * fps)))
+		if [[ -n "${audios[i]}" ]]; then
+			[[ -z "${cuts[i]}" ]] ||
+				echo "${srcs[i]}: 映像が始まる前にある ${cuts[i]} 秒の音声を切ります" >&2
+			a="[$i:a:0]atrim=start=${starts[i]},asetpts=PTS-${starts[i]}/TB"
+			a+=",aresample=48000:async=1:first_pts=0"
+			((slows[i] == 0)) || a+=",atempo=1000/1001"
+		else
+			a="anullsrc=r=48000:cl=stereo"
+		fi
+		a+=",aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+		graph+="${a},apad,atrim=end_sample=$((end - samples)),asetpts=N/SR/TB[a$i];"
+		ajoin+="[a$i]"
+		samples=$end
+
+		echo "変換: ${srcs[i]}（${sizes[i]} ${rates[i]}fps）→ 1920x1080 ${format}、${frames} フレーム" >&2
+	done
+	graph+="${vjoin}concat=n=$n:v=1:a=0[v];${ajoin}concat=n=$n:v=0:a=1[a]"
+
+	make_work "$out"
+
+	# tsMuxeR は、およそ 0.1 秒（PCR の間隔）ごとの絵をその 0.1 秒のうちに送り、転送レートを抑えない。
+	# x264 のバッファ（vbv-bufsize）が大きいと、細かい絵が続くところで BD の上限 48Mbps を超える。
+	# 小さいほど超えにくいが、画質は落ちる。5Mbit から始め、超えたときだけ段階的に小さくする。
+	# 1.5Mbit なら 29.97 では計算の上で収まる（0.1 秒に最大 1.5 + 30 × 0.1 = 4.5Mbit。パケットのヘッダーと音声を
+	# 足しても 4.8Mbit に届かない）。23.976p は PCR の間隔が約 0.083 秒と短く、計算の上では数 % 超えうる
+	local bufsizes=(5000 2500 1500) names=(5 2.5 1.5) step bufsize encoded bytes code
+	for ((step = 0; step < ${#bufsizes[@]}; step++)); do
+		bufsize=${bufsizes[step]}
+		# -xerror で、壊れたデータを読んだら止める（既定では、乱れた絵や抜けた音のまま続ける）
+		if ! ffmpeg -nostdin -hide_banner -nostats -loglevel error -xerror -y "${inputs[@]}" -filter_complex "$graph" \
+			-map '[v]' -c:v libx264 -preset "${BD_X264_PRESET:-slow}" -crf 16 -profile:v high -level 4.1 \
+			-r "$fps/1001" -forced-idr 1 -force_key_frames "expr:$keys" -x264-params "$x264:vbv-bufsize=$bufsize" ${flags[@]+"${flags[@]}"} \
+			-color_primaries bt709 -color_trc bt709 -colorspace bt709 -f h264 "file:$WORK/v.264" \
+			-map '[a]' -c:a ac3 -b:a 448k -ar 48000 -ac 2 -f ac3 "file:$WORK/a.ac3" 2>&1 | tee "$WORK/ffmpeg.log" >&2 ||
+			grep -q "$CUT_SHORT" "$WORK/ffmpeg.log"; then
+			echo "変換を止めました。壊れた動画が無いか調べます" >&2
+			for ((i = 0; i < n; i++)); do
+				damaged "${srcs[i]}" "${codecs[i]}" || continue
+				echo "bd-video: ${srcs[i]}: 動画が壊れています（ffmpeg の表示は上のとおり）。コピーし直すか、書き出し直してください" >&2
+				bad=1
+			done
+			((bad == 0)) || die "壊れた動画があるので止めます"
+			die "変換に失敗しました（原因は上の ffmpeg の表示）"
+		fi
+
+		# チャプターはフレーム数から決めているので、コマの過不足があれば位置がずれる
+		encoded=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets \
+			-of csv=p=0 "file:$WORK/v.264")
+		[[ "$encoded" == "$total" ]] ||
+			die "変換後のフレーム数が合いません（予定 ${total}、実際 ${encoded}）。壊れた動画が混ざっていないか確かめてください"
+
+		# --no-pcr-on-video-pid は、時刻の基準（PCR）を BD の決まりの PID 0x1001 に置く。付けないと映像の PID に載り、
+		# tsMuxeR が clpi に書く 0x1001 と食い違う。
+		# --new-audio-pes は、AC-3 のパケットを stream_id 0xFD・拡張 0x71 にする。0xBD だと、BD ビデオとして再生したときに
+		# 音の出ないプレーヤーがある。--blu-ray だけでは、どちらも有効にならない
+		cat >"$WORK/bd.meta" <<META
+MUXOPT --no-pcr-on-video-pid --new-audio-pes --blu-ray --custom-chapters=$chapters --label=$label
+V_MPEG4/ISO/AVC, "v.264", fps=$meta_fps
+A_AC3, "a.ac3"
+META
+		(cd "$WORK" && "$TSMUXER" bd.meta bd.iso >tsmuxer.log 2>&1) && [[ -s "$WORK/bd.iso" ]] || {
+			tail -n 20 "$WORK/tsmuxer.log" >&2
+			die "tsMuxeR で ISO を作れませんでした"
+		}
+
+		bytes=$(wc -c <"$WORK/bd.iso" | tr -d ' ')
+		((bytes <= MAX_BYTES)) ||
+			die "1 層の BD-R に収まりません（ISO は $bytes バイト、上限は $MAX_BYTES バイト）。動画を減らすか、ディスクを分けてください"
+
+		code=0
+		# -u で、項目を 1 つずつその場で表示させる。pipefail なので、終了コードは検査のものになる
+		python3 -I -u "$CHECK_ISO" "$WORK/bd.iso" --chapters "$n" --video "$WORK/v.264" --audio "$WORK/a.ac3" |
+			tee "$WORK/check.log" || code=$?
+		# 3 は、転送レートだけで落ちたとき
+		((code == 3 && step + 1 < ${#bufsizes[@]})) || break
+		echo "絵が細かく、BD の転送レートの上限を超えました。バッファを ${names[step + 1]}Mbit に小さくして作り直します（画質が落ちることがあります）" >&2
+	done
+	if ((code != 0)); then
+		place_failed "$WORK/bd.iso" "${out%.iso}"
+		((code != 3)) ||
+			echo "絵が細かすぎて、一番小さいバッファでも BD の転送レートの上限を超えました。元の動画のフィルムグレインやノイズ、細かく動く模様を減らして（ノイズ除去や軽いぼかしをかけて）書き出し直してください" >&2
+		repeat_ng "$(<"$WORK/check.log")"
+		die "検査に落ちました。この ISO は焼かないでください（${FAILED}）"
+	fi
+	# 作っている間に、同じ名前のリンクやフォルダができていないか見直す
+	check_target "$out"
+	mv -f "$WORK/bd.iso" "$out" || die "できた ISO を $out に置けませんでした"
+	OLD_ISO=""
+	mention_failed "${out%.iso}"
+	ls -lh "$out"
+}
+
+# ---------- check ----------
+cmd_check() {
+	[[ $# -eq 1 && "$1" != -* ]] || usage
+	need_checker
+	python3 -I "$CHECK_ISO" "$1"
+}
+
+# ---------- burn ----------
+# drutil status を読んで D_* に入れる。drutil の文字列を判定に使うのはここだけ。
+#   D_STATE  none     ディスクが無い
+#            busy     ドライブがディスクを調べている
+#            blank    空の BD-R / BD-RE
+#            written  書き込み済みの BD-R / BD-RE
+#            other    そのほかのディスク（CD / DVD / BD-ROM）
+#            unknown  読み取れない。知らない表示は空とみなさず、こちらに倒す
+#   D_TYPE   ディスクの種類、D_NAME  disk5 の形のデバイス名、D_FREE  空きのブロック数（1 ブロック 2048 バイト）
+#   D_SPEED  ディスクが対応する 4 倍以下で一番速いもの。無ければ 4（ドライブが対応する一番遅い速さになる）
+#   D_RAW    drutil status の表示そのもの
+# 空の 1 層 BD-R を入れた実機（PIONEER BDR-UD02）の表示。BD-R でも overwritable と出るので、BD-RE との区別には Type を使う:
+#              Type: BD-R                 Name: /dev/disk5
+#      Write Speeds: 2x, 4x, 6x
+#        Space Free: 2715:25:17         blocks: 12219392 /  25.03GB /  23.31GiB
+#        Space Used:   00:00:00         blocks:        0 /   0.00MB /   0.00MiB
+#       Writability: appendable, blank, overwritable
+# 焼いたあとは空きが 0 になり、Writability の行は残って値が空になる。BD-RE の表示は、実機では未確認
+read_disc() {
+	local parsed failed=0
+	# 失敗したときは、何が表示されていても読み取れないものとして扱う
+	D_RAW=$(drutil status 2>&1) || failed=1
+	parsed=$(awk '
+		function value(s) { sub(/^[^:]*: */, "", s); sub(/ +$/, "", s); return s }
+		/^ *Type:/ {
+			types++
+			type = value($0)
+			if (match(type, /Name: \/dev\/disk[0-9]+$/)) name = substr(type, RSTART + 11)
+			sub(/ *Name:.*/, "", type)
+		}
+		/^ *Write Speeds:/ {
+			n = split(value($0), list, /, */)
+			for (i = 1; i <= n; i++)
+				if (list[i] ~ /^[0-9]+x$/ && list[i] + 0 <= 4 && list[i] + 0 > speed) speed = list[i] + 0
+		}
+		/^ *Space Free:/ { frees++ }
+		/^ *Space Free:.*blocks: *[0-9]+ / {
+			free = $0
+			sub(/.*blocks: */, "", free)
+			free = sprintf("%d", free)
+		}
+		/^ *Space Used:/ { useds++ }
+		/^ *Space Used: *00:00:00 +blocks: *0 / { unused = 1 }
+		/^ *Writability:/ {
+			writabilities++
+			n = split(value($0), list, /, */)
+			for (i = 1; i <= n; i++) {
+				if (list[i] == "blank") blank = 1
+				else if (list[i] !~ /^(appendable|erasable|overwritable)$/) strange = 1
+			}
+		}
+		END {
+			if (types != 1) state = "unknown"
+			else if (type == "No Media Inserted") state = "none"
+			else if (type == "Media Is Busy") state = "busy"
+			else if (type ~ /^(CD|DVD|HD DVD|BD-ROM)/) state = "other"
+			else if (type !~ /^BD-RE?$/) state = "unknown"
+			# 使った量が 0 でないのに空と出るような、食い違う表示も空とみなさない
+			else if (frees != 1 || useds != 1 || writabilities != 1 || strange || free == "") state = "unknown"
+			else if (blank) state = unused ? "blank" : "unknown"
+			else state = "written"
+			print state "|" type "|" name "|" free "|" (speed ? speed : 4)
+		}' <<<"$D_RAW")
+	IFS='|' read -r D_STATE D_TYPE D_NAME D_FREE D_SPEED <<<"$parsed"
+	((failed == 0)) || D_STATE="unknown"
+}
+
+# 入っているディスクに size バイトの ISO を焼けるか確かめる。焼けなければ理由を出して止まる
+need_blank_disc() {
+	local size="$1" drives
+	drives=$(drutil list | awk '/^ *[0-9]+ /{ n++ } END { print n + 0 }') || drives=0
+	((drives > 0)) || die "BD ドライブが見つかりません（直挿しで認識しないときは USB ハブ経由で繋ぐ）"
+	((drives == 1)) || die "ドライブが $drives 台つながっています。取り違えないよう、使う 1 台だけにしてください"
+
+	read_disc
+	case "$D_STATE" in
+	blank) ;;
+	none) die "ディスクが入っていません。空の BD-R を入れてください" ;;
+	busy) die "ドライブがディスクを読み込んでいます。少し待ってからやり直してください" ;;
+	other) die "入っているディスクは $D_TYPE です。空の BD-R を入れてください" ;;
+	written) die "入っている $D_TYPE は書き込み済みです。空の BD-R を入れてください" ;;
+	*)
+		printf '%s\n' "$D_RAW" >&2
+		die "ディスクの状態を読み取れません（drutil status の表示は上のとおり）。空の BD-R だと確かめられないので焼きません"
+		;;
+	esac
+	((D_FREE * 2048 >= size)) ||
+		die "ディスクに収まりません（ISO は $size バイト、空きは $((D_FREE * 2048)) バイト）"
+	((D_FREE * 2048 <= MAX_BYTES)) ||
+		die "1 層（25GB）のディスクではありません（空きは $((D_FREE * 2048)) バイト）。1 層の BD-R を入れてください"
+}
+
+# デバイスの先頭から size バイトを出す。/dev/rdiskN は 2048 バイトの倍数でしか読めないので、
+# 1MiB ずつ読み、端数を 2048 バイトずつ読む
+read_device() {
+	local dev="$1" size="$2" mib=1048576
+	local full=$((size / mib)) rest=$((size % mib / 2048))
+	((full == 0)) || dd if="$dev" bs=$mib count="$full" status=none || return 1
+	((rest == 0)) || dd if="$dev" bs=2048 skip=$((full * 512)) count="$rest" status=none
+}
+
+# 焼いたディスクを手で突き合わせる方法を出す。read_device と同じ範囲を読む
+show_manual_compare() {
+	local size="$1" sum="$2" dev="/dev/rdisk${3#disk}" mib=1048576 reads=""
+	local full=$((size / mib)) rest=$((size % mib / 2048))
+	((full == 0)) || reads="dd if=$dev bs=$mib count=$full"
+	((rest == 0)) || reads+="${reads:+; }dd if=$dev bs=2048 skip=$((full * 512)) count=$rest"
+	cat >&2 <<EOF
+焼き直さなくても、次のコマンドでディスクを読み直して確かめられます（読むだけで、書き込みません）。
+  sudo sh -c '$reads' | shasum -a 256
+表示がこの値（検査した ISO の SHA-256）と同じなら、ディスクの中身は検査した ISO と同じです。
+  ${sum%% *}
+rdisk の番号は、ディスクを入れ直すと変わります。先に bd-video status の Name: /dev/diskN で確かめてください。
+EOF
+}
+
+# ISO を自分だけのフォルダに複製し、そのファイルを SNAP_ISO に入れる。検査・書き込み・突き合わせは同じ複製を使うので、
+# 途中で元の ISO が書き換わったり差し替わったりしても、検査していない中身を焼くことは無い。
+# 同じボリュームの APFS では、clonefile がデータを写さずに一瞬で複製する。できないときは普通に写す
+SNAP="" SNAP_ISO=""
+take_snapshot() {
+	local iso="$1" dir size free
+	dir=$(cd "$(dirname "$iso")" >/dev/null && pwd) || die "$iso のあるフォルダを開けません"
+	SNAP=$(mktemp -d "$dir/.bd-video.XXXXXX" 2>/dev/null) ||
+		SNAP=$(mktemp -d "${TMPDIR:-/tmp}/bd-video.XXXXXX") || die "ISO を複製するフォルダを作れません"
+	SNAP_ISO="$SNAP/disc.iso"
+	if ! python3 -I -c 'import ctypes, os, sys
+sys.exit(ctypes.CDLL(None).clonefile(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0) != 0)' \
+		"$iso" "$SNAP_ISO" 2>/dev/null; then
+		size=$(wc -c <"$iso" | tr -d ' ') || die "$iso を読めません"
+		# df の空き（KB）は、使用率（% の付いた欄）の 1 つ前
+		free=$(df -Pk "$SNAP" | awk 'END { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i - 1); exit } }') || free=""
+		[[ "$free" =~ ^[0-9]+$ ]] || die "$SNAP の空き容量を調べられません"
+		((free * 1024 > size)) ||
+			die "ISO を複製する空きがありません（要るのは $size バイト、$(dirname "$SNAP") の空きは $((free * 1024)) バイト）"
+		echo "ISO を $(dirname "$SNAP") に複製しています（終わると消します）" >&2
+		cat "$iso" >"$SNAP_ISO" || die "$iso を複製できません"
+	fi
+	# 複製には、元のファイルのロック（uchg）も付いてくる。外さないと、終わったあとで消せない
+	chflags 0 "$SNAP_ISO" || die "複製した ISO のロックを外せません"
+	chmod 400 "$SNAP_ISO" || die "複製した ISO を読み取り専用にできません"
+}
+
+ISO_DEV=""
+detach_iso() {
+	[[ -n "$ISO_DEV" ]] || return 0
+	hdiutil detach -quiet "$ISO_DEV" || hdiutil detach -quiet -force "$ISO_DEV" ||
+		echo "ISO の取り外しに失敗しました。hdiutil detach $ISO_DEV で外してください" >&2
+	ISO_DEV=""
+}
+
+# burn が終わるときの後始末
+finish_burn() {
+	detach_iso
+	[[ -z "$SNAP" ]] || rm -rf "$SNAP"
+	SNAP=""
+}
+
+# find -print0 の一覧の件数を出す
+count_files() {
+	tr -dc '\0' <"$1" | wc -c | awk '{ print $1 }'
+}
+
+# ISO とディスクを、マウントした全ファイルで突き合わせる。同じなら 0、違えば 1。
+# 突き合わせられなければ DISC_WHY に理由を入れて 2 を返す
+compare_mounted() {
+	local iso="$1" disc="$2" attached img f code bad=0 compared=0 listed on_disc
+	DISC_WHY="ISO をマウントできません"
+	attached=$(hdiutil attach -readonly -nobrowse "$iso" 2>/dev/null) || return 2
+	ISO_DEV=$(awk 'NR == 1 { print $1 }' <<<"$attached")
+	img=$(awk -F'\t' 'END { print $NF }' <<<"$attached")
+	[[ -d "$img/BDMV" ]] || return 2
+	# 一覧が途中で切れると、読めた分だけを比べて一致とみなしてしまうので、両方とも最後まで取れたことを確かめる
+	DISC_WHY="ISO のファイルの一覧を取れません"
+	(cd "$img" && find . -type f -print0) >"$SNAP/iso.list" || return 2
+	[[ -s "$SNAP/iso.list" ]] || return 2
+	DISC_WHY="ディスクのファイルの一覧を取れません"
+	(cd "$disc" && find . -type f -print0) >"$SNAP/disc.list" || return 2
+	while IFS= read -r -d '' f; do
+		compared=$((compared + 1))
+		code=1
+		[[ ! -f "$disc/$f" ]] || {
+			code=0
+			cmp -s "$img/$f" "$disc/$f" || code=$?
+		}
+		case "$code" in
+		0) echo "一致   ${f#./}" ;;
+		1)
+			echo "不一致 ${f#./}"
+			bad=1
+			;;
+		*)
+			DISC_WHY="${f#./} を読めません"
+			return 2
+			;;
+		esac
+	done <"$SNAP/iso.list"
+	((bad == 0)) || return 1
+	DISC_WHY="ファイルの一覧を数えられません"
+	listed=$(count_files "$SNAP/iso.list") && on_disc=$(count_files "$SNAP/disc.list") || return 2
+	DISC_WHY="比べたファイルと一覧の件数が合いません（比べたのは ${compared}、一覧は ${listed}）"
+	[[ "$compared" == "$listed" ]] || return 2
+	# ISO のファイルが全部ディスクにあるので、数が同じなら、ディスクにだけあるファイルも無い
+	[[ "$on_disc" == "$listed" ]]
+}
+
+# 焼いたディスクを、検査した ISO（大きさ size、ハッシュ sum）と突き合わせて DISC_RESULT に入れる。
+#   match  同じ
+#   differ 違う
+#   undone 突き合わせられなかった（理由は DISC_WHY）
+compare_disc() {
+	local iso="$1" size="$2" sum="$3"
+	# 書き込みの直後はドライブがディスクを読み直していて、デバイス名もマウント先もしばらく出ない。
+	# 読めるまで取り直す。権限が無くてデバイスを読めないときは、マウントを待つ
+	local dev="" disc="" err disc_sum code=0 i
+	DISC_RESULT=undone DISC_WHY="焼いたディスクが見つかりません" DISC_NAME=""
+	for ((i = 0; i < 60; i++)); do
+		read_disc
+		case "$D_STATE" in
+		none | busy | blank) D_NAME="" ;;
+		esac
+		if [[ -n "$D_NAME" ]]; then
+			DISC_NAME="$D_NAME"
+			if err=$(LC_ALL=C dd if="/dev/r$D_NAME" bs=2048 count=1 2>&1 >/dev/null); then
+				dev="/dev/r$D_NAME"
+				break
+			fi
+			case "$err" in
+			*"Permission denied"* | *"Operation not permitted"*)
+				disc=$(diskutil info "/dev/$D_NAME" 2>/dev/null | sed -n 's/^ *Mount Point: *//p') || disc=""
+				[[ -z "$disc" || ! -d "$disc/BDMV" ]] || break
+				disc=""
+				DISC_WHY="焼いたディスクがマウントされません"
+				;;
+			*) DISC_WHY="焼いたディスクを読めません（${err}）" ;;
+			esac
+		fi
+		sleep 1
+	done
+
+	if [[ -n "$dev" ]]; then
+		echo "ディスクを読み直して、検査した ISO と突き合わせています" >&2
+		if ! disc_sum=$(read_device "$dev" "$size" | shasum -a 256); then
+			DISC_WHY="焼いたディスクを最後まで読めません"
+		elif [[ "$disc_sum" == "$sum" ]]; then
+			DISC_RESULT=match
+		else
+			DISC_RESULT=differ
+		fi
+	elif [[ -n "$disc" ]]; then
+		echo "/dev/r$D_NAME を読む権限が無いので、マウントした全ファイルの突き合わせに切り替えます" >&2
+		compare_mounted "$iso" "$disc" || code=$?
+		detach_iso
+		case "$code" in
+		0) DISC_RESULT=match ;;
+		1) DISC_RESULT=differ ;;
+		esac
+	fi
+}
+
+# 突き合わせが一致でなかったときの説明を出す
+report_mismatch() {
+	local size="$1" sum="$2"
+	if [[ "$DISC_RESULT" == differ ]]; then
+		echo "ディスクの中身が、検査した ISO と一致しません。このディスクは使わないでください" >&2
+	else
+		echo "${DISC_WHY}。ISO との突き合わせは未実施です。同じ中身だと確かめるまで、このディスクは配らないでください" >&2
+		show_manual_compare "$size" "$sum" "${DISC_NAME:-N}"
+	fi
+}
+
+# 焼いたあとのディスクを drutil がどう表示したかを、そのまま見せる
+show_status() {
+	printf '焼いたあとの drutil status の表示:\n%s\n' "$D_RAW" >&2
+}
+
+# hdiutil burn が失敗したあとに、ディスクがどうなったかを調べて伝える。中身が合っていても成功とはみなさない
+explain_failed_burn() {
+	local iso="$1" size="$2" sum="$3" i
+	for ((i = 0; i < 60; i++)); do
+		read_disc
+		case "$D_STATE" in
+		blank | written | other) break ;;
+		unknown) [[ -z "$D_NAME" ]] || break ;;
+		esac
+		sleep 1
+	done
+	show_status
+
+	case "$D_STATE" in
+	blank)
+		die "書き込みに失敗しました。ディスクは空のままのようです。使い回す前に、bd-video status で空（blank）と出ることを確かめてください"
+		;;
+	written | other) echo "書き込みか照合に失敗しました。ディスクの中身を調べます" >&2 ;;
+	*)
+		echo "書き込みか照合に失敗しました。ディスクの状態を読み取れません（drutil status の表示は上のとおり）" >&2
+		;;
+	esac
+	if [[ -n "$D_NAME" ]]; then
+		compare_disc "$iso" "$size" "$sum"
+	else
+		DISC_RESULT=undone DISC_WHY="焼いたディスクが見つかりません" DISC_NAME=""
+	fi
+	if [[ "$DISC_RESULT" == match ]]; then
+		echo "ディスクの中身は、検査した ISO と一致しています。ただし hdiutil が失敗を返したので、成功とはみなしません" >&2
+	else
+		report_mismatch "$size" "$sum"
+	fi
+	die "書き込みは失敗として終わります"
+}
+
+# make が検査で落とした ISO なら止まる。打った名前だけでなく、リンクをたどった先の、ディスク上の名前（F_GETPATH = 50）も見る。
+# burn の検査はチャプターの数を見ないので、make がその数で落とした ISO も合格してしまう
+refuse_failed_iso() {
+	local real
+	real=$(python3 -I -c 'import fcntl, os, sys
+sys.stdout.buffer.write(fcntl.fcntl(os.open(sys.argv[1], os.O_RDONLY), 50, bytes(1024)).split(b"\0")[0])' "$1") ||
+		die "$1 を開けません"
+	if is_failed_name "$1" || is_failed_name "$real"; then
+		die "$1 は焼きません。.failed.iso は、make の検査に落ちた ISO に付く名前です。make で作り直してください"
+	fi
+}
+
+cmd_burn() {
+	local iso="" speed=""
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--speed)
+			speed="${2:?}"
+			[[ "$speed" =~ ^[1-9][0-9]*$ ]] || die "--speed は 1 以上の整数にしてください（${speed}）"
+			shift 2
+			;;
+		-*) usage ;;
+		*)
+			[[ -z "$iso" ]] || usage
+			iso="$1"
+			shift
+			;;
+		esac
+	done
+	[[ -n "$iso" && -f "$iso" ]] || usage
+	need hdiutil drutil diskutil caffeinate shasum dd cmp chflags
+	need_checker
+	refuse_failed_iso "$iso"
+
+	local size sum log
+	trap finish_burn EXIT
+	take_snapshot "$iso"
+	echo "ISO を検査しています" >&2
+	size=$(wc -c <"$SNAP_ISO" | tr -d ' ')
+	sum=$(shasum -a 256 <"$SNAP_ISO") || die "$iso を読めません"
+	log=$(python3 -I "$CHECK_ISO" "$SNAP_ISO") || {
+		printf '%s\n' "$log" >&2
+		repeat_ng "$log"
+		die "$iso は検査に合格していないので焼きません（結果は上のとおり）"
+	}
+
+	local D_STATE D_TYPE D_NAME D_FREE D_SPEED D_RAW DISC_RESULT DISC_WHY DISC_NAME type reply=""
+	need_blank_disc "$size"
+	type="$D_TYPE"
+	if [[ "$type" == BD-RE ]]; then
+		echo "入っているのは BD-RE です。試し焼きには使えますが、配布用ではありません（再生できない機器があります）" >&2
+		printf '続けて焼きますか？ [y/N] ' >&2
+		read -r reply || reply=""
+		[[ "$reply" == y ]] || die "焼かずに終わります"
+	fi
+
+	# 質問への答えを待つ間にディスクが入れ替わっていないか、焼く直前にもう一度見る
+	need_blank_disc "$size"
+	[[ "$D_TYPE" == "$type" ]] ||
+		die "ディスクが $type から $D_TYPE に入れ替わっています。焼かずに終わります"
+	speed="${speed:-$D_SPEED}"
+
+	# caffeinate -i は、書き込みの間 Mac を自動でスリープさせない。終了コードは hdiutil のものを返す。
+	# -noaddpmap -nosynthesize は、パーティションマップや別のファイルシステムを足さず、ISO をそのまま書かせる
+	echo "書き込み（${speed} 倍速・ファイナライズ・照合。数十分かかることがある。途中で抜かない）" >&2
+	caffeinate -i hdiutil burn -noaddpmap -nosynthesize -forceclose -verifyburn -noeject -speed "$speed" "$SNAP_ISO" ||
+		explain_failed_burn "$SNAP_ISO" "$size" "$sum"
+
+	compare_disc "$SNAP_ISO" "$size" "$sum"
+	show_status
+	if [[ "$DISC_RESULT" != match ]]; then
+		report_mismatch "$size" "$sum"
+		die "書き込みは終わりましたが、ISO と同じだと確かめられませんでした"
+	fi
+
+	drutil eject || echo "ディスクを取り出せませんでした。Finder などから取り出してください" >&2
+	echo "完了。配る枚数を焼く前に、この 1 枚を家庭用のレコーダーで確かめる" >&2
+}
+
+[[ "$(uname -s) $(uname -m)" == "Darwin arm64" ]] ||
+	die "macOS の Apple Silicon でだけ動きます（tsMuxeR の Mac 版が arm64 のみ）"
+
+case "${1:-}" in
+make)
+	shift
+	cmd_make "$@"
+	;;
+check)
+	shift
+	cmd_check "$@"
+	;;
+burn)
+	shift
+	cmd_burn "$@"
+	;;
+status)
+	need drutil
+	drutil list
+	drutil status
+	;;
+*) usage ;;
+esac
