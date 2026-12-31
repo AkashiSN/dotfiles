@@ -14,6 +14,7 @@ import sys
 # -I はスクリプトのディレクトリを sys.path に入れないので、自分で足す。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import bdmv  # noqa: E402
 import udf  # noqa: E402
 
 EXIT_OK, EXIT_NG, EXIT_USAGE = 0, 1, 2
@@ -46,7 +47,9 @@ def main():
         print(f"check-iso.py: {args.iso} を開けません（{e.strerror}）", file=sys.stderr)
         return EXIT_USAGE
     with f:
-        udf.check(f, f.seek(0, os.SEEK_END), report)
+        volume = udf.check(f, f.seek(0, os.SEEK_END), report)
+        if volume:
+            bdmv.check(volume, report, args.chapters)
 
     if failed:
         print(f"結果: 不合格（NG が {failed} 件）。家庭用プレーヤーでは再生できないおそれがある")

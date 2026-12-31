@@ -99,9 +99,9 @@ def image(iso_30p, tmp_path):
 
 
 # ---------- 正しい ISO ----------
-@pytest.mark.parametrize("name", ["iso_30p", "iso_24p"])
-def test_good(name, request, check):
-    r = check(request.getfixturevalue(name), "--chapters", 1)
+@pytest.mark.parametrize("name, chapters", [("iso_30p", 2), ("iso_24p", 1)])
+def test_good(name, chapters, request, check):
+    r = check(request.getfixturevalue(name), "--chapters", chapters)
     assert r.returncode == 0, r.stdout + r.stderr
     assert ng_lines(r) == []
     assert r.stdout.startswith("OK   ")
