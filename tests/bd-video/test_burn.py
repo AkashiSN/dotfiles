@@ -1,4 +1,4 @@
-"""bd-video の check / burn / status。ドライブには触れず、drutil / hdiutil / diskutil / dd の偽物で確かめる。
+"""bd-video の check / burn / status。ドライブには触れず、drutil / hdiutil / diskutil / dd / caffeinate の偽物で確かめる。
 
 本物の hdiutil burn や取り出しに届かないよう、二重に止める。
   - BD_TEST_BIN を渡すと、スクリプトの PATH はそのフォルダだけになる。偽物が無ければ「見つかりません」で止まる
@@ -113,6 +113,11 @@ FAKES = {
         [[ ! -e "$FAKE/dd-cut" || "$*" != *bs=1048576* ]] || {{ echo "dd: /dev/r{DISK}: Input/output error" >&2; exit 1; }}
         exec /bin/dd if="$FAKE/disc" "$@" """,
     "sleep": "",
+    # 渡されたコマンドは、本物と同じように PATH から探して動かす
+    "caffeinate": """
+        [[ "$1" == -i ]] || exit 99
+        shift
+        exec "$@" """,
 }
 
 
@@ -163,6 +168,7 @@ class Burner:
             "with open(os.environ['FAKE'] + '/log', 'a') as f:\n"
             "    print('check', *sys.argv[1:], file=f)\n"
             "print('NG   偽の検査の項目')\n"
+            "print('OK   合った項目')\n"
             f"{then}\n"
             f"sys.exit({code})\n",
         )
@@ -220,10 +226,46 @@ def test_real_tools_cannot_run(path):
     assert "Operation not permitted" in r.stderr
 
 
-@pytest.mark.parametrize("name", ["drutil", "hdiutil", "diskutil", "dd", "shasum", "python3", "cmp"])
+@pytest.mark.parametrize("name", ["drutil", "hdiutil", "diskutil", "dd", "shasum", "python3", "cmp", "caffeinate"])
 def test_missing_fake_stops_the_burn(burner, name):
     (burner.bin / name).unlink()
     refused(burner, burner.burn(), f"{name} が見つかりません")
+
+
+@pytest.mark.parametrize("caffeinate", ["fake", "/usr/bin/caffeinate"])
+def test_caffeinate_cannot_reach_the_real_hdiutil(burner, caffeinate):
+    """caffeinate が本物に差し替わっても、偽物の hdiutil だけが動き、本物は PATH でも絶対パスでも動かない。"""
+    program = burner.bin / "caffeinate" if caffeinate == "fake" else caffeinate
+
+    def run(command):
+        return subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", SANDBOX, str(program), "-i", command, "info"],
+            env={"PATH": str(burner.bin), "FAKE": str(burner.dir)}, capture_output=True, text=True,
+        )  # fmt: skip
+
+    assert run("hdiutil").returncode == 0
+    assert burner.calls("hdiutil") == ["hdiutil info"]
+    burner.put("info-fails", "")
+    assert run("hdiutil").returncode == 1  # 失敗も伝わる
+    (burner.bin / "hdiutil").unlink()
+    r = run("hdiutil")
+    assert r.returncode != 0
+    assert re.search("not found|No such file", r.stderr), r.stderr
+    r = run("/usr/bin/hdiutil")
+    assert r.returncode != 0
+    assert "Operation not permitted" in r.stderr
+
+
+def test_burn_does_not_look_for_hdiutil_outside_the_test_bin(burner):
+    """hdiutil があると確かめたあとで偽物が消えても、本物を探しに行かない。"""
+    burner.check(then=f"os.unlink({str(burner.bin / 'hdiutil')!r})")
+    r = burner.burn()
+    assert r.returncode == 1
+    assert len(burner.calls("caffeinate -i hdiutil burn")) == 1
+    # sandbox に止められたのでなく、PATH に無い
+    assert "hdiutil: not found" in r.stderr
+    assert "Operation not permitted" not in r.stderr
+    assert not burner.ejected
 
 
 def test_empty_test_bin_does_not_fall_back(burner):
@@ -269,7 +311,16 @@ def test_status(burner):
 def test_failed_check_never_burns(burner, code):
     burner.check(code)
     r = burner.burn()
-    refused(burner, r, "検査", "偽の検査の項目")
+    refused(burner, r, "検査", "OK   合った項目")
+    # 落ちた項目だけを、最後にもう一度出す
+    assert r.stderr.splitlines()[-3:-1] == ["検査に落ちた項目:", "NG   偽の検査の項目"]
+
+
+def test_iso_rejected_by_make_never_burns(burner):
+    """make が落とした ISO は、check だけなら通るもの（チャプターの数が違うなど）でも焼かない。"""
+    burner.iso = burner.iso.rename(burner.iso.with_suffix(".failed.iso"))
+    refused(burner, burner.burn(), ".failed.iso", "make の検査に落ちた")
+    assert not burner.calls()
 
 
 def test_checker_that_crashes_never_burns(burner):
@@ -375,6 +426,7 @@ def test_blank_bdr(burner):
     assert burner.calls("hdiutil") == [
         f"hdiutil burn -noaddpmap -nosynthesize -forceclose -verifyburn -noeject -speed 4 {burner.iso}"
     ]
+    assert burner.calls("caffeinate") == ["caffeinate -i " + burner.calls("hdiutil")[0]]
     log = burner.calls()
     assert log[0] == f"check {burner.iso}"
     assert log[-1] == "drutil eject"
@@ -447,7 +499,8 @@ def test_nothing_but_the_disc_check_runs_right_before_the_burn(burner):
     burner.tool("shasum", LOG + 'exec /usr/bin/shasum "$@"')
     assert burner.burn().returncode == 0
     log = [line.split()[0:2] for line in burner.calls()]
-    at = log.index(["hdiutil", "burn"])
+    at = log.index(["caffeinate", "-i"])
+    assert log[at + 1] == ["hdiutil", "burn"]
     assert log[at - 3 : at] == [["shasum", "-a"], ["drutil", "list"], ["drutil", "status"]]
 
 
@@ -464,7 +517,10 @@ DO_NOT_USE = "このディスクは使わないでください"
 def test_failed_burn_with_the_disc_still_blank(failing):
     failing.put("status-after", status())
     r = failing.burn()
-    burned_but_failed(failing, r, "何も書かれていないようです", "bd-video status")
+    burned_but_failed(
+        failing, r, "書き込みに失敗しました。ディスクは空のままのようです", "bd-video status", status().rstrip("\n")
+    )
+    assert "始められません" not in r.stderr
     assert DO_NOT_USE not in r.stderr
     assert not failing.calls("dd")
 
@@ -506,7 +562,7 @@ def test_failed_burn_with_a_state_not_understood_but_a_device(failing):
 def test_failed_burn_waits_until_the_state_is_known(failing):
     failing.put("status-after", BUSY)
     failing.tool("sleep", LOG + f"cat <<'END' >\"$FAKE/status\"\n{status()}\nEND")
-    burned_but_failed(failing, failing.burn(), "何も書かれていないようです")
+    burned_but_failed(failing, failing.burn(), "空のままのようです")
     assert len(failing.calls("sleep")) == 1
 
 
@@ -692,6 +748,29 @@ def test_iso_stays_mounted_when_the_owner_is_unknown(unreadable):
 def test_disc_is_never_mounted(unreadable):
     shutil.rmtree(unreadable.dir / "disc-mount")
     burned_but_failed(unreadable, unreadable.burn(), "マウントされません", "突き合わせは未実施")
+
+
+# ---------- 焼いたあとのディスクの表示 ----------
+@pytest.mark.parametrize("hdiutil_fails", [False, True])
+@pytest.mark.parametrize("result", ["match", "differ", "undone"])
+def test_status_after_the_burn_is_shown_once(burner, hdiutil_fails, result):
+    """書き込み済みのディスクの表示は実機で未確認なので、どう終わっても、そのまま見せる。"""
+    if hdiutil_fails:
+        burner.put("burn-fails", "")
+    if result == "differ":
+        burner.put("disc", b"x" + burner.data[1:])
+    if result == "undone":
+        burner.put("dd-cut", "")
+    r = burner.burn()
+    assert (r.returncode == 0) == (result == "match" and not hdiutil_fails)
+    assert r.stderr.count(WRITTEN.rstrip("\n")) == 1
+
+
+def test_status_is_shown_before_the_eject(burner):
+    burner.tool("drutil", LOG + FAKES["drutil"].replace("eject)", "eject) echo EJECT >&2;"))
+    r = burner.burn()
+    assert r.returncode == 0
+    assert 0 < r.stderr.index(WRITTEN.rstrip("\n")) < r.stderr.index("EJECT")
 
 
 def test_eject_failure_is_not_a_burn_failure(burner):

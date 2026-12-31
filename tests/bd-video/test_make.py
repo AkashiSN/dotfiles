@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 import udf
-from conftest import CHECK_ISO
+from conftest import CHECK_ISO, ROOT
 
 AC3_FRAME = 1536 / 48000
 
@@ -643,7 +643,7 @@ def test_relative_output_with_colon(clip, run_make, tmp_path):
     r = run_make(src, "-o", "12:30.iso", "--keep", cwd=tmp_path)
     assert r.returncode == 0, r.stderr
     assert (tmp_path / "12:30.iso").stat().st_size > 0
-    assert leftovers(tmp_path / "12:30.work") == ["a.ac3", "bd.meta", "ffmpeg.log", "tsmuxer.log", "v.264"]
+    assert leftovers(tmp_path / "12:30.work") == ["a.ac3", "bd.meta", "check.log", "ffmpeg.log", "tsmuxer.log", "v.264"]
 
 
 def test_label_option(clip, run_make, tmp_path):
@@ -658,6 +658,46 @@ def test_label_option(clip, run_make, tmp_path):
     assert label(work_of(out)) == "WEDDING_2026"
 
 
+def says_old_iso(result, out):
+    """前からある ISO は今回のものでない、と 1 回だけ伝えた。"""
+    return result.stderr.count(f"{out} は前に作ったもので、今回は変えていません") == 1
+
+
+def test_rejected_source_with_previous_iso(run_make, tmp_path):
+    src = tmp_path / "memo.mov"
+    src.write_text("動画ではない")
+    out = tmp_path / "o.iso"
+    out.write_text("前の ISO")
+    r = run_make(src, "-o", out, "--keep")
+    assert r.returncode == 1
+    assert says_old_iso(r, out)
+    assert out.read_text() == "前の ISO"
+
+
+def test_success_removes_only_its_old_failed_iso(clip, run_make, tmp_path):
+    others = ["o.failed.iso.txt", "o2.failed.iso", "x.failed.iso"]
+    for name in ["o.iso", "o.failed.iso", *others]:
+        (tmp_path / name).write_text("前の ISO")
+    src = clip("a.mov", dur=1)
+    out = tmp_path / "o.iso"
+    r = run_make(src, "-o", out)
+    assert r.returncode == 0, r.stderr
+    assert "o.failed.iso を消しました" in r.stderr
+    assert not says_old_iso(r, out)
+    assert out.stat().st_size > 1_000_000
+    assert leftovers(tmp_path) == sorted(["o.iso", *others])
+    assert "消しました" not in run_make(src, "-o", out).stderr
+
+
+def test_output_named_like_a_failed_iso(run_make, tmp_path):
+    """burn が断る名前なので、作る前に断る。"""
+    src = tmp_path / "a.mov"
+    src.write_text("")
+    r = run_make(src, "-o", tmp_path / "o.failed.iso")
+    assert r.returncode == 1
+    assert ".failed.iso" in r.stderr and "名前" in r.stderr
+
+
 def test_keep_previous_iso(clip, run_make, tmp_path):
     src = clip("a.mov", dur=1)
     out = tmp_path / "o.iso"
@@ -665,6 +705,7 @@ def test_keep_previous_iso(clip, run_make, tmp_path):
     r = run_make(src, "-o", out, env={"TSMUXER": "/usr/bin/false"})
     assert r.returncode == 1
     assert "tsMuxeR" in r.stderr
+    assert says_old_iso(r, out)
     assert out.read_text() == "前の ISO"
     assert leftovers(tmp_path) == ["o.iso"]
 
@@ -675,13 +716,40 @@ def test_check_failure(clip, run_make, tmp_path):
     r = run_make(src, "-o", out, check_ok=False)
     assert r.returncode == 1
     assert "o.failed.iso" in r.stderr
+    assert not says_old_iso(r, out)
     assert leftovers(tmp_path) == ["o.failed.iso"]
 
     out.write_text("前の ISO")
     r = run_make(src, "-o", out, check_ok=False)
     assert r.returncode == 1
+    assert says_old_iso(r, out)
     assert out.read_text() == "前の ISO"
     assert leftovers(tmp_path) == ["o.failed.iso", "o.iso"]
+
+
+def test_failed_items_are_repeated_at_the_end(clip, run_make, tmp_path):
+    """OK に埋もれないよう、最後の検査で落ちた項目だけを終わりにもう一度出す。"""
+    fake = tmp_path / "fake.py"
+    seen = tmp_path / "seen"
+    fake.write_text(
+        "import pathlib, sys\n"
+        f"seen = pathlib.Path({str(seen)!r})\n"
+        "again = seen.exists()\n"
+        "seen.touch()\n"
+        "print('OK   容量')\n"
+        "print('NG   2 回目' if again else 'NG   1 回目')\n"
+        "print('OK   NG   ではない')\n"
+        "sys.exit(1 if again else 3)\n"
+    )
+    r = run_make(clip("a.mov", dur=1), "-o", tmp_path / "o.iso", env={"BD_CHECK_ISO": str(fake)})
+    assert r.returncode == 1
+    # 検査の表示は、そのまま標準出力に出る
+    assert r.stdout.splitlines() == [
+        "OK   容量", "NG   1 回目", "OK   NG   ではない", "OK   容量", "NG   2 回目", "OK   NG   ではない"
+    ]  # fmt: skip
+    end = r.stderr.splitlines()[-3:]
+    assert end[:2] == ["検査に落ちた項目:", "NG   2 回目"]
+    assert "検査に落ちました" in end[2]
 
 
 @pytest.mark.parametrize(
@@ -814,6 +882,18 @@ def test_missing_tool(clip, run_make, tmp_path, var):
     assert str(missing) in r.stderr
     assert "変換:" not in r.stderr
     assert leftovers(tmp_path) == []
+
+
+def test_how_to_bring_back_a_deleted_tsmuxer(run_make, tmp_path):
+    """導入スクリプトは run_onchange なので、消したあとは、実行した記録も消さないと入らない。"""
+    src = tmp_path / "a.mov"
+    src.write_text("")
+    r = run_make(src, env={"TSMUXER": str(tmp_path / "nothing-here")})
+    assert r.returncode == 1
+    command = 'chezmoi state delete --bucket=entryState --key="$HOME/.chezmoiscripts/53-tsmuxer.sh"'
+    assert command in r.stderr
+    # 記録の名前は、run_onchange_after_ と .tmpl を除いたもの
+    assert (ROOT / ".chezmoiscripts/run_onchange_after_53-tsmuxer.sh.tmpl").is_file()
 
 
 def test_other_platform(run_make, tmp_path):

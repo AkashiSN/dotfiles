@@ -13,9 +13,11 @@
 #          出力の既定は <1 本目と同じ場所>/<1 本目の名前>_BD.iso。
 #          --keep を付けると途中のファイル（v.264 / a.ac3 / bd.meta）を <出力名>.work/ に残す。
 #          最後に検査を通す。落ちた ISO は <出力名>.failed.iso になり、前からある <出力名>.iso は変わらない。
+#          合格したら、前に落ちた <出力名>.failed.iso があれば消す。
 #   check  ISO を家庭用プレーヤーと同じ見方で確かめ、項目ごとの合否を出す。終了コードは検査のもの
 #          （0 合格、3 転送レートだけ不合格、1 そのほかの不合格、2 ISO を開けない）。
 #   burn   1 層の BD-R に焼く。先に必ず check を通し、合格しなかった ISO は焼かない（飛ばす方法は無い）。
+#          make の検査に落ちた <名前>.failed.iso も焼かない。
 #          空の BD-R に収まることを確かめてから、ファイナライズと照合を付けて書く。BD-RE は警告を出し、y と答えたときだけ焼く。
 #          速さの既定は、ディスクが対応する 4 倍以下で一番速いもの。
 #          最後に、ディスクが検査した ISO と 1 バイトも違わないことを確かめて取り出す。違えば取り出さずに失敗で終わる。
@@ -37,7 +39,7 @@
 #   音声の無い動画には無音を入れる。
 #
 # 前提: macOS の Apple Silicon（tsMuxeR の Mac 版が arm64 のみ）、
-#       ffmpeg / ffprobe / python3 / tsMuxeR（chezmoi で導入）、hdiutil / drutil / diskutil（macOS 標準）
+#       ffmpeg / ffprobe / python3 / tsMuxeR（chezmoi で導入）、hdiutil / drutil / diskutil / caffeinate（macOS 標準）
 # 外付けドライブは Mac に直挿しで認識しないことがある。そのときは USB ハブ経由で繋ぐ。
 #
 # テスト用の環境変数: TSMUXER（tsMuxeR の場所）、BD_CHECK_ISO（検査の場所）、BD_MAX_BYTES（ISO の上限）、
@@ -78,16 +80,32 @@ need_checker() {
 	[[ -f "$CHECK_ISO" ]] || die "検査のプログラムがありません（${CHECK_ISO}）。chezmoi apply で入ります"
 }
 
+# 検査の表示から、落ちた項目だけをもう一度出す。40 以上ある OK の行に埋もれさせない
+repeat_ng() {
+	local ng
+	ng=$(grep -a '^NG ' <<<"$1") || return 0
+	printf '検査に落ちた項目:\n%s\n' "$ng" >&2
+}
+
 # ---------- make ----------
 WORK=""
+KEEP=0
+# 出力と同じ名前で、make の前からある ISO。新しい ISO に置き換えるときに空にする
+OLD_ISO=""
 # 途中で切れた mkv を読んだときの ffmpeg の表示
 CUT_SHORT="File ended prematurely"
 
 # 作業フォルダのうち、make が作るファイルだけを消す（同じ名前のフォルダに別の物があっても残す）
 clean_work() {
 	[[ -n "$WORK" && -d "$WORK" ]] || return 0
-	rm -f "${WORK:?}"/{v.264,a.ac3,bd.meta,bd.iso,ffmpeg.log,tsmuxer.log}
+	rm -f "${WORK:?}"/{v.264,a.ac3,bd.meta,bd.iso,ffmpeg.log,tsmuxer.log,check.log}
 	rmdir "$WORK" 2>/dev/null || true
+}
+
+# make が終わるときの後始末。失敗したときは、残っている ISO を今回のものと取り違えさせない
+finish_make() {
+	((KEEP)) || clean_work
+	[[ -z "$OLD_ISO" ]] || echo "$OLD_ISO は前に作ったもので、今回は変えていません" >&2
 }
 
 # 動画を ffmpeg に渡す引数を INPUT に入れる。file: を付けて、: や % を含む名前を URL と取り違えさせない。
@@ -236,7 +254,7 @@ probe() {
 }
 
 cmd_make() {
-	local srcs=() out="" label="" keep=0
+	local srcs=() out="" label=""
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
 		-o)
@@ -248,7 +266,7 @@ cmd_make() {
 			shift 2
 			;;
 		--keep)
-			keep=1
+			KEEP=1
 			shift
 			;;
 		-*) usage ;;
@@ -264,15 +282,21 @@ cmd_make() {
 		[[ -f "$src" ]] || die "$src がありません"
 	done
 	need ffmpeg ffprobe
-	[[ -x "$TSMUXER" ]] || die "tsMuxeR がありません（${TSMUXER}）。chezmoi apply で入ります"
+	[[ -x "$TSMUXER" ]] || die "tsMuxeR がありません（${TSMUXER}）。chezmoi apply で入ります。
+一度入れたあとに消した場合は、それだけでは入りません。先に、導入スクリプトを実行した記録を消してください:
+  chezmoi state delete --bucket=entryState --key=\"\$HOME/.chezmoiscripts/53-tsmuxer.sh\""
 	need_checker
 
 	local base
 	base=$(basename "${srcs[0]%.*}")
 	[[ -n "$out" ]] || out="$(cd "$(dirname "${srcs[0]}")" && pwd)/${base}_BD.iso"
 	[[ "$out" == *.iso ]] || die "出力の名前は .iso で終わらせてください（${out}）"
+	local failed="${out%.iso}.failed.iso"
+	[[ "$out" != *.failed.iso ]] || die "出力の名前を .failed.iso で終わらせないでください（${out}）。検査に落ちた ISO に付ける名前で、burn は焼きません"
 	[[ -d "$(dirname "$out")" ]] || die "出力先のフォルダがありません（$(dirname "$out")）"
 	[[ ! -d "$out" ]] || die "$out はフォルダです"
+	[[ ! -e "$out" ]] || OLD_ISO="$out"
+	trap finish_make EXIT
 	# ボリューム名は英大文字・数字・_ で 32 文字まで
 	if [[ -z "$label" ]]; then
 		label=$(printf '%s' "$base" | LC_ALL=C tr -c 'A-Za-z0-9_' '_' | tr '[:lower:]' '[:upper:]' | cut -c1-32)
@@ -380,7 +404,6 @@ cmd_make() {
 	WORK="${out%.iso}.work"
 	clean_work
 	mkdir -p "$WORK"
-	((keep)) || trap clean_work EXIT
 
 	# tsMuxeR は、およそ 0.1 秒（PCR の間隔）ごとの絵をその 0.1 秒のうちに送り、転送レートを抑えない。
 	# x264 のバッファ（vbv-bufsize）が大きいと、細かい絵が続くところで BD の上限 48Mbps を超える。
@@ -432,18 +455,25 @@ META
 			die "1 層の BD-R に収まりません（ISO は $bytes バイト、上限は $MAX_BYTES バイト）。動画を減らすか、ディスクを分けてください"
 
 		code=0
-		python3 -I "$CHECK_ISO" "$WORK/bd.iso" --chapters "$n" || code=$?
+		# -u で、項目を 1 つずつその場で表示させる。pipefail なので、終了コードは検査のものになる
+		python3 -I -u "$CHECK_ISO" "$WORK/bd.iso" --chapters "$n" | tee "$WORK/check.log" || code=$?
 		# 3 は、転送レートだけで落ちたとき
 		((code == 3 && step + 1 < ${#bufsizes[@]})) || break
 		echo "絵が細かく、BD の転送レートの上限を超えました。バッファを ${names[step + 1]}Mbit に小さくして作り直します（画質が落ちることがあります）" >&2
 	done
 	if ((code != 0)); then
-		mv -f "$WORK/bd.iso" "${out%.iso}.failed.iso"
+		mv -f "$WORK/bd.iso" "$failed"
 		((code != 3)) ||
 			echo "絵が細かすぎて、一番小さいバッファでも BD の転送レートの上限を超えました。元の動画のフィルムグレインやノイズ、細かく動く模様を減らして（ノイズ除去や軽いぼかしをかけて）書き出し直してください" >&2
-		die "検査に落ちました。この ISO は焼かないでください（${out%.iso}.failed.iso）"
+		repeat_ng "$(<"$WORK/check.log")"
+		die "検査に落ちました。この ISO は焼かないでください（${failed}）"
 	fi
+	OLD_ISO=""
 	mv -f "$WORK/bd.iso" "$out"
+	if [[ -f "$failed" ]]; then
+		rm -f "$failed"
+		echo "前に検査に落ちた $failed を消しました" >&2
+	fi
 	ls -lh "$out"
 }
 
@@ -673,6 +703,11 @@ report_mismatch() {
 	fi
 }
 
+# 焼いたあとのディスクを drutil がどう表示したかを、そのまま見せる
+show_status() {
+	printf '焼いたあとの drutil status の表示:\n%s\n' "$D_RAW" >&2
+}
+
 # hdiutil burn が失敗したあとに、ディスクがどうなったかを調べて伝える。中身が合っていても成功とはみなさない
 explain_failed_burn() {
 	local iso="$1" size="$2" sum="$3" i
@@ -684,14 +719,14 @@ explain_failed_burn() {
 		esac
 		sleep 1
 	done
+	show_status
 
 	case "$D_STATE" in
 	blank)
-		die "書き込みを始められませんでした。ディスクは空のままで、何も書かれていないようです。使い回す前に、bd-video status で空（blank）と出ることを確かめてください"
+		die "書き込みに失敗しました。ディスクは空のままのようです。使い回す前に、bd-video status で空（blank）と出ることを確かめてください"
 		;;
 	written | other) echo "書き込みか照合に失敗しました。ディスクの中身を調べます" >&2 ;;
 	*)
-		printf '%s\n' "$D_RAW" >&2
 		echo "書き込みか照合に失敗しました。ディスクの状態を読み取れません（drutil status の表示は上のとおり）" >&2
 		;;
 	esac
@@ -726,7 +761,10 @@ cmd_burn() {
 		esac
 	done
 	[[ -n "$iso" && -f "$iso" ]] || usage
-	need hdiutil drutil diskutil shasum dd cmp
+	# burn の検査はチャプターの数を見ないので、make がその数で落とした ISO も合格してしまう
+	[[ "$iso" != *.failed.iso ]] ||
+		die "$iso は焼きません。.failed.iso は、make の検査に落ちた ISO に付く名前です。make で作り直してください"
+	need hdiutil drutil diskutil caffeinate shasum dd cmp
 	need_checker
 
 	# 検査を始める前のハッシュを覚えておき、焼く直前の ISO と、焼いたディスクをこれと比べる。
@@ -737,6 +775,7 @@ cmd_burn() {
 	sum=$(shasum -a 256 <"$iso") || die "$iso を読めません"
 	log=$(python3 -I "$CHECK_ISO" "$iso") || {
 		printf '%s\n' "$log" >&2
+		repeat_ng "$log"
 		die "$iso は検査に合格していないので焼きません（結果は上のとおり）"
 	}
 
@@ -758,12 +797,14 @@ cmd_burn() {
 		die "ディスクが $type から $D_TYPE に入れ替わっています。焼かずに終わります"
 	speed="${speed:-$D_SPEED}"
 
+	# caffeinate -i は、書き込みの間 Mac を自動でスリープさせない。終了コードは hdiutil のものを返す。
 	# -noaddpmap -nosynthesize は、パーティションマップや別のファイルシステムを足さず、ISO をそのまま書かせる
 	echo "書き込み（${speed} 倍速・ファイナライズ・照合。数十分かかることがある。途中で抜かない）" >&2
-	hdiutil burn -noaddpmap -nosynthesize -forceclose -verifyburn -noeject -speed "$speed" "$iso" ||
+	caffeinate -i hdiutil burn -noaddpmap -nosynthesize -forceclose -verifyburn -noeject -speed "$speed" "$iso" ||
 		explain_failed_burn "$iso" "$size" "$sum"
 
 	compare_disc "$iso" "$size" "$sum"
+	show_status
 	if [[ "$DISC_RESULT" != match ]]; then
 		report_mismatch "$size" "$sum"
 		die "書き込みは終わりましたが、ISO と同じだと確かめられませんでした"
