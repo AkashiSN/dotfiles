@@ -2,7 +2,8 @@
 
 拠り所は次のとおり。作った側（tsMuxeR）の書き方には合わせない。
   多重化  ITU-T H.222.0 | ISO/IEC 13818-1（パケット 2.4.3、PSI 2.4.4、受信側のバッファ 2.4.2、PCR の間隔 2.7.2）
-  映像    ITU-T H.264（構文 7.3、アクセスユニットの並び 7.4.1.2.3、SEI の付録 D、VUI と HRD の付録 E）
+  映像    ITU-T H.264（構文 7.3、アクセスユニットの並び 7.4.1.2.3、絵の番号 7.4.3 と 8.2.1、
+          SEI の付録 D、VUI と HRD の付録 E）
   音声    ETSI TS 102 366（AC-3 のヘッダー 4.3、フレームの大きさ 表 4.13、PMT の記述子 A.2.3）
   BD      PID と AC-3 の PES の形は FFmpeg の libavformat/mpegts.h・mpegtsenc.c、clpi / mpls の形式の番号と
           EP_map の使われ方は libbluray の bluray.h・bdnav/clpi_parse.c
@@ -65,11 +66,14 @@ MARK_LATE = 90
 Sps = collections.namedtuple(
     "Sps",
     "profile level chroma depth width height progressive refs aspect full_range color ticks scale fixed hrd "
-    "pic_struct reorder dpb delay_bits",
+    "pic_struct reorder dpb initial_bits delay_bits frame_num_bits poc_bits",
 )
-# head は SPS を持つ（GOP の先頭である）こと、buffering と recovery はその SEI があること
+# head は SPS を持つ（GOP の先頭である）こと、recovery はその SEI があること。initial_delay はバッファの SEI に書かれた、
+# 復号を始める前にためる時間（90kHz。SEI が無ければ None）、size は映像のバイト数。
+# order は表示の順で、（何番目の IDR からか, その中での番号）
 AU = collections.namedtuple(
-    "AU", "packet pts dts idr intra last_arrival first_arrival head buffering recovery pic_struct slices"
+    "AU",
+    "packet pts dts idr intra last_arrival first_arrival head initial_delay recovery pic_struct slices size order",
 )
 Ac3 = collections.namedtuple("Ac3", "rate channels bitrate")
 Pmt = collections.namedtuple("Pmt", "pcr_pid streams")
@@ -128,16 +132,16 @@ def read_scaling_lists(b, count):
 
 
 def read_hrd(b):
-    """（最大レート, CPB の大きさ, 2 つの時刻の桁数）。"""
+    """（最大レート, CPB の大きさ, 最初にためる時間の桁数, 復号と表示の時刻の桁数の和）。"""
     count = b.ue() + 1
     need(count == 1, f"SPS: HRD の設定が 1 組でない（{count}）")
     rate_scale, size_scale = b.u(4), b.u(4)
     rate, size = b.ue() + 1 << 6 + rate_scale, b.ue() + 1 << 4 + size_scale
     b.u(1)  # CBR か VBR か
-    b.u(5)
+    initial = b.u(5) + 1
     removal, output = b.u(5) + 1, b.u(5) + 1
     b.u(5)
-    return rate, size, removal + output
+    return rate, size, initial, removal + output
 
 
 def parse_sps(data):
@@ -150,11 +154,11 @@ def parse_sps(data):
     need(b.u(1) == 0, "SPS: ロスレスの指定がある")
     if b.u(1):
         read_scaling_lists(b, 8)
-    b.ue()
+    frame_num_bits = b.ue() + 4
     order = b.ue()
     need(order in (0, 2), f"SPS: 表示順の数え方 {order} を読めない")
-    if order == 0:
-        b.ue()
+    poc_bits = b.ue() + 4 if order == 0 else None
+    need(frame_num_bits <= 16 and (poc_bits or 0) <= 16, "SPS: 絵の番号の桁数が多すぎる")
     refs = b.ue()
     need(b.u(1) == 0, "SPS: フレーム番号の欠けを許している")
     width, height = (b.ue() + 1) * 16, (b.ue() + 1) * 16
@@ -186,7 +190,7 @@ def parse_sps(data):
     ticks, scale, fixed = b.u(32), b.u(32), b.u(1)
     need(ticks and scale, "SPS: フレームレートが 0")
     need(b.u(1), "SPS: NAL の HRD が無い")
-    rate, size, delay_bits = read_hrd(b)
+    rate, size, initial_bits, delay_bits = read_hrd(b)
     if b.u(1):
         read_hrd(b)
     need(b.u(1) == 0, "SPS: 低遅延の HRD になっている")
@@ -197,7 +201,7 @@ def parse_sps(data):
         reorder, dpb = b.ue(), b.ue()
     return Sps(
         profile, level, chroma, depth, width, height, progressive, refs, aspect, full_range, color, ticks, scale,
-        fixed, (rate, size), pic_struct, reorder, dpb, delay_bits,
+        fixed, (rate, size), pic_struct, reorder, dpb, initial_bits, delay_bits, frame_num_bits, poc_bits,
     )  # fmt: skip
 
 
@@ -235,15 +239,69 @@ class Pictures:
 
     def __init__(self):
         self.sps = None
-        self.pps_id = None
+        self.pps_id = self.bottom_order = None
         self.headers = None
+        self.idrs = 0
+        # 直前の絵の IDR の番号（IDR でなければ None）、直前の参照される絵の frame_num と POC の（上の桁, 下の桁）
+        self.idr_id = None
+        self.frame_num = 0
+        self.poc = 0, 0
 
     def read_headers(self, sps, pps):
         if self.headers is None:
             self.headers = sps, pps
             self.sps = parse_sps(sps)
-            self.pps_id = Bits(pps[1:], "PPS").ue()
+            b = Bits(pps[1:], "PPS")
+            self.pps_id = b.ue()
+            b.ue(), b.u(1)
+            self.bottom_order = b.u(1)
         need(self.headers == (sps, pps), "SPS か PPS が途中で変わっている")
+
+    def read_slice(self, nal):
+        """スライスヘッダー（7.3.3）の頭を読み、（最初のマクロブロック, 種類, 絵の番号の組）を返す。"""
+        b = Bits(nal[1:32], "スライス")
+        first, kind = b.ue(), b.ue() % 5
+        need(b.ue() == self.pps_id, "スライスが、無い PPS を指している")
+        frame_num = b.u(self.sps.frame_num_bits)
+        if not self.sps.progressive:
+            need(b.u(1) == 0, "1 枚の絵が、2 つのフィールドに分けて符号化されている")
+        idr_id = b.ue() if nal[0] & 31 == IDR_SLICE else None
+        lsb = bottom = 0
+        if self.sps.poc_bits:
+            lsb = b.u(self.sps.poc_bits)
+            bottom = b.se() if self.bottom_order else 0
+        return first, kind, (frame_num, idr_id, lsb, bottom)
+
+    def number(self, numbers, reference):
+        """絵の番号の続きを確かめ、表示の順（8.2.1）を返す。reference は、他の絵から参照されること。
+
+        参照の印を途中で全部消す指定（memory_management_control_operation 5）は読まない。使われていれば番号が
+        合わなくなり、不合格になる。
+        """
+        frame_num, idr_id, lsb, bottom = numbers
+        if idr_id is not None:
+            need(idr_id != self.idr_id, "続いた 2 枚の IDR の番号が同じ")
+            self.idrs += 1
+            self.poc = 0, 0
+        # 参照される絵のたびに 1 つ進む。飛んでいれば、参照される絵が抜けている（7.4.3）
+        want = 0 if idr_id is not None else (self.frame_num + 1) % (1 << self.sps.frame_num_bits)
+        need(frame_num == want, f"絵の番号（frame_num）が続いていない（{frame_num}、期待 {want}）")
+        self.idr_id = idr_id
+        if reference:
+            self.frame_num = frame_num
+        if not self.sps.poc_bits:
+            # 復号した順に表示する形式（種類 2）
+            self.poc = 0, self.poc[1] + 1
+            return self.idrs, self.poc[1]
+        high, low = self.poc
+        whole = 1 << self.sps.poc_bits
+        if low - lsb >= whole // 2:
+            high += whole
+        elif lsb - low > whole // 2:
+            high -= whole
+        if reference:
+            self.poc = high, lsb
+        return self.idrs, high + lsb + min(0, bottom)
 
     def read(self, data):
         """AU の項目のうち、中身から決まるものを dict で返す。"""
@@ -267,24 +325,30 @@ class Pictures:
             timing.u(self.sps.delay_bits)
             pic_struct = timing.u(4)
 
-        slices, blocks = set(), []
-        for nal in nals:
-            if nal[0] & 31 in (SLICE, IDR_SLICE):
-                b = Bits(nal[1:20], "スライス")
-                blocks.append(b.ue())
-                slices.add(b.ue() % 5)
-                need(b.ue() == self.pps_id, "スライスが、無い PPS を指している")
+        initial_delay = None
+        if messages and messages[0][0] == SEI_BUFFERING:
+            b = Bits(messages[0][1], "SEI のバッファ")
+            b.ue()
+            initial_delay = b.u(self.sps.initial_bits)
+
+        slices = [nal for nal in nals if nal[0] & 31 in (SLICE, IDR_SLICE)]
+        blocks, types, numbers = zip(*map(self.read_slice, slices))
+        # 参照されるかどうか（nal_ref_idc）も、1 枚の絵の中では揃う
+        same = len(set(numbers)) == 1 and len({nal[0] >> 5 == 0 for nal in slices}) == 1
+        need(same, "1 枚の絵の中で、スライスの絵の番号が揃っていない")
         need(blocks[0] == 0 and all(a < b for a, b in zip(blocks, blocks[1:])), "スライスが絵の上から順に並んでいない")
-        intra = slices == {SLICE_I}
+        intra = set(types) == {SLICE_I}
         need((nals[0][1] >> 5 == 0) == intra, "AUD に書かれたピクチャーの種類が、スライスと合わない")
         return dict(
             idr=kinds[-1] == IDR_SLICE,
             intra=intra,
             head=head,
-            buffering=bool(messages) and messages[0][0] == SEI_BUFFERING,
+            initial_delay=initial_delay,
             recovery=found.get(SEI_RECOVERY, b"\0")[0] >> 7 == 1,
             pic_struct=pic_struct,
             slices=len(blocks),
+            size=len(data),
+            order=self.number(numbers[0], slices[0][0] >> 5 > 0),
         )
 
 
@@ -640,7 +704,7 @@ def check_video(scan, form, report):
 
     heads = [n for n, au in enumerate(aus) if au.head]
     # SPS・I スライスだけの絵・バッファの SEI と、IDR でなければ復号を始められる印の SEI が揃うこと
-    ready = [au.head and au.intra and au.buffering and (au.idr or au.recovery) for au in aus]
+    ready = [au.head and au.intra and au.initial_delay is not None and (au.idr or au.recovery) for au in aus]
     bad = next((n for n, au in enumerate(aus) if not ready[n] and (n == 0 or au.head or au.idr)), None)
     report(
         aus[0].idr and bad is None,
@@ -694,6 +758,12 @@ def check_random_access(scan, playlist, clip, report):
 def check_times(scan, form, clip, report):
     """表示の時刻が等間隔で、クリップの始まりと終わりが映像と、音声の範囲も映像と合うこと。"""
     report(scan.pts_ok, "映像の DTS と音声の PTS が後戻りしない")
+    ordered = sorted(scan.aus, key=lambda au: au.order)
+    wrong = next((n for n, (a, b) in enumerate(zip(ordered, ordered[1:]), 2) if a.order == b.order or a.pts >= b.pts), None)
+    report(
+        wrong is None,
+        "映像: 表示の順（PTS）が、映像に書かれた絵の順と同じ" + (f"（表示する順で {wrong} 番目が違う）" if wrong else ""),
+    )
     if not form:
         return
     aus = scan.aus

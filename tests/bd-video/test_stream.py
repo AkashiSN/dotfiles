@@ -486,7 +486,8 @@ def with_gap(ts, place, gap):
 )
 def test_pcr_gap(ts, verdict, place, gap, ok):
     ts.place_pcrs(with_gap(ts, place, gap))
-    assert ts.pcr_times != [ts.times[n] for n in ts.where(PCR)]
+    now = [ts.times[n] for n in ts.where(PCR)]
+    assert gap in ([ts.times[-1] - now[-1]] if place == "tail" else [b - a for a, b in zip(now, now[1:])])
     assert_only(verdict(ts), *([] if ok else ["PCR の間隔", f"{gap / 27000:.1f}"]))
 
 
@@ -514,6 +515,57 @@ def test_uneven_times(genuine, field, delta):
     _, playlist, clip, scan = genuine
     n = next(n for n, au in enumerate(scan.aus) if n > 5 and not au.head and au.pts > au.dts + 3)
     assert_only(judge(with_au(scan, n, **{field: getattr(scan.aus[n], field) + delta}), playlist, clip), "等間隔")
+
+
+def swapped(aus, a, b):
+    """a 番目と b 番目の絵の PTS を入れ替えた列。"""
+    out = list(aus)
+    out[a], out[b] = aus[a]._replace(pts=aus[b].pts), aus[b]._replace(pts=aus[a].pts)
+    return out
+
+
+def test_display_order(genuine):
+    """PTS の集まりは同じで、どの絵に付いているかだけが違う。復号より前に表示する絵もできない。"""
+    _, playlist, clip, scan = genuine
+    aus = scan.aus
+    pairs = [
+        (a, b)
+        for a in range(len(aus))
+        for b in range(a + 1, min(a + 5, len(aus)))
+        if not aus[a].head and not aus[b].head and aus[a].pts >= aus[b].dts and aus[b].pts >= aus[a].dts
+    ]
+    assert len(pairs) > 20
+    for a, b in pairs:
+        assert_only(judge(scan._replace(aus=swapped(aus, a, b)), playlist, clip), "表示の順", "番目")
+
+
+def test_display_order_in_stream(ts, verdict):
+    """PES の PTS のバイトを入れ替える。"""
+    due = [(ts.body(VIDEO, n)[7] >> 6 == 3, decode_time(ts.body(VIDEO, n)), show_time(ts.body(VIDEO, n))) for n in range(90)]
+    a, b = next(
+        (a, b)
+        for a in range(5, 90)
+        for b in range(a + 1, min(a + 5, 90))
+        if due[a][0] and due[b][0] and due[a][2] >= due[b][1] and due[b][2] >= due[a][1]
+        and b"\0\0\1\x67" not in ts.body(VIDEO, a) + ts.body(VIDEO, b)
+    )  # fmt: skip
+    first, second = ts.body(VIDEO, a)[9:14], ts.body(VIDEO, b)[9:14]
+    ts.patch(VIDEO, a, 9, second)
+    ts.patch(VIDEO, b, 9, first)
+    assert_only(verdict(ts), "表示の順")
+
+
+def show_time(body):
+    t = body[9:14]
+    return (t[0] >> 1 & 7) << 30 | (t[1] << 8 | t[2]) >> 1 << 15 | (t[3] << 8 | t[4]) >> 1
+
+
+def test_order_across_idr(genuine):
+    """IDR より前の絵が、IDR より後に表示される。絵の番号は IDR で数え直すので、区切りをまたいでも確かめる。"""
+    _, playlist, clip, scan = genuine
+    idr = next(n for n, au in enumerate(scan.aus) if au.idr and n)
+    lines = judge(scan._replace(aus=swapped(scan.aus, idr - 1, idr + 1)), playlist, clip)
+    assert any("表示の順" in line for line in lines), lines
 
 
 def test_shown_before_decoded(genuine):
@@ -566,7 +618,7 @@ def test_audio_range(genuine, field, delta, ok, words):
     (lambda au: au.idr, dict(idr=False), ["最初が IDR"]),
     # 途中からでも復号を始められるが、IDR ではない
     (lambda au: au.idr, dict(idr=False, recovery=True), ["最初が IDR"]),
-    (lambda au: au.idr and au.dts > 0, dict(buffering=False), ["GOP の先頭"]),
+    (lambda au: au.idr and au.dts > 0, dict(initial_delay=None), ["GOP の先頭"]),
     (lambda au: au.head and not au.idr, dict(recovery=False), ["GOP の先頭"]),
     (lambda au: au.head and not au.idr, dict(intra=False), ["GOP の先頭"]),
     (lambda au: not au.head, dict(idr=True), ["GOP の先頭"]),
@@ -590,8 +642,8 @@ def test_picture_rules(genuine, find, changes, words):
     (dict(full_range=1), ["限定レンジ"]),
     (dict(color=(9, 16, 9)), ["BT.709"]),
     (dict(color=None), ["BT.709"]),
-    (dict(hrd=(30_000_001, 1)), ["30Mbps", "30000001"]),
-    (dict(hrd=(1, 30_000_001)), ["30Mbit", "30000001"]),
+    (dict(hrd=(30_000_001, 5_000_000)), ["30Mbps", "30000001"]),
+    (dict(hrd=(30_000_000, 30_000_001)), ["30Mbit", "30000001"]),
     (dict(width=1440), ["1920x1080", "1440x1080"]),
     (dict(height=1088), ["1920x1080", "1920x1088"]),
     (dict(fixed=0), ["固定フレームレート"]),
@@ -671,9 +723,26 @@ def put(offset, data):
     return change
 
 
-def drop(pid):
+def on_second_slice(ts):
+    """2 番目のスライスだけ frame_num を変える。first_mb の長さが違っても、後ろの項目の値は同じはず。"""
+    nth = next(n for n in range(3, 90) if b"\0\0\1\x01" in ts.body(VIDEO, n))
+    body = ts.body(VIDEO, nth)
+    at = body.index(b"\0\0\1\x01", body.index(b"\0\0\1\x01") + 4) + 4
+    value = int.from_bytes(body[at : at + 8], "big")
+    bits = f"{value:064b}"
+    pos = 0
+    for _ in range(3):  # first_mb、slice_type、PPS
+        zeros = bits.index("1", pos) - pos
+        pos += 2 * zeros + 1
+    ts.patch(VIDEO, nth, at, (value ^ 1 << 63 - pos).to_bytes(8, "big"))
+
+
+def drop(pid, first=False):
+    """パケットを全部（first なら最初の 1 つだけ）、空のパケットに変える。"""
+
     def change(ts):
-        for n in ts.where(pid):
+        assert len(ts.where(pid)) > 1
+        for n in ts.where(pid)[: 1 if first else None]:
             ts.packets[n][:] = b"\x47\x1f\xff\x10" + b"\xff" * 184
 
     return change
@@ -745,7 +814,6 @@ BROKEN = {
     "pes-time-mark": (on_pes(AUDIO, 30, 9, b"\x31"), ["音声", "PTS / DTS を読めない"]),
     "pes-padding": (on_pes(AUDIO, 30, 8, b"\x09"), ["音声", "知らない続き"]),
     "es-first-byte": (on_es(b"\0\0\0\1\x09", 0, b"\1"), ["AUD", "先頭"]),
-    "first-slice": (on_es(b"\0\0\1\x01", 4, b"\x5f"), ["上から順"]),
     "pes-start": (on_pes(VIDEO, 30, 2, b"\x02"), ["映像", "PES の先頭"]),
     "pes-size": (on_pes(AUDIO, 30, 5, b"\x00"), ["音声", "大きさ"]),
     "pes-scrambled": (on_pes(AUDIO, 30, 6, b"\x94"), ["音声", "暗号化"]),
@@ -760,6 +828,7 @@ BROKEN = {
     "sps-changes": (on_es(b"\0\0\1\x67", 5, b"\x10"), ["SPS か PPS が途中で"]),
     "pps-changes": (on_es(b"\0\0\1\x68", 5, b"\xff"), ["SPS か PPS が途中で"]),
     "slice-order": (on_slice, ["上から順"]),
+    "slice-mixed": (on_second_slice, ["1 枚の絵", "番号"]),
     "slice-pps": (on_es(b"\0\0\1\x01", 4, b"\xd7"), ["PPS"]),
     "ac3-sync": (on_pes(AUDIO, 30, 17, b"\0"), ["音声", "フレームの先頭"]),
     "ac3-rate": (on_pes(AUDIO, 30, 21, b"\x5e"), ["音声", "44.1kHz"]),
@@ -861,21 +930,13 @@ def test_missing_sei(ts, verdict, kind):
     assert_only(verdict(ts), "GOP の先頭から", f"{nth + 1} 枚目")
 
 
-def test_huge_picture(genuine):
+def test_huge_picture(ts):
     """終わらない PES で、メモリを使い切らない。"""
-    ts = Stream(genuine[0])
-    start = ts.video_starts()[0]
-    head = bytes(ts.packets[start])
-    n = 0
-    out = []
-    for t in range(32 * 700):
-        p = head if t == 1 else None
-        if t == 0:
-            p = bytes(ts.packets[ts.where(PCR)[0]])
-        if p is None:
-            n += 1
-            p = b"\x47\x10\x11" + bytes([0x10 | (head[3] + n) & 15]) + b"\xaa" * 184
-        out.append(struct.pack(">I", t * 900) + p)
+    head = bytes(ts.packets[ts.video_starts()[0]])
+    packets = [bytes(ts.packets[ts.where(pid)[0]]) for pid in (PCR, 0, PMT)] + [head]
+    for n in range(1, 32 * 700 - 3):
+        packets.append(b"\x47\x10\x11" + bytes([0x10 | (head[3] + n) & 15]) + b"\xaa" * 184)
+    out = [struct.pack(">I", n * 900) + p for n, p in enumerate(packets)]
     with pytest.raises(udf.FormatError, match="PES が大きすぎる"):
         stream.scan(Memory(b"".join(out)))
 
@@ -952,7 +1013,10 @@ def write_sps(**changes):
 
 
 def test_sps_same_as_genuine(genuine):
-    assert stream.parse_sps(write_sps(refs=genuine[3].sps.refs)) == genuine[3].sps
+    sps = genuine[3].sps
+    same = dict(refs=sps.refs, frame_num=sps.frame_num_bits - 4, poc_lsb=sps.poc_bits - 4, initial=sps.initial_bits - 1)
+    same["reorder"] = sps.reorder
+    assert stream.parse_sps(write_sps(**same)) == sps
 
 
 NO_CROP = dict(crop=0, left=None, right=None, top=None, bottom=None)
@@ -962,7 +1026,8 @@ NO_CROP = dict(crop=0, left=None, right=None, top=None, bottom=None)
     (dict(right=4), dict(width=1912)),
     (NO_CROP, dict(height=1088)),
     (dict(frame_mbs_only=1, mbaff=None, height=67, bottom=4), dict(height=1080, progressive=True)),
-    (dict(poc_type=2, poc_lsb=None), {}),
+    (dict(poc_type=2, poc_lsb=None), dict(poc_bits=None)),
+    (dict(poc_lsb=12, frame_num=3), dict(poc_bits=16, frame_num_bits=7)),
     (dict(luma_depth=2), dict(depth=(10, 8))),
     (dict(aspect=0, aspect_idc=None), dict(aspect=0)),
     (dict(signal=0, format=None, range=None, color=None, primaries=None, transfer=None, matrix=None), dict(color=None)),
@@ -970,6 +1035,7 @@ NO_CROP = dict(crop=0, left=None, right=None, top=None, bottom=None)
     (dict(primaries=9, transfer=16, matrix=9), dict(color=(9, 16, 9))),
     (dict(rate_scale=1, size_scale=2), dict(hrd=(60_000_000, 20_000_000))),
     (dict(removal=23, output=23), dict(delay_bits=48)),
+    (dict(initial=15), dict(initial_bits=16)),
     (dict(restriction=0, motion=None, bytes=None, bits=None, mv_h=None, mv_v=None, reorder=None, dpb=None),
      dict(reorder=None, dpb=None)),
     # 量子化の表が 1 つだけあり、2 つ目の値から先は同じ（delta_scale が -8 で終わり）
@@ -991,6 +1057,8 @@ def test_sps_fields(changes, expected):
     (dict(vui=0), "VUI"),
     (dict(aspect_idc=255), "縦横比"),
     (dict(timing=0), "フレームレートが無い"),
+    (dict(frame_num=13), "桁数"),
+    (dict(poc_lsb=13), "桁数"),
     (dict(ticks=0), "フレームレートが 0"),
     (dict(scale=0), "フレームレートが 0"),
     (dict(nal_hrd=0), "HRD が無い"),
@@ -1007,6 +1075,75 @@ def test_truncated_sps():
     for size in range(1, len(whole) - 1):
         with pytest.raises(udf.FormatError, match="SPS"):
             stream.parse_sps(whole[:size])
+
+
+# ---------- 絵の番号 ----------
+def picture(kind, frame_num, lsb, *, ref=1, idr_id=0, bottom=None, first=0, field=0):
+    """1 枚の絵の頭だけの映像。frame_num は 4 ビット、POC は 4 ビットで書く。"""
+    # first_mb、slice_type 5・6・7、PPS 0
+    code = ue_code(first) + {"P": "00110", "B": "00111", "I": "0001000"}[kind] + "1" + f"{frame_num:04b}"
+    nal = 5 if idr_id is not None and kind == "I" and not frame_num and not lsb else 1
+    code += str(field)  # field_pic_flag
+    if nal == 5:
+        code += ue_code(idr_id)
+    code += f"{lsb:04b}" + ("" if bottom is None else ue_code(2 * bottom - 1 if bottom > 0 else -2 * bottom))
+    code += "1" * 64
+    data = int(code[: len(code) // 8 * 8], 2).to_bytes(len(code) // 8, "big")
+    aud = bytes([0x09, {"I": 0x10, "P": 0x30, "B": 0x50}[kind]])
+    out = b"\0\0\0\1" + aud
+    if nal == 5:
+        out += b"\0\0\1" + write_sps(poc_lsb=0) + b"\0\0\1\x68" + (b"\xce" if bottom is None else b"\xde") + b"\x80"
+    return out + b"\0\0\1" + bytes([ref << 5 | nal]) + data
+
+
+def ue_code(value):
+    code = f"{value + 1:b}"
+    return "0" * (len(code) - 1) + code
+
+
+def orders(*pictures):
+    reader = stream.Pictures()
+    return [reader.read(p)["order"] for p in pictures]
+
+
+def test_picture_order_wraps():
+    """POC は 4 ビットで一周し、参照されない絵は次の基準にならない。IDR で数え直す。"""
+    assert orders(
+        picture("I", 0, 0),
+        picture("P", 1, 6),
+        picture("B", 2, 2, ref=0),
+        picture("B", 2, 4, ref=0),
+        picture("P", 2, 12),
+        picture("P", 3, 2),  # 18
+        picture("B", 4, 14, ref=0),  # 一周する前の 14
+        picture("I", 4, 8),  # 24。IDR でない I は数え直さない
+        picture("B", 5, 4, ref=0),  # 20
+        picture("I", 0, 0, idr_id=1),
+        picture("P", 1, 4),
+    ) == [(1, 0), (1, 6), (1, 2), (1, 4), (1, 12), (1, 18), (1, 14), (1, 24), (1, 20), (2, 0), (2, 4)]
+
+
+def test_picture_order_before_idr():
+    """IDR のすぐ後ろで、IDR より前の番号になる絵。"""
+    assert orders(picture("I", 0, 0), picture("B", 1, 14, ref=0)) == [(1, 0), (1, -2)]
+
+
+def test_picture_order_of_fields():
+    """2 つのフィールドの番号のうち、早い方がその絵の番号。"""
+    assert orders(picture("I", 0, 0, bottom=1), picture("P", 1, 4, bottom=-1)) == [(1, 0), (1, 3)]
+
+
+@pytest.mark.parametrize("pictures, words", [
+    ([picture("I", 0, 0), picture("P", 2, 4)], "frame_num"),
+    ([picture("I", 0, 0), picture("P", 1, 4, ref=0), picture("P", 2, 8)], "frame_num"),
+    ([picture("I", 0, 0), picture("I", 0, 0)], "IDR の番号"),
+    ([picture("I", 0, 0), picture("P", 1, 4, first=1)], "上から順"),
+    ([picture("I", 0, 0), picture("P", 1, 4, field=1)], "2 つのフィールド"),
+])  # fmt: skip
+def test_bad_picture_numbers(pictures, words):
+    """参照される絵や IDR が抜けると、番号が飛ぶ。絵の途中から始まるもの、フィールドごとの絵も読めない。"""
+    with pytest.raises(udf.FormatError, match=words):
+        orders(*pictures)
 
 
 # ---------- 規格外の ISO ----------
