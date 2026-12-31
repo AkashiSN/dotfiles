@@ -58,6 +58,8 @@ immich-api GET /albums                                                         #
 immich-api DELETE /duplicates/<duplicateId>                                    # 「重複ではない」として組を外す
 ```
 
+資産の更新（`/assets`・`/assets/{id}`）は `PATCH`（v4 で `PUT` は無くなった）。アルバムやタグへの追加は `PUT` のまま。
+
 撮影日時の個別修正は素の API でなく `set-time` を使う（下）。
 
 ## 専用サブコマンド

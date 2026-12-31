@@ -150,7 +150,7 @@ immich-api takeout fix --apply
 
 ### 書き込みの途中で失敗したとき
 
-`set-time` / `shift-time` / `dupes resolve --date-from` の `--apply` は 500 件ずつ `PUT /assets` する。
+`set-time` / `shift-time` / `dupes resolve --date-from` の `--apply` は 500 件ずつ `PATCH /assets` する。
 一部の組が失敗しても残りは送り、最後に「書きました: N 件（失敗 M 件）」を出す。失敗があれば、
 書けなかった資産の id を状態ディレクトリの `<コマンド>-failed-<時刻>.txt`（`0600`）に保存してパスを出す
 （保存できなければ id を標準エラーへ並べる）。ファイルは `#` で始まる行が見出しで、その下に id が 1 行ずつ並ぶ。
@@ -180,7 +180,7 @@ immich-api takeout fix --apply
 
 `--json` の `plan` は資産ごとの `{id, dateTimeOriginal?, diff_s?, latitude?, longitude?}`、`partners` は
 日時を合わせるスタックの仲間の `{id, dateTimeOriginal, from}`（`from` は日時を写す元の資産）。`--apply` が書くのは
-この 2 つを合わせたもので、1 つの資産への PUT は 1 回にまとめる。
+この 2 つを合わせたもので、1 つの資産への書き込みは 1 回にまとめる。
 
 ## ガード（安全のしくみ）
 
@@ -284,7 +284,7 @@ immich-api takeout fix --apply
    - 日時: 今の撮影日時（`fileCreatedAt`）と `.json` の日時の差が `--min-diff`（24 時間）以上のものだけ。
      Takeout の時刻はタイムゾーンを持たず、数時間の差は時差と区別できないため。書く値は UTC の時刻を日本時間
      （`+09:00`）にしたもの。海外で撮った写真は時差の分ずれるが、少ないので日本時間に固定した。
-   - 位置: Immich に位置が無い資産にだけ `PUT /assets/{id}` で入れる。既にあるものは上書きしない
+   - 位置: Immich に位置が無い資産にだけ `PATCH /assets/{id}` で入れる。既にあるものは上書きしない
      （元の EXIF の GPS の方が確かで、手で直したものを壊さないため）。
    - 日時はスタックの仲間も一緒に直す。`dupes` は索引があれば Takeout 由来に印を付ける。
 
@@ -329,7 +329,7 @@ Live Photo。主張が曖昧なものは組まず、組めなかった数と例�
 
 ### ログインの仕組み（親子セッション）
 
-サーバは Immich v3.4.2。パスワードログインは無効で、OAuth（IdP は Cloudflare Access の SaaS アプリ OIDC）だけ。
+サーバは Immich v4.0.1。パスワードログインは無効で、OAuth（IdP は Cloudflare Access の SaaS アプリ OIDC）だけ。
 Immich の API は Cloudflare Access の門の外にあり、CLI から直接届く。
 
 1. `login` が `127.0.0.1:<port>` で待ち受け、ブラウザで認可 URL を開く（待つのは 3 分。戻りの `state` が cookie の
@@ -355,6 +355,15 @@ Cloudflare は既定の `Python-urllib` の User-Agent を 403（error 1010）�
 素の API だけだと、込み入った一括処理を毎回手書きすることになり事故のもとになる。ロジックが要る
 `stack-raw` / `dupes` / `set-time` / `shift-time` / `takeout` だけ専用にし、残りは素の API に任せる。
 操作ごとのツールにする MCP サーバは、常駐と登録が要るので見合わなかった（必要なら後から包める）。
+
+### 資産の更新は PATCH（Immich v4 以降だけ）
+
+Immich v4 は `PUT /assets` と `PUT /assets/{id}` を削除し、`PATCH` に置き換えた（v3.4.2 と v4.0.1 の OpenAPI の比較で確認。
+v4 の移行ガイドには載っていない）。v3.4.2 には `PATCH` が無いので、撮影日時・位置を書くサブコマンドは v4 以降のサーバでだけ動く。
+持ち主のサーバは v4 に上げ済みなので、版による使い分けは持たない。
+
+実機の v4.0.1 では、`set-time --apply` で 1 件に今と同じ日時を書き、`updatedAt` 以外が変わらないことを確かめた
+（2026-12-31。1 件ずつ書く `takeout fix` の `PATCH /assets/{id}` は、v4 の実機ではまだ試していない）。
 
 ### 日時の判断（mediaferry から）
 

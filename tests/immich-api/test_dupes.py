@@ -150,7 +150,7 @@ class DupesCliTest(unittest.TestCase):
         srv.routes[("GET", "/api/duplicates")] = (200, groups)
         srv.routes[("GET", "/api/server/features")] = (200, {"trash": trash})
         srv.routes[("POST", "/api/duplicates/resolve")] = (200, [{"id": g["duplicateId"], "success": True} for g in groups])
-        srv.routes[("PUT", "/api/assets")] = (204, None)
+        srv.routes[("PATCH", "/api/assets")] = (204, None)
 
     def methods(self, srv):
         return [(r.method, r.path) for r in srv.requests]
@@ -318,17 +318,17 @@ class DupesCliTest(unittest.TestCase):
             srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": [a, raw]})
             code, _, _ = self.run_cli(["dupes", "resolve", "d", "--keep", "a", "--date-from", "b", "--apply"], srv.url)
             sent = self.methods(srv)
-            put = srv.body_of("PUT", "/api/assets")
+            put = srv.body_of("PATCH", "/api/assets")
         self.assertEqual(code, 0)
         self.assertEqual(put["ids"], ["a", "a-raw"])
         self.assertEqual(put["dateTimeOriginal"], "2019-08-12T14:03:00.000+09:00")
-        self.assertLess(sent.index(("PUT", "/api/assets")), sent.index(("POST", "/api/duplicates/resolve")))
+        self.assertLess(sent.index(("PATCH", "/api/assets")), sent.index(("POST", "/api/duplicates/resolve")))
 
     def test_date_from_put_failure_does_not_resolve(self):
         b = da("b", created="2020-01-01T00:00:00.000Z", original="2019-08-12T14:03:00.000+09:00")
         with FakeImmich() as srv:
             self.serve(srv, groups=[group("d", [da("a"), b], ["a"])])
-            srv.routes[("PUT", "/api/assets")] = (400, {"message": "bad"})
+            srv.routes[("PATCH", "/api/assets")] = (400, {"message": "bad"})
             code, _, err = self.run_cli(["dupes", "resolve", "d", "--keep", "a", "--date-from", "b", "--apply"], srv.url)
             sent = self.methods(srv)
         self.assertEqual(code, 1)
@@ -369,7 +369,7 @@ class DupesCliTest(unittest.TestCase):
             srv.routes[("GET", "/api/assets/b")] = (200, da("b", original="2019-08-12T14:03:00.000+09:00"))
             srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": [a, raw]})
             code, _, _ = self.run_cli(["dupes", "resolve", "d", "--keep", "a", "--date-from", "b", "--apply"], srv.url)
-            put = srv.body_of("PUT", "/api/assets")
+            put = srv.body_of("PATCH", "/api/assets")
         self.assertEqual(code, 0)
         self.assertEqual(put["ids"], ["a", "a-raw"])
 
@@ -379,7 +379,7 @@ class DupesCliTest(unittest.TestCase):
             code, out, _ = self.run_cli(["dupes", "resolve", "d", "--keep", "a", "--date-from", "b"], srv.url)
             self.assertEqual(code, 0)
             self.assertIn("2019-08-12 14:03:00 JST", out)
-            self.assertNotIn("PUT", [m for m, _ in self.methods(srv)])
+            self.assertNotIn("PATCH", [m for m, _ in self.methods(srv)])
             code, _, _ = self.run_cli(["dupes", "resolve", "d", "--keep", "a", "--date-from", "zzz"], srv.url)
             self.assertEqual(code, 2)
 

@@ -361,7 +361,7 @@ class FixCliTest(unittest.TestCase):
         srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": assets, "nextCursor": None}})
 
     def puts(self, srv):
-        return [r for r in srv.requests if r.method == "PUT"]
+        return [r for r in srv.requests if r.method == "PATCH"]
 
     def test_stack_partner_gets_same_date(self):
         stack = {"id": "s", "assetCount": 2, "primaryAssetId": "a"}
@@ -370,8 +370,8 @@ class FixCliTest(unittest.TestCase):
         with FakeImmich() as srv:
             self.serve(srv, [a])
             srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": [a, raw]})
-            srv.routes[("PUT", "/api/assets/a")] = (204, None)
-            srv.routes[("PUT", "/api/assets/a-raw")] = (204, None)
+            srv.routes[("PATCH", "/api/assets/a")] = (204, None)
+            srv.routes[("PATCH", "/api/assets/a-raw")] = (204, None)
             code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry()})
             puts = self.puts(srv)
         self.assertEqual(code, 0)
@@ -386,8 +386,8 @@ class FixCliTest(unittest.TestCase):
         with FakeImmich() as srv:
             self.serve(srv, [a, b])
             srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": [a, b]})
-            srv.routes[("PUT", "/api/assets/a")] = (204, None)
-            srv.routes[("PUT", "/api/assets/b")] = (204, None)
+            srv.routes[("PATCH", "/api/assets/a")] = (204, None)
+            srv.routes[("PATCH", "/api/assets/b")] = (204, None)
             code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(), sha("b"): entry(TAKEN + 60)})
             paths = [r.path for r in self.puts(srv)]
         self.assertEqual(code, 0)
@@ -414,7 +414,7 @@ class FixCliTest(unittest.TestCase):
         a = fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")
         with FakeImmich() as srv:
             self.serve(srv, [a])
-            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            srv.routes[("PATCH", "/api/assets/a")] = (204, None)
             code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(geo=[35.0, 139.0, 1.0])})
             puts = self.puts(srv)
         self.assertEqual(code, 0)
@@ -425,8 +425,8 @@ class FixCliTest(unittest.TestCase):
         assets = [fx("a", sha("a"), created="2020-01-01T00:00:00.000Z"), fx("b", sha("b"), created="2020-01-01T00:00:00.000Z")]
         with FakeImmich() as srv:
             self.serve(srv, assets)
-            srv.routes[("PUT", "/api/assets/a")] = (400, {"message": "bad"})
-            srv.routes[("PUT", "/api/assets/b")] = (204, None)
+            srv.routes[("PATCH", "/api/assets/a")] = (400, {"message": "bad"})
+            srv.routes[("PATCH", "/api/assets/b")] = (204, None)
             code, out, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(), sha("b"): entry()})
             n = len(self.puts(srv))
         self.assertEqual((code, n), (1, 2))
@@ -474,8 +474,8 @@ class FixCliTest(unittest.TestCase):
         # 仲間の stack を欠いた応答でも、stacks の資産 id だけで仲間を決められる
         members = [{"id": a["id"]}, {"id": b["id"]}] if strip else [a, b]
         srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": members})
-        srv.routes[("PUT", "/api/assets/a")] = (204, None)
-        srv.routes[("PUT", "/api/assets/b")] = (204, None)
+        srv.routes[("PATCH", "/api/assets/a")] = (204, None)
+        srv.routes[("PATCH", "/api/assets/b")] = (204, None)
 
     def test_geo_only_partner_gets_date_in_single_put(self):
         a, b = self.stacked_pair()
@@ -530,7 +530,7 @@ class FixCliTest(unittest.TestCase):
         with FakeImmich() as srv:
             self.serve(srv, [a])
             srv.routes[("GET", "/api/assets/a")] = (500, {"message": "x"})
-            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            srv.routes[("PATCH", "/api/assets/a")] = (204, None)
             code, _, err = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry()})
             puts = self.puts(srv)
         self.assertEqual(code, 1)
@@ -542,7 +542,7 @@ class FixCliTest(unittest.TestCase):
         del a["stack"]
         with FakeImmich() as srv:
             self.serve(srv, [a])
-            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            srv.routes[("PATCH", "/api/assets/a")] = (204, None)
             code, _, _ = self.run_cli(["takeout", "fix", "--apply"], srv.url, {sha("a"): entry(geo=[35.0, 139.0, 1.0])})
             gets = [r.path for r in srv.requests if r.method == "GET"]
         self.assertEqual(code, 0)
@@ -562,7 +562,7 @@ class FixCliTest(unittest.TestCase):
     def test_json_apply_keeps_stdout_json(self):
         with FakeImmich() as srv:
             self.serve(srv, [fx("a", sha("a"), created="2020-01-01T00:00:00.000Z")])
-            srv.routes[("PUT", "/api/assets/a")] = (204, None)
+            srv.routes[("PATCH", "/api/assets/a")] = (204, None)
             code, out, err = self.run_cli(["takeout", "fix", "--json", "--apply"], srv.url, {sha("a"): entry()})
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["plan"][0]["id"], "a")
