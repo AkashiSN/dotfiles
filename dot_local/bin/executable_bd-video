@@ -12,12 +12,14 @@
 #          メニューは作らない。ディスクを入れると本編が始まり、最後まで続けて再生して止まる。
 #          出力の既定は <1 本目と同じ場所>/<1 本目の名前>_BD.iso。
 #          --keep を付けると途中のファイル（v.264 / a.ac3 / bd.meta）を <出力名>.work/ に残す。
-#          最後に検査を通す。落ちた ISO は <出力名>.failed.iso になり、前からある <出力名>.iso は変わらない。
-#          合格したら、前に落ちた <出力名>.failed.iso があれば消す。
+#          <出力名>.work が前からあれば、何もせずに止まる。
+#          最後に検査を通す。落ちた ISO は <出力名>.failed.iso（あれば <出力名>.2.failed.iso …）になり、
+#          前からある <出力名>.iso は変わらない。出力以外の、前からあるファイルは消さず、上書きもしない。
 #   check  ISO を家庭用プレーヤーと同じ見方で確かめ、項目ごとの合否を出す。終了コードは検査のもの
 #          （0 合格、3 転送レートだけ不合格、1 そのほかの不合格、2 ISO を開けない）。
 #   burn   1 層の BD-R に焼く。先に必ず check を通し、合格しなかった ISO は焼かない（飛ばす方法は無い）。
 #          make の検査に落ちた <名前>.failed.iso も焼かない。
+#          始めに ISO を複製し、検査から突き合わせまで同じ複製を使う。終わると複製は消す。
 #          空の BD-R に収まることを確かめてから、ファイナライズと照合を付けて書く。BD-RE は警告を出し、y と答えたときだけ焼く。
 #          速さの既定は、ディスクが対応する 4 倍以下で一番速いもの。
 #          最後に、ディスクが検査した ISO と 1 バイトも違わないことを確かめて取り出す。違えば取り出さずに失敗で終わる。
@@ -89,22 +91,65 @@ repeat_ng() {
 
 # ---------- make ----------
 WORK=""
-KEEP=0
-# 出力と同じ名前で、make の前からある ISO。新しい ISO に置き換えるときに空にする
+KEEP_AS=""
+FAILED=""
+# 出力と同じ名前で、make の前からある ISO。新しい ISO に置き換えたら空にする
 OLD_ISO=""
 # 途中で切れた mkv を読んだときの ffmpeg の表示
 CUT_SHORT="File ended prematurely"
 
-# 作業フォルダのうち、make が作るファイルだけを消す（同じ名前のフォルダに別の物があっても残す）
-clean_work() {
-	[[ -n "$WORK" && -d "$WORK" ]] || return 0
-	rm -f "${WORK:?}"/{v.264,a.ac3,bd.meta,bd.iso,ffmpeg.log,tsmuxer.log,check.log}
-	rmdir "$WORK" 2>/dev/null || true
+# 出力先に使える場所か確かめる。新しく作るか、前からある普通のファイルを置き換えるときだけ通す
+check_target() {
+	[[ ! -L "$1" ]] || die "$1 はリンクです。別の名前にするか、リンクをどけてください"
+	[[ ! -d "$1" ]] || die "$1 はフォルダです"
+	[[ ! -e "$1" || -f "$1" ]] || die "$1 は普通のファイルではありません"
+}
+
+# 今回の作業フォルダを、出力と同じ場所に新しく作って WORK に入れる（同じ場所なら、できた ISO を一瞬で差し替えられる）
+make_work() {
+	local dir
+	dir=$(cd "$(dirname "$1")" >/dev/null && pwd) || die "出力先のフォルダを開けません（${1}）"
+	WORK=$(mktemp -d "$dir/.bd-video.XXXXXX") || die "出力先に作業フォルダを作れません（${dir}）"
+}
+
+# 作業フォルダを片付ける。--keep なら KEEP_AS の名前に変えて残す
+finish_work() {
+	[[ -n "$WORK" ]] || return 0
+	if [[ -z "$KEEP_AS" ]]; then
+		rm -rf "$WORK"
+	elif [[ -e "$KEEP_AS" || -L "$KEEP_AS" ]] || ! mv "$WORK" "$KEEP_AS"; then
+		echo "$KEEP_AS に名前を変えられないので、途中のファイルは $WORK に残します" >&2
+	fi
+	WORK=""
+}
+
+# 検査に落ちた ISO を、空いている <名前>.failed.iso か <名前>.2.failed.iso … に置き、その場所を FAILED に入れる
+place_failed() {
+	local base="$2" i=1
+	FAILED="$base.failed.iso"
+	# noclobber の > は、ファイルが無いときだけ作る。先に名前を取ってから、そこへ移す
+	while [[ -e "$FAILED" || -L "$FAILED" ]] || ! (set -C && : >"$FAILED") 2>/dev/null; do
+		i=$((i + 1))
+		((i <= 999)) || die "検査に落ちた ISO を置く名前がありません（${base}.failed.iso など）"
+		FAILED="$base.$i.failed.iso"
+	done
+	mv -f "$1" "$FAILED" || {
+		rm -f "$FAILED"
+		die "検査に落ちた ISO を $FAILED に移せませんでした"
+	}
+}
+
+# 前に検査に落ちた ISO が残っていれば知らせる。消すかどうかは持ち主が決める
+mention_failed() {
+	local f
+	for f in "$1".failed.iso "$1".[0-9]*.failed.iso; do
+		[[ ! -f "$f" ]] || echo "前に検査に落ちた $f が残っています。要らなければ消してください" >&2
+	done
 }
 
 # make が終わるときの後始末。失敗したときは、残っている ISO を今回のものと取り違えさせない
 finish_make() {
-	((KEEP)) || clean_work
+	finish_work
 	[[ -z "$OLD_ISO" ]] || echo "$OLD_ISO は前に作ったもので、今回は変えていません" >&2
 }
 
@@ -254,7 +299,7 @@ probe() {
 }
 
 cmd_make() {
-	local srcs=() out="" label=""
+	local srcs=() out="" label="" keep=0
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
 		-o)
@@ -266,7 +311,7 @@ cmd_make() {
 			shift 2
 			;;
 		--keep)
-			KEEP=1
+			keep=1
 			shift
 			;;
 		-*) usage ;;
@@ -282,7 +327,7 @@ cmd_make() {
 		[[ -f "$src" ]] || die "$src がありません"
 	done
 	need ffmpeg ffprobe
-	[[ -x "$TSMUXER" ]] || die "tsMuxeR がありません（${TSMUXER}）。chezmoi apply で入ります。
+	[[ -f "$TSMUXER" && -x "$TSMUXER" ]] || die "tsMuxeR がありません（${TSMUXER}）。chezmoi apply で入ります。
 一度入れたあとに消した場合は、それだけでは入りません。先に、導入スクリプトを実行した記録を消してください:
   chezmoi state delete --bucket=entryState --key=\"\$HOME/.chezmoiscripts/53-tsmuxer.sh\""
 	need_checker
@@ -291,10 +336,17 @@ cmd_make() {
 	base=$(basename "${srcs[0]%.*}")
 	[[ -n "$out" ]] || out="$(cd "$(dirname "${srcs[0]}")" && pwd)/${base}_BD.iso"
 	[[ "$out" == *.iso ]] || die "出力の名前は .iso で終わらせてください（${out}）"
-	local failed="${out%.iso}.failed.iso"
 	[[ "$out" != *.failed.iso ]] || die "出力の名前を .failed.iso で終わらせないでください（${out}）。検査に落ちた ISO に付ける名前で、burn は焼きません"
 	[[ -d "$(dirname "$out")" ]] || die "出力先のフォルダがありません（$(dirname "$out")）"
-	[[ ! -d "$out" ]] || die "$out はフォルダです"
+	check_target "$out"
+	for src in "${srcs[@]}"; do
+		[[ ! "$out" -ef "$src" ]] || die "出力が、渡された動画と同じファイルです（${out}）。別の名前にしてください"
+	done
+	if ((keep)); then
+		KEEP_AS="${out%.iso}.work"
+		[[ ! -e "$KEEP_AS" && ! -L "$KEEP_AS" ]] ||
+			die "$KEEP_AS が前からあります。--keep はこの名前に途中のファイルを残すので、名前を変えるか消してからやり直してください"
+	fi
 	[[ ! -e "$out" ]] || OLD_ISO="$out"
 	trap finish_make EXIT
 	# ボリューム名は英大文字・数字・_ で 32 文字まで
@@ -401,9 +453,7 @@ cmd_make() {
 	done
 	graph+="${vjoin}concat=n=$n:v=1:a=0[v];${ajoin}concat=n=$n:v=0:a=1[a]"
 
-	WORK="${out%.iso}.work"
-	clean_work
-	mkdir -p "$WORK"
+	make_work "$out"
 
 	# tsMuxeR は、およそ 0.1 秒（PCR の間隔）ごとの絵をその 0.1 秒のうちに送り、転送レートを抑えない。
 	# x264 のバッファ（vbv-bufsize）が大きいと、細かい絵が続くところで BD の上限 48Mbps を超える。
@@ -456,24 +506,24 @@ META
 
 		code=0
 		# -u で、項目を 1 つずつその場で表示させる。pipefail なので、終了コードは検査のものになる
-		python3 -I -u "$CHECK_ISO" "$WORK/bd.iso" --chapters "$n" | tee "$WORK/check.log" || code=$?
+		python3 -I -u "$CHECK_ISO" "$WORK/bd.iso" --chapters "$n" --video "$WORK/v.264" --audio "$WORK/a.ac3" |
+			tee "$WORK/check.log" || code=$?
 		# 3 は、転送レートだけで落ちたとき
 		((code == 3 && step + 1 < ${#bufsizes[@]})) || break
 		echo "絵が細かく、BD の転送レートの上限を超えました。バッファを ${names[step + 1]}Mbit に小さくして作り直します（画質が落ちることがあります）" >&2
 	done
 	if ((code != 0)); then
-		mv -f "$WORK/bd.iso" "$failed"
+		place_failed "$WORK/bd.iso" "${out%.iso}"
 		((code != 3)) ||
 			echo "絵が細かすぎて、一番小さいバッファでも BD の転送レートの上限を超えました。元の動画のフィルムグレインやノイズ、細かく動く模様を減らして（ノイズ除去や軽いぼかしをかけて）書き出し直してください" >&2
 		repeat_ng "$(<"$WORK/check.log")"
-		die "検査に落ちました。この ISO は焼かないでください（${failed}）"
+		die "検査に落ちました。この ISO は焼かないでください（${FAILED}）"
 	fi
+	# 作っている間に、同じ名前のリンクやフォルダができていないか見直す
+	check_target "$out"
+	mv -f "$WORK/bd.iso" "$out" || die "できた ISO を $out に置けませんでした"
 	OLD_ISO=""
-	mv -f "$WORK/bd.iso" "$out"
-	if [[ -f "$failed" ]]; then
-		rm -f "$failed"
-		echo "前に検査に落ちた $failed を消しました" >&2
-	fi
+	mention_failed "${out%.iso}"
 	ls -lh "$out"
 }
 
@@ -500,10 +550,11 @@ cmd_check() {
 #      Write Speeds: 2x, 4x, 6x
 #        Space Free: 2715:25:17         blocks: 12219392 /  25.03GB /  23.31GiB
 #       Writability: appendable, blank, overwritable
-# BD-RE と書き込み済みのディスクの表示は、実機では未確認
+# 焼いたあとは空きが 0 になり、Writability の行は残って値が空になる。BD-RE の表示は、実機では未確認
 read_disc() {
-	local parsed
-	D_RAW=$(drutil status 2>&1) || true
+	local parsed failed=0
+	# 失敗したときは、何が表示されていても読み取れないものとして扱う
+	D_RAW=$(drutil status 2>&1) || failed=1
 	parsed=$(awk '
 		function value(s) { sub(/^[^:]*: */, "", s); sub(/ +$/, "", s); return s }
 		/^ *Type:/ {
@@ -540,6 +591,7 @@ read_disc() {
 			print state "|" type "|" name "|" free "|" (speed ? speed : 4)
 		}' <<<"$D_RAW")
 	IFS='|' read -r D_STATE D_TYPE D_NAME D_FREE D_SPEED <<<"$parsed"
+	((failed == 0)) || D_STATE="unknown"
 }
 
 # 入っているディスクに size バイトの ISO を焼けるか確かめる。焼けなければ理由を出して止まる
@@ -585,52 +637,89 @@ show_manual_compare() {
 	cat >&2 <<EOF
 焼き直さなくても、次のコマンドでディスクを読み直して確かめられます（読むだけで、書き込みません）。
   sudo sh -c '$reads' | shasum -a 256
-表示がこの値（ISO の SHA-256）と同じなら、ディスクの中身は ISO と同じです。
+表示がこの値（検査した ISO の SHA-256）と同じなら、ディスクの中身は検査した ISO と同じです。
   ${sum%% *}
 rdisk の番号は、ディスクを入れ直すと変わります。先に bd-video status の Name: /dev/diskN で確かめてください。
 EOF
 }
 
+# ISO を自分だけのフォルダに複製し、そのファイルを SNAP_ISO に入れる。検査・書き込み・突き合わせは同じ複製を使うので、
+# 途中で元の ISO が書き換わったり差し替わったりしても、検査していない中身を焼くことは無い。
+# 同じボリュームの APFS では、clonefile がデータを写さずに一瞬で複製する。できないときは普通に写す
+SNAP="" SNAP_ISO=""
+take_snapshot() {
+	local iso="$1" dir size free
+	dir=$(cd "$(dirname "$iso")" >/dev/null && pwd) || die "$iso のあるフォルダを開けません"
+	SNAP=$(mktemp -d "$dir/.bd-video.XXXXXX" 2>/dev/null) ||
+		SNAP=$(mktemp -d "${TMPDIR:-/tmp}/bd-video.XXXXXX") || die "ISO を複製するフォルダを作れません"
+	SNAP_ISO="$SNAP/disc.iso"
+	if ! python3 -I -c 'import ctypes, os, sys
+sys.exit(ctypes.CDLL(None).clonefile(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0) != 0)' \
+		"$iso" "$SNAP_ISO" 2>/dev/null; then
+		size=$(wc -c <"$iso" | tr -d ' ') || die "$iso を読めません"
+		# df の空き（KB）は、使用率（% の付いた欄）の 1 つ前
+		free=$(df -Pk "$SNAP" | awk 'END { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i - 1); exit } }') || free=""
+		[[ "$free" =~ ^[0-9]+$ ]] || die "$SNAP の空き容量を調べられません"
+		((free * 1024 > size)) ||
+			die "ISO を複製する空きがありません（要るのは $size バイト、$(dirname "$SNAP") の空きは $((free * 1024)) バイト）"
+		echo "ISO を $(dirname "$SNAP") に複製しています（終わると消します）" >&2
+		cat "$iso" >"$SNAP_ISO" || die "$iso を複製できません"
+	fi
+	# 複製には、元のファイルのロック（uchg）も付いてくる。外さないと、終わったあとで消せない
+	chflags 0 "$SNAP_ISO" || die "複製した ISO のロックを外せません"
+	chmod 400 "$SNAP_ISO" || die "複製した ISO を読み取り専用にできません"
+}
+
 ISO_DEV=""
 detach_iso() {
 	[[ -n "$ISO_DEV" ]] || return 0
-	hdiutil detach -quiet "$ISO_DEV" || true
+	hdiutil detach -quiet "$ISO_DEV" || hdiutil detach -quiet -force "$ISO_DEV" ||
+		echo "ISO の取り外しに失敗しました。hdiutil detach $ISO_DEV で外してください" >&2
 	ISO_DEV=""
+}
+
+# burn が終わるときの後始末
+finish_burn() {
+	detach_iso
+	[[ -z "$SNAP" ]] || rm -rf "$SNAP"
+	SNAP=""
 }
 
 # ISO とディスクを、マウントした全ファイルで突き合わせる。同じなら 0、違えば 1。
 # 突き合わせられなければ DISC_WHY に理由を入れて 2 を返す
 compare_mounted() {
-	local iso="$1" disc="$2" images attached dev img f files=0 others bad=0
-	# すでにマウントされている ISO を attach すると、成功して同じデバイスが返る。
-	# 取り外すのは、attach の前に無かったデバイスだけにする
-	images=$(hdiutil info 2>/dev/null) || images="unknown"
+	local iso="$1" disc="$2" attached img f code bad=0
 	DISC_WHY="ISO をマウントできません"
 	attached=$(hdiutil attach -readonly -nobrowse "$iso" 2>/dev/null) || return 2
-	dev=$(awk 'NR == 1 { print $1 }' <<<"$attached")
-	if [[ "$images" == unknown ]] || awk -v d="$dev" '$1 == d { found = 1 } END { exit !found }' <<<"$images"; then
-		echo "この ISO は前からマウントされていたか、確かめられないので、マウントしたままにします（${dev}）" >&2
-	else
-		ISO_DEV="$dev"
-		trap detach_iso EXIT
-	fi
+	ISO_DEV=$(awk 'NR == 1 { print $1 }' <<<"$attached")
 	img=$(awk -F'\t' 'END { print $NF }' <<<"$attached")
-	if [[ ! -d "$img/BDMV" ]]; then
-		detach_iso
-		return 2
-	fi
+	[[ -d "$img/BDMV" ]] || return 2
+	# 一覧が途中で切れると、読めた分だけを比べて一致とみなしてしまうので、両方とも最後まで取れたことを確かめる
+	DISC_WHY="ISO のファイルの一覧を取れません"
+	(cd "$img" && find . -type f -print0) >"$SNAP/iso.list" || return 2
+	[[ -s "$SNAP/iso.list" ]] || return 2
+	DISC_WHY="ディスクのファイルの一覧を取れません"
+	(cd "$disc" && find . -type f -print0) >"$SNAP/disc.list" || return 2
 	while IFS= read -r -d '' f; do
-		files=$((files + 1))
-		if cmp -s "$f" "$disc/${f#"$img"/}"; then
-			echo "一致   ${f#"$img"/}"
-		else
-			echo "不一致 ${f#"$img"/}"
+		code=1
+		[[ ! -f "$disc/$f" ]] || {
+			code=0
+			cmp -s "$img/$f" "$disc/$f" || code=$?
+		}
+		case "$code" in
+		0) echo "一致   ${f#./}" ;;
+		1)
+			echo "不一致 ${f#./}"
 			bad=1
-		fi
-	done < <(find "$img" -type f -print0)
-	others=$(find "$disc" -type f -print0 | tr -dc '\0' | wc -c) || others=-1
-	detach_iso
-	((bad == 0 && files > 0 && others == files))
+			;;
+		*)
+			DISC_WHY="${f#./} を読めません"
+			return 2
+			;;
+		esac
+	done <"$SNAP/iso.list"
+	# ISO のファイルが全部ディスクにあるので、数が同じなら、ディスクにだけあるファイルも無い
+	((bad == 0)) && [[ "$(tr -dc '\0' <"$SNAP/iso.list" | wc -c)" == "$(tr -dc '\0' <"$SNAP/disc.list" | wc -c)" ]]
 }
 
 # 焼いたディスクを、検査した ISO（大きさ size、ハッシュ sum）と突き合わせて DISC_RESULT に入れる。
@@ -679,16 +768,11 @@ compare_disc() {
 	elif [[ -n "$disc" ]]; then
 		echo "/dev/r$D_NAME を読む権限が無いので、マウントした全ファイルの突き合わせに切り替えます" >&2
 		compare_mounted "$iso" "$disc" || code=$?
-		if ((code == 2)); then
-			return 0
-		elif [[ "$(shasum -a 256 <"$iso")" != "$sum" ]]; then
-			# ディスクと比べた相手が、検査した ISO ではなかった
-			DISC_WHY="書き込みの間に $iso の中身が変わりました"
-		elif ((code == 0)); then
-			DISC_RESULT=match
-		else
-			DISC_RESULT=differ
-		fi
+		detach_iso
+		case "$code" in
+		0) DISC_RESULT=match ;;
+		1) DISC_RESULT=differ ;;
+		esac
 	fi
 }
 
@@ -764,16 +848,16 @@ cmd_burn() {
 	# burn の検査はチャプターの数を見ないので、make がその数で落とした ISO も合格してしまう
 	[[ "$iso" != *.failed.iso ]] ||
 		die "$iso は焼きません。.failed.iso は、make の検査に落ちた ISO に付く名前です。make で作り直してください"
-	need hdiutil drutil diskutil caffeinate shasum dd cmp
+	need hdiutil drutil diskutil caffeinate shasum dd cmp chflags
 	need_checker
 
-	# 検査を始める前のハッシュを覚えておき、焼く直前の ISO と、焼いたディスクをこれと比べる。
-	# 途中で ISO が書き換わっても、検査していない中身を合格にしない
 	local size sum log
+	trap finish_burn EXIT
+	take_snapshot "$iso"
 	echo "ISO を検査しています" >&2
-	size=$(wc -c <"$iso" | tr -d ' ')
-	sum=$(shasum -a 256 <"$iso") || die "$iso を読めません"
-	log=$(python3 -I "$CHECK_ISO" "$iso") || {
+	size=$(wc -c <"$SNAP_ISO" | tr -d ' ')
+	sum=$(shasum -a 256 <"$SNAP_ISO") || die "$iso を読めません"
+	log=$(python3 -I "$CHECK_ISO" "$SNAP_ISO") || {
 		printf '%s\n' "$log" >&2
 		repeat_ng "$log"
 		die "$iso は検査に合格していないので焼きません（結果は上のとおり）"
@@ -788,10 +872,8 @@ cmd_burn() {
 		read -r reply || reply=""
 		[[ "$reply" == y ]] || die "焼かずに終わります"
 	fi
-	[[ "$(shasum -a 256 <"$iso")" == "$sum" ]] ||
-		die "検査している間に $iso の中身が変わりました。焼かずに終わります"
 
-	# 質問への答えやハッシュを待つ間にディスクが入れ替わっていないか、焼く直前にもう一度見る
+	# 質問への答えを待つ間にディスクが入れ替わっていないか、焼く直前にもう一度見る
 	need_blank_disc "$size"
 	[[ "$D_TYPE" == "$type" ]] ||
 		die "ディスクが $type から $D_TYPE に入れ替わっています。焼かずに終わります"
@@ -800,10 +882,10 @@ cmd_burn() {
 	# caffeinate -i は、書き込みの間 Mac を自動でスリープさせない。終了コードは hdiutil のものを返す。
 	# -noaddpmap -nosynthesize は、パーティションマップや別のファイルシステムを足さず、ISO をそのまま書かせる
 	echo "書き込み（${speed} 倍速・ファイナライズ・照合。数十分かかることがある。途中で抜かない）" >&2
-	caffeinate -i hdiutil burn -noaddpmap -nosynthesize -forceclose -verifyburn -noeject -speed "$speed" "$iso" ||
-		explain_failed_burn "$iso" "$size" "$sum"
+	caffeinate -i hdiutil burn -noaddpmap -nosynthesize -forceclose -verifyburn -noeject -speed "$speed" "$SNAP_ISO" ||
+		explain_failed_burn "$SNAP_ISO" "$size" "$sum"
 
-	compare_disc "$iso" "$size" "$sum"
+	compare_disc "$SNAP_ISO" "$size" "$sum"
 	show_status
 	if [[ "$DISC_RESULT" != match ]]; then
 		report_mismatch "$size" "$sum"

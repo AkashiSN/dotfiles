@@ -1,7 +1,9 @@
 import array
 import json
+import os
 import random
 import re
+import shutil
 import struct
 import subprocess
 
@@ -347,7 +349,7 @@ def test_check_gets_chapter_count(clip, run_make, tmp_path):
     out = tmp_path / "o.iso"
     r = run_make(a, a, a, "-o", out)
     assert r.returncode == 0, r.stderr
-    assert re.search(r"^fake-check: \S+ --chapters 3$", r.stdout, re.M)
+    assert re.search(r"^fake-check: (\S+)/bd\.iso --chapters 3 --video \1/v\.264 --audio \1/a\.ac3$", r.stdout, re.M)
     assert leftovers(tmp_path) == ["o.iso"]
 
 
@@ -674,19 +676,20 @@ def test_rejected_source_with_previous_iso(run_make, tmp_path):
     assert out.read_text() == "前の ISO"
 
 
-def test_success_removes_only_its_old_failed_iso(clip, run_make, tmp_path):
-    others = ["o.failed.iso.txt", "o2.failed.iso", "x.failed.iso"]
-    for name in ["o.iso", "o.failed.iso", *others]:
+def test_success_keeps_old_failed_isos(clip, run_make, tmp_path):
+    """前からある .failed.iso は、名前が合っていても誰のものか分からないので、消さずに知らせる。"""
+    others = ["o.failed.iso", "o.2.failed.iso", "o.failed.iso.txt", "o2.failed.iso", "x.failed.iso"]
+    for name in ["o.iso", *others]:
         (tmp_path / name).write_text("前の ISO")
-    src = clip("a.mov", dur=1)
     out = tmp_path / "o.iso"
-    r = run_make(src, "-o", out)
+    r = run_make(clip("a.mov", dur=1), "-o", out)
     assert r.returncode == 0, r.stderr
-    assert "o.failed.iso を消しました" in r.stderr
     assert not says_old_iso(r, out)
     assert out.stat().st_size > 1_000_000
     assert leftovers(tmp_path) == sorted(["o.iso", *others])
-    assert "消しました" not in run_make(src, "-o", out).stderr
+    assert all((tmp_path / name).read_text() == "前の ISO" for name in others)
+    said = [line for line in r.stderr.splitlines() if "残っています" in line]
+    assert [line.split()[1] for line in said] == [str(tmp_path / name) for name in others[:2]]
 
 
 def test_output_named_like_a_failed_iso(run_make, tmp_path):
@@ -724,7 +727,36 @@ def test_check_failure(clip, run_make, tmp_path):
     assert r.returncode == 1
     assert says_old_iso(r, out)
     assert out.read_text() == "前の ISO"
-    assert leftovers(tmp_path) == ["o.failed.iso", "o.iso"]
+    assert str(tmp_path / "o.2.failed.iso") in r.stderr
+    assert leftovers(tmp_path) == ["o.2.failed.iso", "o.failed.iso", "o.iso"]
+
+
+@pytest.mark.parametrize("kind", ["file", "folder", "link", "dangling"])
+def test_failed_iso_does_not_touch_what_was_there(clip, run_make, tmp_path, kind):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    memo = tmp_path / "memo"
+    taken = folder / "o.failed.iso"
+    if kind == "file":
+        taken.write_text("大事")
+    elif kind == "folder":
+        taken.mkdir()
+    elif kind == "link":
+        memo.write_text("大事")
+        taken.symlink_to(memo)
+    else:
+        taken.symlink_to(memo)
+    r = run_make(clip("a.mov", dur=1), "-o", folder / "o.iso", check_ok=False)
+    assert r.returncode == 1
+    assert (folder / "o.2.failed.iso").stat().st_size > 1_000_000
+    assert str(folder / "o.2.failed.iso") in r.stderr
+    assert leftovers(folder) == ["o.2.failed.iso", "o.failed.iso"]
+    if kind == "folder":
+        assert leftovers(taken) == []
+    elif kind == "dangling":
+        assert not memo.exists()
+    else:
+        assert taken.read_text() == "大事"
 
 
 def test_failed_items_are_repeated_at_the_end(clip, run_make, tmp_path):
@@ -863,14 +895,118 @@ def test_too_big(clip, run_make, tmp_path):
     assert leftovers(tmp_path) == []
 
 
-def test_work_folder_of_someone_else(clip, run_make, tmp_path):
-    """同じ名前のフォルダに入っている、自分のものでないファイルは消さない。"""
-    work = tmp_path / "o.work"
+OWN_FILES = ["a.ac3", "bd.iso", "bd.meta", "check.log", "ffmpeg.log", "tsmuxer.log", "v.264"]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("tsmuxer", [None, "/usr/bin/false"])
+def test_work_folder_of_someone_else(clip, run_make, tmp_path, linked, tsmuxer):
+    """同じ名前のフォルダやそのリンク先に、make が使うのと同じ名前のファイルがあっても触らない。"""
+    real = tmp_path / ("elsewhere" if linked else "o.work")
+    real.mkdir()
+    if linked:
+        (tmp_path / "o.work").symlink_to(real)
+    for name in OWN_FILES:
+        (real / name).write_text("大事")
+    env = {"TSMUXER": tsmuxer} if tsmuxer else {}
+    r = run_make(clip("a.mov", dur=1), "-o", tmp_path / "o.iso", env=env)
+    assert r.returncode == (1 if tsmuxer else 0), r.stderr
+    assert leftovers(real) == OWN_FILES
+    assert all((real / name).read_text() == "大事" for name in OWN_FILES)
+    assert not [name for name in leftovers(tmp_path) if name.startswith(".")]
+
+
+def test_source_inside_the_work_folder(clip, run_make, tmp_path):
+    """元の動画が <出力名>.work/v.264 でも、消さずに作れる。"""
+    work = tmp_path / "test.work"
     work.mkdir()
-    (work / "memo.txt").write_text("大事")
-    r = run_make(clip("a.mov", dur=1), "-o", tmp_path / "o.iso")
+    src = shutil.copyfile(clip("a.mov", dur=1), work / "v.264")
+    before = src.read_bytes()
+    r = run_make(src, "-o", tmp_path / "test.iso")
     assert r.returncode == 0, r.stderr
-    assert leftovers(work) == ["memo.txt"]
+    assert src.read_bytes() == before
+    assert leftovers(work) == ["v.264"]
+
+
+@pytest.mark.parametrize("kind", ["folder", "file", "link", "dangling"])
+def test_keep_refuses_when_the_work_name_is_taken(run_make, tmp_path, kind):
+    src = tmp_path / "a.mov"
+    src.write_text("動画ではない")
+    work = tmp_path / "o.work"
+    if kind == "folder":
+        work.mkdir()
+        (work / "memo.txt").write_text("大事")
+    elif kind == "file":
+        work.write_text("大事")
+    else:
+        work.symlink_to(src if kind == "link" else tmp_path / "nothing")
+    before = leftovers(tmp_path)
+    r = run_make(src, "-o", tmp_path / "o.iso", "--keep")
+    assert r.returncode == 1
+    assert str(work) in r.stderr and "前からあります" in r.stderr
+    assert "動画として読めません" not in r.stderr  # 調べ始める前に断る
+    assert leftovers(tmp_path) == before
+
+
+def test_keep_after_a_failure(clip, run_make, tmp_path):
+    r = run_make(clip("a.mov", dur=1), "-o", tmp_path / "o.iso", "--keep", env={"TSMUXER": "/usr/bin/false"})
+    assert r.returncode == 1
+    assert leftovers(tmp_path) == ["o.work"]
+    assert "v.264" in leftovers(tmp_path / "o.work")
+
+
+@pytest.mark.parametrize("how", ["same", "hardlink", "other-spelling"])
+def test_output_is_the_source(clip, run_make, tmp_path, how):
+    src = tmp_path / "movie.iso"
+    shutil.copyfile(clip("a.mov", dur=1), src)
+    before = src.read_bytes()
+    out = src
+    if how == "hardlink":
+        out = tmp_path / "o.iso"
+        os.link(src, out)
+    elif how == "other-spelling":
+        (tmp_path / "sub").mkdir()
+        out = f"{tmp_path}/sub/../movie.iso"
+    r = run_make(src, "-o", out)
+    assert r.returncode == 1
+    assert "同じファイル" in r.stderr
+    assert src.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["folder", "link", "folder-link", "dangling", "fifo"])
+def test_output_is_not_a_plain_file(run_make, tmp_path, kind):
+    src = tmp_path / "a.mov"
+    src.write_text("動画ではない")
+    out = tmp_path / "o.iso"
+    if kind == "folder":
+        out.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(out)
+    else:
+        out.symlink_to({"link": src, "folder-link": tmp_path, "dangling": tmp_path / "nothing"}[kind])
+    r = run_make(src, "-o", out)
+    assert r.returncode == 1
+    assert str(out) in r.stderr
+    assert "動画として読めません" not in r.stderr
+    assert leftovers(tmp_path) == ["a.mov", "o.iso"]
+
+
+def test_output_becomes_a_folder_while_making(clip, run_make, tmp_path):
+    out = tmp_path / "o.iso"
+    fake = tmp_path / "fake.py"
+    fake.write_text(f"import os; os.mkdir({str(out)!r})")
+    r = run_make(clip("a.mov", dur=1), "-o", out, env={"BD_CHECK_ISO": str(fake)})
+    assert r.returncode == 1
+    assert "フォルダです" in r.stderr
+    assert leftovers(out) == []
+
+
+def test_tsmuxer_is_a_folder(run_make, tmp_path):
+    src = tmp_path / "a.mov"
+    src.write_text("")
+    r = run_make(src, env={"TSMUXER": str(tmp_path)})
+    assert r.returncode == 1
+    assert "tsMuxeR がありません" in r.stderr
 
 
 # ---------- 前提が揃わないとき ----------

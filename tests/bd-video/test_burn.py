@@ -10,8 +10,11 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
+from pathlib import Path
 
 import pytest
 from conftest import BD_VIDEO
@@ -23,7 +26,7 @@ pytestmark = pytest.mark.skipif(
 REAL = ("/usr/bin/drutil", "/usr/bin/hdiutil", "/usr/sbin/diskutil")
 SANDBOX = "(version 1)(allow default)(deny process-exec " + " ".join(f'(literal "{p}")' for p in REAL) + ")"
 # 焼く・取り出すことと関係の無い、本物を使う道具
-PLAIN = "awk basename cat cmp cut dirname find grep head mktemp readlink rm sed shasum sort tr uname wc".split()
+PLAIN = "awk basename cat chflags chmod cmp cut df dirname find grep head ls mktemp readlink rm sed shasum sort tr uname wc".split()
 # 実在しない番号。dd の偽物が呼ばれなければ、開けずに失敗する
 DISK = "disk987"
 BLOCK = 2048
@@ -59,7 +62,7 @@ REAL_BLANK_BDR = (
 
 
 def status(kind="BD-R", *, blocks=MAX_BLOCKS, speeds="2x, 4x, 6x", writability="appendable, blank, overwritable"):
-    """実機の表示の値だけを差し替えたもの。空の BD-R 以外（BD-RE、書き込み済みなど）の値は推測。
+    """実機の表示の値だけを差し替えたもの。空の BD-R と WRITTEN 以外（BD-RE など）の値は推測。
 
     /dev/disk5 は本物のディスクでありうるので、デバイス名は必ず実在しない番号にする。
     """
@@ -76,23 +79,39 @@ def status(kind="BD-R", *, blocks=MAX_BLOCKS, speeds="2x, 4x, 6x", writability="
     return text
 
 
-WRITTEN = status(blocks=0, writability="")
+# 焼いたあとの BD-R の、実機（同じドライブとディスク）の表示。デバイス名だけ実在しない番号に替えている
+WRITTEN = HEAD + f"""\
+           Type: BD-R                 Name: /dev/{DISK}
+       Sessions: 1                  Tracks: 1 
+   Overwritable:   00:00:00         blocks:        0 /   0.00MB /   0.00MiB
+     Space Free:   00:00:00         blocks:        0 /   0.00MB /   0.00MiB
+     Space Used:   43:26:06         blocks:   195456 / 400.29MB / 381.75MiB
+    Writability: 
+       Media ID: RITEK BR3
+
+"""  # noqa: W291
 
 LOG = 'printf "%s\\n" "${0##*/} $*" >>"$FAKE/log"\n'
 FAKES = {
     "drutil": """
         case "$1" in
         list) cat "$FAKE/list" ;;
-        status) cat "$FAKE/status" ;;
+        status)
+            cat "$FAKE/status"
+            # 1 回目の表示を出したあとで、ディスクが入れ替わる
+            [[ ! -e "$FAKE/swap" || $(grep -c "^drutil status" "$FAKE/log") != 1 ]] || cat "$FAKE/swap" >"$FAKE/status"
+            [[ ! -e "$FAKE/status-fails" ]] ;;
         eject) [[ ! -e "$FAKE/eject-fails" ]] ;;
         *) exit 99 ;;
         esac""",
     "hdiutil": """
         case "$1" in
         burn)
+            cat "${!#}" >"$FAKE/burned"
+            ls -l "${!#}" >"$FAKE/burned-mode"
             cat "$FAKE/status-after" >"$FAKE/status"
             [[ ! -e "$FAKE/burn-fails" ]] ;;
-        info) [[ ! -e "$FAKE/info-fails" ]] && cat "$FAKE/images" ;;
+        info) [[ ! -e "$FAKE/info-fails" ]] ;;
         attach) printf '/dev/disk986          \\t                               \\t%s\\n' "$FAKE/iso-mount" ;;
         detach) ;;
         *) exit 99 ;;
@@ -135,7 +154,6 @@ class Burner:
         self.put("status", status())
         self.put("status-after", WRITTEN)
         self.put("log", "")
-        self.put("images", "framework       : 710.60.3\ndriver          : 710.60.3\n")
         for side in ("iso-mount", "disc-mount"):
             for name in ("BDMV/index.bdmv", "BDMV/STREAM/00000.m2ts"):
                 path = self.dir / side / name
@@ -146,7 +164,10 @@ class Burner:
         system = "/usr/bin:/bin:/usr/sbin:/sbin"
         for name in PLAIN:
             (self.bin / name).symlink_to(shutil.which(name, path=system))
-        self.tool("python3", f'exec "{sys.executable}" "$@"')
+        # clonefile を呼ぶ python3 -I -c だけ、失敗させられる
+        self.tool(
+            "python3", f'''[[ "$2" != -c || ! -e "$FAKE/no-clone" ]] || exit 1\nexec "{sys.executable}" "$@"'''
+        )
         for name, body in FAKES.items():
             self.tool(name, LOG + body)
 
@@ -173,12 +194,22 @@ class Burner:
             f"sys.exit({code})\n",
         )
 
+    def command(self, args, env=None):
+        return {
+            "args": ["/usr/bin/sandbox-exec", "-p", SANDBOX, "/bin/bash", str(BD_VIDEO), *map(str, args)],
+            "env": {**os.environ, "BD_TEST_BIN": str(self.bin), "BD_CHECK_ISO": str(self.dir / "check.py"),
+                    "FAKE": str(self.dir), **(env or {})},
+            "text": True,
+        }  # fmt: skip
+
     def run(self, *args, answer="", env=None):
-        return subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", SANDBOX, "/bin/bash", str(BD_VIDEO), *map(str, args)],
-            env={**os.environ, "BD_TEST_BIN": str(self.bin), "BD_CHECK_ISO": str(self.dir / "check.py"),
-                 "FAKE": str(self.dir), **(env or {})},
-            input=answer, capture_output=True, text=True, timeout=60,
+        return subprocess.run(**self.command(args, env), input=answer, capture_output=True, timeout=60)
+
+    def start(self, *args):
+        """動かしたまま返す。信号を送れるよう、別のプロセスグループにする。"""
+        return subprocess.Popen(
+            **self.command(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
         )  # fmt: skip
 
     def burn(self, *args, **kw):
@@ -186,6 +217,18 @@ class Burner:
 
     def calls(self, prefix=""):
         return [line for line in (self.dir / "log").read_text().splitlines() if line.startswith(prefix)]
+
+    def snapshot(self):
+        """検査に渡された ISO のパス。元の ISO ではなく、隣に作った複製のはず。"""
+        (line,) = self.calls("check ")
+        path = Path(line.removeprefix("check "))
+        assert path.parent.parent == self.iso.parent
+        assert re.fullmatch(r"\.bd-video\.\w{6}/disc\.iso", str(path.relative_to(self.iso.parent)))
+        return path
+
+    def cleaned(self):
+        """終わったあとに、複製もその置き場も残っていない。"""
+        return not [x for x in self.iso.parent.iterdir() if x.name not in {"fake", "bin", self.iso.name}]
 
     @property
     def ejected(self):
@@ -204,6 +247,7 @@ def refused(burner, result, *words):
         assert word in result.stderr
     assert not burner.calls("hdiutil burn")
     assert not burner.ejected
+    assert burner.cleaned()
 
 
 def burned_but_failed(burner, result, *words):
@@ -214,6 +258,7 @@ def burned_but_failed(burner, result, *words):
     assert len(burner.calls("hdiutil burn")) == 1
     assert not burner.ejected
     assert "完了" not in result.stderr
+    assert burner.cleaned()
 
 
 # ---------- 本物に届かないこと ----------
@@ -226,7 +271,7 @@ def test_real_tools_cannot_run(path):
     assert "Operation not permitted" in r.stderr
 
 
-@pytest.mark.parametrize("name", ["drutil", "hdiutil", "diskutil", "dd", "shasum", "python3", "cmp", "caffeinate"])
+@pytest.mark.parametrize("name", ["drutil", "hdiutil", "diskutil", "dd", "shasum", "python3", "cmp", "caffeinate", "chflags"])
 def test_missing_fake_stops_the_burn(burner, name):
     (burner.bin / name).unlink()
     refused(burner, burner.burn(), f"{name} が見つかりません")
@@ -424,11 +469,11 @@ def test_blank_bdr(burner):
     r = burner.burn()
     assert r.returncode == 0, r.stderr
     assert burner.calls("hdiutil") == [
-        f"hdiutil burn -noaddpmap -nosynthesize -forceclose -verifyburn -noeject -speed 4 {burner.iso}"
+        f"hdiutil burn -noaddpmap -nosynthesize -forceclose -verifyburn -noeject -speed 4 {burner.snapshot()}"
     ]
     assert burner.calls("caffeinate") == ["caffeinate -i " + burner.calls("hdiutil")[0]]
     log = burner.calls()
-    assert log[0] == f"check {burner.iso}"
+    assert log[0] == f"check {burner.snapshot()}"
     assert log[-1] == "drutil eject"
     assert "配る枚数を焼く前に、この 1 枚を家庭用のレコーダーで確かめる" in r.stderr
     assert "BD-RE" not in r.stderr
@@ -481,27 +526,38 @@ def test_bdre_with_y(burner):
     ],
     ids=["written", "none", "dvd-r", "bd-re", "small", "unknown"],
 )
-def test_disc_swapped_during_the_second_hash(burner, text, words):
+def test_disc_swapped_after_the_first_look(burner, text, words):
     burner.put("swap", text)
-    (burner.bin / "shasum").unlink()
-    burner.tool(
-        "shasum",
-        LOG + '[[ $(grep -c ^shasum "$FAKE/log") != 2 ]] || cat "$FAKE/swap" >"$FAKE/status"\n'
-        'exec /usr/bin/shasum "$@"',
-    )
     r = burner.burn(answer="y\n")
-    assert len(burner.calls("shasum")) == 2
+    assert len(burner.calls("drutil status")) == 2
     refused(burner, r, *words)
 
 
 def test_nothing_but_the_disc_check_runs_right_before_the_burn(burner):
-    (burner.bin / "shasum").unlink()
-    burner.tool("shasum", LOG + 'exec /usr/bin/shasum "$@"')
     assert burner.burn().returncode == 0
     log = [line.split()[0:2] for line in burner.calls()]
     at = log.index(["caffeinate", "-i"])
     assert log[at + 1] == ["hdiutil", "burn"]
-    assert log[at - 3 : at] == [["shasum", "-a"], ["drutil", "list"], ["drutil", "status"]]
+    assert log[at - 4 : at] == [["drutil", "list"], ["drutil", "status"]] * 2
+
+
+# ---------- drutil の失敗 ----------
+def test_blank_status_with_a_failure_is_not_blank(burner):
+    burner.put("status-fails", "")
+    refused(burner, burner.burn(), "読み取れません", status().rstrip("\n"))
+
+
+def test_status_failure_right_before_the_burn(burner):
+    burner.tool(
+        "drutil",
+        LOG + FAKES["drutil"] + '\nrc=$?; [[ "$1" != status || $(grep -c "^drutil status" "$FAKE/log") != 2 ]] || exit 1; exit $rc',
+    )
+    refused(burner, burner.burn(), "読み取れません")
+
+
+def test_failed_list_is_no_drive(burner):
+    burner.tool("drutil", LOG + FAKES["drutil"] + '\n[[ "$1" != list ]]')
+    refused(burner, burner.burn(), "ドライブが見つかりません")
 
 
 # ---------- hdiutil burn の失敗 ----------
@@ -566,33 +622,94 @@ def test_failed_burn_waits_until_the_state_is_known(failing):
     assert len(failing.calls("sleep")) == 1
 
 
-# ---------- ISO が途中で変わる ----------
-FLIP = "with open(sys.argv[1], 'r+b') as f:\n    f.seek(5000)\n    f.write(b'changed')"
+# ---------- 複製を使う ----------
+def test_original_changed_during_the_check(burner):
+    """検査が始まったあとで元の ISO が書き換わっても、検査した中身を焼く。"""
+    burner.check(then=f"open({str(burner.iso)!r}, 'r+b').write(b'changed')")
+    r = burner.burn()
+    assert r.returncode == 0, r.stderr
+    assert burner.iso.read_bytes() != burner.data
+    assert (burner.dir / "burned").read_bytes() == burner.data
 
 
-def test_iso_changed_during_the_check(burner):
-    burner.check(then=FLIP)
-    refused(burner, burner.burn(), "変わりました")
+def test_original_replaced_right_before_the_burn(burner):
+    """2 回目のドライブの確認の間に、同じ名前の ISO が別のものへ置き換わる。"""
+    new = burner.put("new", b"new" * 1000)
+    burner.tool("drutil", LOG + f'[[ "$1" != status ]] || mv -f "{new}" "{burner.iso}" 2>/dev/null\n' + FAKES["drutil"])
+    (burner.bin / "mv").symlink_to("/bin/mv")
+    r = burner.burn()
+    assert r.returncode == 0, r.stderr
+    assert burner.iso.read_bytes() == b"new" * 1000
+    assert (burner.dir / "burned").read_bytes() == burner.data
 
 
-def change_during_burn(burner):
-    """焼いている間に ISO が差し替わり、ディスクも差し替わった中身になる。"""
-    changed = b"x" + burner.data[1:]
-    new = burner.put("new", changed)
-    body = FAKES["hdiutil"].replace("burn)", f'burn)\ncat "{new}" >"{burner.iso}"; cat "{new}" >"$FAKE/disc"', 1)
-    burner.tool("hdiutil", LOG + body)
+def test_snapshot_is_read_only_and_removed(burner):
+    burner.check(then="sys.exit(os.stat(sys.argv[1]).st_mode & 0o777 != 0o400)")
+    r = burner.burn()
+    assert r.returncode == 0, r.stderr
+    assert (burner.dir / "burned-mode").read_text().startswith("-r--------")
+    assert burner.cleaned()
+    assert burner.iso.read_bytes() == burner.data
+    assert "複製しています" not in r.stderr  # clonefile は一瞬なので何も言わない
 
 
-def test_iso_changed_during_the_burn(burner):
-    change_during_burn(burner)
-    burned_but_failed(burner, burner.burn(), "一致しません")
+def test_locked_iso(burner):
+    subprocess.run(["/usr/bin/chflags", "uchg", str(burner.iso)], check=True)
+    try:
+        r = burner.burn()
+        assert r.returncode == 0, r.stderr
+        assert burner.cleaned()
+        assert os.stat(burner.iso).st_flags  # 元のロックは外さない
+    finally:
+        subprocess.run(["/usr/bin/chflags", "nouchg", str(burner.iso)], check=True)
 
 
-def test_iso_changed_during_the_burn_with_mounted_comparison(burner):
-    change_during_burn(burner)
-    burner.put("dd-errors", "Permission denied\n")
-    burner.put("dd-always", "")
-    burned_but_failed(burner, burner.burn(), "変わりました")
+def test_copy_when_cloning_is_impossible(burner):
+    burner.put("no-clone", "")
+    r = burner.burn()
+    assert r.returncode == 0, r.stderr
+    assert "複製しています" in r.stderr
+    assert (burner.dir / "burned").read_bytes() == burner.data
+    assert burner.cleaned()
+
+
+@pytest.mark.parametrize(
+    "line, word", [("//a/b c 9 8 1000 50% /Vol 5% x", "空きがありません"), ("?", "空き容量を調べられません")]
+)
+def test_copy_needs_free_space(burner, line, word):
+    burner.put("no-clone", "")
+    (burner.bin / "df").unlink()
+    burner.tool("df", f'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"; echo "{line}"')
+    refused(burner, burner.burn(), word)
+    assert not burner.calls("check")
+
+
+def test_snapshot_goes_elsewhere_when_the_folder_is_not_writable(burner, tmp_path_factory):
+    folder = tmp_path_factory.mktemp("ro")
+    burner.iso = burner.iso.rename(folder / "a.iso")
+    other = tmp_path_factory.mktemp("other")
+    folder.chmod(0o500)
+    try:
+        r = burner.burn(env={"TMPDIR": str(other)})
+    finally:
+        folder.chmod(0o700)
+    assert r.returncode == 0, r.stderr
+    assert (burner.dir / "burned").read_bytes() == burner.data
+    assert not list(other.iterdir())
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+def test_snapshot_is_removed_on_a_signal(burner, sig):
+    burner.check(then="import time; time.sleep(3)")
+    p = burner.start("burn", burner.iso)
+    while not burner.calls("check"):
+        time.sleep(0.05)
+    assert not burner.cleaned()
+    os.killpg(p.pid, sig)  # 端末の Ctrl-C と同じく、全部のプロセスに届く
+    p.communicate(timeout=20)
+    assert p.returncode != 0
+    assert burner.cleaned()
+    assert not burner.calls("hdiutil burn")
 
 
 # ---------- 焼いたあとの突き合わせ ----------
@@ -692,7 +809,7 @@ def test_mounted_comparison(unreadable):
     r = unreadable.burn()
     assert r.returncode == 0, r.stderr
     assert "マウント" in r.stderr
-    assert unreadable.calls("hdiutil attach") == [f"hdiutil attach -readonly -nobrowse {unreadable.iso}"]
+    assert unreadable.calls("hdiutil attach") == [f"hdiutil attach -readonly -nobrowse {unreadable.snapshot()}"]
     assert unreadable.calls("hdiutil detach") == ["hdiutil detach -quiet /dev/disk986"]
     assert unreadable.ejected
 
@@ -723,26 +840,34 @@ def test_iso_without_files_is_not_a_match(unreadable):
     burned_but_failed(unreadable, unreadable.burn())
 
 
-def test_iso_mounted_by_the_owner_stays_mounted(unreadable):
-    unreadable.put("images", "image-path      : /x.iso\n/dev/disk986\t\t/Volumes/X\n")
+@pytest.mark.parametrize("side, word", [("iso-mount", "ISO のファイルの一覧"), ("disc-mount", "ディスクのファイルの一覧")])
+def test_partial_listing_is_not_a_match(unreadable, side, word):
+    """一覧が途中で切れても、読めた分だけで一致とみなさない。"""
+    locked = [unreadable.dir / s / "BDMV/STREAM" for s in ({side} | ({"disc-mount"} if side == "iso-mount" else set()))]
+    if side == "iso-mount":
+        shutil.rmtree(locked.pop(locked.index(unreadable.dir / "disc-mount/BDMV/STREAM")))
+    for folder in locked:
+        folder.chmod(0)
+    try:
+        r = unreadable.burn()
+    finally:
+        for folder in locked:
+            folder.chmod(0o755)
+    burned_but_failed(unreadable, r, word, "突き合わせは未実施")
+    assert unreadable.calls("hdiutil detach")
+
+
+def test_unreadable_file_on_the_disc_is_not_a_mismatch(unreadable):
+    (unreadable.dir / "disc-mount/BDMV/index.bdmv").chmod(0)
+    burned_but_failed(unreadable, unreadable.burn(), "index.bdmv を読めません", "突き合わせは未実施")
+
+
+def test_detach_is_forced_when_busy(unreadable):
+    body = FAKES["hdiutil"].replace("detach) ;;", 'detach) [[ "$*" == *-force* ]] ;;')
+    unreadable.tool("hdiutil", LOG + body)
     r = unreadable.burn()
     assert r.returncode == 0, r.stderr
-    assert not unreadable.calls("hdiutil detach")
-    assert "マウントしたまま" in r.stderr
-
-
-def test_other_images_do_not_matter(unreadable):
-    unreadable.put("images", "/dev/disk98\t\t/Volumes/X\n/dev/disk9861\t\t/Volumes/Y\n")
-    assert unreadable.burn().returncode == 0
-    assert unreadable.calls("hdiutil detach") == ["hdiutil detach -quiet /dev/disk986"]
-
-
-def test_iso_stays_mounted_when_the_owner_is_unknown(unreadable):
-    unreadable.put("info-fails", "")
-    r = unreadable.burn()
-    assert r.returncode == 0, r.stderr
-    assert not unreadable.calls("hdiutil detach")
-    assert "マウントしたまま" in r.stderr
+    assert unreadable.calls("hdiutil detach")[-1] == "hdiutil detach -quiet -force /dev/disk986"
 
 
 def test_disc_is_never_mounted(unreadable):
@@ -754,7 +879,7 @@ def test_disc_is_never_mounted(unreadable):
 @pytest.mark.parametrize("hdiutil_fails", [False, True])
 @pytest.mark.parametrize("result", ["match", "differ", "undone"])
 def test_status_after_the_burn_is_shown_once(burner, hdiutil_fails, result):
-    """書き込み済みのディスクの表示は実機で未確認なので、どう終わっても、そのまま見せる。"""
+    """どう終わっても、drutil の表示をそのまま、1 回だけ見せる。"""
     if hdiutil_fails:
         burner.put("burn-fails", "")
     if result == "differ":
