@@ -12,6 +12,11 @@ DIR="$HOME/.local/libexec/bd-video"
 
 step "tsMuxeR $VERSION を導入中"
 mkdir -p "$DIR"
+# 置き先がフォルダだと、下の mv は中へ移して成功してしまう。リンクも、誰かが意図して置いたものなので替えない。
+if [ -L "$DIR/tsMuxeR" ] || { [ -e "$DIR/tsMuxeR" ] && [ ! -f "$DIR/tsMuxeR" ]; }; then
+	echo "$DIR/tsMuxeR が普通のファイルではないため、導入を中止します。どけてから chezmoi apply をやり直してください" >&2
+	exit 1
+fi
 # 差し替えを mv 1 回で済ませるため、置き先と同じフォルダで展開する。
 tmp="$(mktemp -d "$DIR/.tsmuxer.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT

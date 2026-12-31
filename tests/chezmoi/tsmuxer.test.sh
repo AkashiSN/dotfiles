@@ -73,3 +73,26 @@ o="$(run53 "$t/after53-ok.sh")" || fail "after_53: 導入で失敗" "$o"
 assert_eq "new" "$(cat "$dir/tsMuxeR")" "after_53: 既にある tsMuxeR を差し替える"
 [ -x "$dir/tsMuxeR" ] || fail "after_53: 実行権限が無い"
 assert_eq "tsMuxeR" "$(ls -A "$dir")" "after_53: 一時ファイルを残さない"
+
+# 置き先が普通のファイルでなければ、触らずに断る（フォルダへの mv は、中へ移して成功してしまう）
+for kind in folder link folder-link dangling; do
+	rm -rf "$dir/tsMuxeR" "$t/elsewhere"
+	mkdir "$t/elsewhere"
+	printf 'old\n' >"$t/elsewhere/file"
+	case $kind in
+	folder) mkdir "$dir/tsMuxeR" ;;
+	link) ln -s "$t/elsewhere/file" "$dir/tsMuxeR" ;;
+	folder-link) ln -s "$t/elsewhere" "$dir/tsMuxeR" ;;
+	dangling) ln -s "$t/elsewhere/nothing" "$dir/tsMuxeR" ;;
+	esac
+	before="$(ls -ld "$dir/tsMuxeR")"
+	rc=0
+	o="$(run53 "$t/after53-ok.sh")" || rc=$?
+	[ "$rc" -ne 0 ] || fail "after_53: 置き先が $kind なのに成功した" "$o"
+	assert_contains "$o" "普通のファイルではない" "after_53: 置き先が $kind なら理由を出す"
+	assert_eq "" "$(printf '%s\n' "$o" | grep '入れました' || true)" "after_53: $kind で成功と言わない"
+	assert_eq "$before" "$(ls -ld "$dir/tsMuxeR")" "after_53: $kind を変えない"
+	assert_eq "file" "$(ls -A "$t/elsewhere")" "after_53: $kind の先に何も置かない"
+	assert_eq "old" "$(cat "$t/elsewhere/file")" "after_53: $kind の先を変えない"
+	assert_eq "tsMuxeR" "$(ls -A "$dir")" "after_53: $kind で一時ファイルを残さない"
+done
