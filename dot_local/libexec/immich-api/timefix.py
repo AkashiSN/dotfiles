@@ -57,7 +57,7 @@ class PutResult:
 
 
 def _put_batches(c, ids, extra):
-    """500 件ずつ資産を更新し、PutResult を返す。
+    """500 件ずつ PATCH /assets し、PutResult を返す。
 
     断られた・応答が無い組があっても残りは送る。401 を受けたら、残りは送らずに止める。
     """
@@ -68,7 +68,7 @@ def _put_batches(c, ids, extra):
             result.unsent.extend(chunk)
             continue
         try:
-            c.update_assets(dict(extra, ids=chunk))
+            c.request("PATCH", "/assets", dict(extra, ids=chunk))
         except client.AuthError as e:
             result.auth = True
             result.failed.append((chunk, "HTTP 401: %s" % e))

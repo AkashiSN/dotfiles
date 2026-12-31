@@ -184,7 +184,7 @@ def apply_fix(c, data, ids, progress=_stderr_progress):
             now = _instant(((got or {}).get("exifInfo") or {}).get("dateTimeOriginal"))
             taken = timeutil.parse_aware(row["taken"])
             if now is not None and now == taken:
-                c.update_asset(i, {"dateTimeOriginal": timeutil.iso_jst(taken - datetime.timedelta(minutes=SHIFT_MINUTES))})
+                c.request("PATCH", "/assets/%s" % i, {"dateTimeOriginal": timeutil.iso_jst(taken - datetime.timedelta(minutes=SHIFT_MINUTES))})
                 result.written.append(i)
                 data.setdefault("written", []).append(i)
             elif now is not None and now == timeutil.parse_aware(row["fixed"]):

@@ -156,7 +156,7 @@ immich-api takeout fix --apply
 
 ### 書き込みの途中で失敗したとき
 
-`set-time` / `shift-time` / `dupes resolve --date-from` の `--apply` は 500 件ずつ書く（`PUT /assets`、サーバが v4 以降なら `PATCH /assets`）。
+`set-time` / `shift-time` / `dupes resolve --date-from` の `--apply` は 500 件ずつ `PATCH /assets` する。
 一部の組が失敗しても残りは送り、最後に「書きました: N 件（失敗 M 件）」を出す。失敗があれば、
 書けなかった資産の id を状態ディレクトリの `<コマンド>-failed-<時刻>.txt`（`0600`）に保存してパスを出す
 （保存できなければ id を標準エラーへ並べる）。ファイルは `#` で始まる行が見出しで、その下に id が 1 行ずつ並ぶ。
@@ -333,7 +333,7 @@ URL は `http://127.0.0.1:8766/<秘密>/` で、秘密は実行ごとに作り�
    - 日時: 今の撮影日時（`fileCreatedAt`）と `.json` の日時の差が `--min-diff`（24 時間）以上のものだけ。
      Takeout の時刻はタイムゾーンを持たず、数時間の差は時差と区別できないため。書く値は UTC の時刻を日本時間
      （`+09:00`）にしたもの。海外で撮った写真は時差の分ずれるが、少ないので日本時間に固定した。
-   - 位置: Immich に位置が無い資産にだけ `PUT /assets/{id}`（v4 以降は `PATCH`）で入れる。既にあるものは上書きしない
+   - 位置: Immich に位置が無い資産にだけ `PATCH /assets/{id}` で入れる。既にあるものは上書きしない
      （元の EXIF の GPS の方が確かで、手で直したものを壊さないため）。
    - 日時はスタックの仲間も一緒に直す。`dupes` は索引があれば Takeout 由来に印を付ける。
 
@@ -384,7 +384,7 @@ Live Photo。主張が曖昧なものは組まず、組めなかった数と例�
 
 ### ログインの仕組み（親子セッション）
 
-サーバは Immich v3.4.2。パスワードログインは無効で、OAuth（IdP は Cloudflare Access の SaaS アプリ OIDC）だけ。
+サーバは Immich v4.0.1。パスワードログインは無効で、OAuth（IdP は Cloudflare Access の SaaS アプリ OIDC）だけ。
 Immich の API は Cloudflare Access の門の外にあり、CLI から直接届く。
 
 1. `login` が `127.0.0.1:<port>` で待ち受け、ブラウザで認可 URL を開く（待つのは 3 分。戻りの `state` が cookie の
@@ -411,12 +411,11 @@ Cloudflare は既定の `Python-urllib` の User-Agent を 403（error 1010）�
 `stack-raw` / `dupes` / `set-time` / `shift-time` / `takeout` だけ専用にし、残りは素の API に任せる。
 操作ごとのツールにする MCP サーバは、常駐と登録が要るので見合わなかった（必要なら後から包める）。
 
-### 資産の更新は版で PUT と PATCH を使い分ける
+### 資産の更新は PATCH（Immich v4 以降だけ）
 
 Immich v4 は `PUT /assets` と `PUT /assets/{id}` を削除し、`PATCH` に置き換えた（v3.4.2 と v4.0.1 の OpenAPI の比較で確認。
-v4 の移行ガイドには載っていない）。v3.4.2 には `PATCH` が無いので、両方で使える書き方は無い。書く前に
-`GET /server/version` を 1 回だけ読み、メジャー版が 4 以上なら `PATCH`、それより前なら `PUT` を送る。版が読めなければ
-書かずに止める。専用サブコマンドだけの扱いで、素の API 呼び出しは渡したメソッドをそのまま送る。
+v4 の移行ガイドには載っていない）。v3.4.2 には `PATCH` が無いので、撮影日時・位置を書くサブコマンドは v4 以降のサーバでだけ動く。
+持ち主のサーバは v4 に上げ済みなので、版による使い分けは持たない。
 
 実機の v4.0.1 では、`set-time --apply` で 1 件に今と同じ日時を書き、`updatedAt` 以外が変わらないことを確かめた
 （2026-12-31。1 件ずつ書く `takeout fix` と `fix-offset apply` の `PATCH /assets/{id}` は、v4 の実機ではまだ試していない）。

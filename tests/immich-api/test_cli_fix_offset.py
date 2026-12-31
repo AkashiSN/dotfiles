@@ -103,7 +103,7 @@ class FixOffsetApplyTest(CliTestBase):
     def routes(self, srv):
         for i in "abu":
             srv.routes[("GET", "/api/assets/%s" % i)] = (200, {"id": i, "exifInfo": {"dateTimeOriginal": "2010-06-05T11:43:06.000Z"}})
-            srv.routes[("PUT", "/api/assets/%s" % i)] = (200, {})
+            srv.routes[("PATCH", "/api/assets/%s" % i)] = (200, {})
 
     def test_cli_apply_dry_run(self):
         self.save_data()
@@ -120,7 +120,7 @@ class FixOffsetApplyTest(CliTestBase):
         with FakeImmich() as srv:
             self.routes(srv)
             code, out, _ = self.run_cli(["fix-offset", "apply", "--limit", "1", "--apply"], srv.url)
-            puts = [r.path for r in srv.requests if r.method == "PUT"]
+            puts = [r.path for r in srv.requests if r.method == "PATCH"]
         self.assertEqual((code, puts), (0, ["/api/assets/a"]))
         self.assertIn("書きました: 1 件 / 既に直っていた: 0 件 / scan の後に変わったので飛ばした: 0 件 / 失敗: 0 件", out)
         self.assertIn("stack-raw", out)
@@ -130,7 +130,7 @@ class FixOffsetApplyTest(CliTestBase):
         self.save_data()
         with FakeImmich() as srv:
             self.routes(srv)
-            srv.routes[("PUT", "/api/assets/a")] = (500, {"message": "boom"})
+            srv.routes[("PATCH", "/api/assets/a")] = (500, {"message": "boom"})
             code, out, err = self.run_cli(["fix-offset", "apply", "--apply"], srv.url)
         self.assertEqual(code, 1)
         self.assertIn("失敗: 1 件", out)

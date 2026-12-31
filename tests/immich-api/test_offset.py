@@ -202,15 +202,15 @@ class ApplyFixTest(unittest.TestCase):
         return offset.apply_fix(c, data, ids, progress=lambda *a: None)
 
     def puts(self, srv):
-        return [r for r in srv.requests if r.method == "PUT"]
+        return [r for r in srv.requests if r.method == "PATCH"]
 
     def test_apply_writes_minus_nine_hours(self):
         data = apply_data("a")
         with FakeImmich() as srv:
             srv.routes.update(get_route({"a": "2010-06-05T11:43:06.000Z"}))
-            srv.routes[("PUT", "/api/assets/a")] = (200, {})
+            srv.routes[("PATCH", "/api/assets/a")] = (200, {})
             r = self.apply(srv, data, ["a"])
-            self.assertEqual(srv.body_of("PUT", "/api/assets/a"), {"dateTimeOriginal": "2010-06-05T11:43:06.000+09:00"})
+            self.assertEqual(srv.body_of("PATCH", "/api/assets/a"), {"dateTimeOriginal": "2010-06-05T11:43:06.000+09:00"})
         self.assertEqual((r.written, r.already, r.changed, r.failed, r.auth), (["a"], [], [], [], False))
         self.assertEqual(data["written"], ["a"])
 
@@ -219,10 +219,10 @@ class ApplyFixTest(unittest.TestCase):
         with FakeImmich() as srv:
             srv.routes[("GET", "/api/assets/a")] = (200, {"id": "a", "stack": {"id": "s", "assetCount": 2},
                                                          "exifInfo": {"dateTimeOriginal": "2010-06-05T20:43:06.000+09:00"}})
-            srv.routes[("PUT", "/api/assets/a")] = (200, {})
+            srv.routes[("PATCH", "/api/assets/a")] = (200, {})
             self.apply(srv, data, ["a"])
             paths = [r.path for r in srv.requests]
-        self.assertEqual(paths, ["/api/assets/a", "/api/server/version", "/api/assets/a"])
+        self.assertEqual(paths, ["/api/assets/a", "/api/assets/a"])
         self.assertTrue(all("stacks" not in p for p in paths))
         self.assertEqual(self.puts(srv)[0].body, {"dateTimeOriginal": FIXED_PUT})
 
@@ -230,7 +230,7 @@ class ApplyFixTest(unittest.TestCase):
         data = apply_data("a")
         with FakeImmich() as srv:
             srv.routes.update(get_route({"a": "2010-06-05T20:43:06.000+09:00"}))  # taken と同じ瞬間（別表記）
-            srv.routes[("PUT", "/api/assets/a")] = (200, {})
+            srv.routes[("PATCH", "/api/assets/a")] = (200, {})
             r = self.apply(srv, data, ["a"])
         self.assertEqual(r.written, ["a"])
 
@@ -256,8 +256,8 @@ class ApplyFixTest(unittest.TestCase):
         data = apply_data("a", "b")
         with FakeImmich() as srv:
             srv.routes.update(get_route({"a": "2010-06-05T11:43:06.000Z", "b": "2010-06-05T11:43:06.000Z"}))
-            srv.routes[("PUT", "/api/assets/a")] = (500, {"message": "boom"})
-            srv.routes[("PUT", "/api/assets/b")] = (200, {})
+            srv.routes[("PATCH", "/api/assets/a")] = (500, {"message": "boom"})
+            srv.routes[("PATCH", "/api/assets/b")] = (200, {})
             r = self.apply(srv, data, ["a", "b"])
         self.assertEqual([i for i, _ in r.failed], ["a"])
         self.assertIn("500", r.failed[0][1])
@@ -268,7 +268,7 @@ class ApplyFixTest(unittest.TestCase):
         with FakeImmich() as srv:
             srv.routes.update(get_route({"a": "2010-06-05T11:43:06.000Z", "c": "2010-06-05T11:43:06.000Z"}))
             srv.routes[("GET", "/api/assets/b")] = (401, {"message": "unauthorized"})
-            srv.routes[("PUT", "/api/assets/a")] = (200, {})
+            srv.routes[("PATCH", "/api/assets/a")] = (200, {})
             r = self.apply(srv, data, ["a", "b", "c"])
             self.assertFalse(any(q.path == "/api/assets/c" for q in srv.requests))
         self.assertTrue(r.auth)
