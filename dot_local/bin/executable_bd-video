@@ -1,0 +1,363 @@
+#!/bin/bash
+# bd-video — 動画ファイルから家庭用の BD レコーダー / プレーヤーで再生できる BD ビデオ（BDMV）の ISO を作る
+#
+# 使い方:
+#   bd-video make <動画...> [-o <出力.iso>] [--label <ボリューム名>] [--keep]
+#
+#   make   動画を 1 本の H.264（1920x1080）と AC-3 につなぎ、tsMuxeR で BDMV の ISO にする。
+#          動画は渡した順に並び、それぞれの先頭がチャプターになる（リモコンの「次へ / 前へ」で飛べる）。
+#          メニューは作らない。ディスクを入れると本編が始まり、最後まで続けて再生して止まる。
+#          出力の既定は <1 本目と同じ場所>/<1 本目の名前>_BD.iso。
+#          --keep を付けると途中のファイル（v.264 / a.ac3 / bd.meta）を <出力名>.work/ に残す。
+#          最後に検査を通す。落ちた ISO は <出力名>.failed.iso になり、前からある <出力名>.iso は変わらない。
+#
+# 映像:
+#   - H.264 High@4.1、CRF 16、最大 30Mbps。縦横比が合わない分は黒帯を入れる。
+#   - ディスク上の形式は 3 つ。動画どうしで違うときは止まる。
+#       24p  23.976p のまま。24p ちょうどは 0.1% 遅くする
+#       30p  29.97p を 59.94i の形で格納する（2 つのフィールドは同じ時刻なので画質は落ちない）。
+#            30p ちょうどは 0.1% 遅くする
+#       60i  59.94p / 60p を 59.94i に変換する。変換したことを表示する
+#   - 25p / 50p / 可変フレームレート / インターレース / HDR / BT.709 以外の色は、理由を示して止まる。
+#     黙って画質やフレームレートを落とさない。
+# 音声: AC-3 448kbps ステレオ 48kHz。動画ごとに映像と同じ長さに揃える（短ければ無音を足し、長ければ切る）。
+#   音声の無い動画には無音を入れる。
+#
+# 前提: macOS の Apple Silicon（tsMuxeR の Mac 版が arm64 のみ）、
+#       ffmpeg / ffprobe / python3 / tsMuxeR（chezmoi で導入）
+#
+# テスト用の環境変数: TSMUXER（tsMuxeR の場所）、BD_CHECK_ISO（検査の場所）、BD_MAX_BYTES（ISO の上限）、
+#   BD_X264_PRESET（x264 の preset）
+
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:$PATH"
+
+CHECK_ISO="${BD_CHECK_ISO:-$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/../libexec/bd-video/check-iso.py}"
+TSMUXER="${TSMUXER:-$HOME/.local/libexec/bd-video/tsMuxeR}"
+# 1 層 BD-R の容量
+MAX_BYTES="${BD_MAX_BYTES:-25025314816}"
+
+usage() {
+	sed -n '4,5p' "$0" | sed 's/^# \{0,1\}//'
+	exit 1
+}
+
+die() {
+	echo "bd-video: $*" >&2
+	exit 1
+}
+
+need() {
+	local c
+	for c in "$@"; do
+		command -v "$c" >/dev/null 2>&1 || die "$c が見つかりません"
+	done
+}
+
+# ---------- make ----------
+WORK=""
+
+# 作業フォルダのうち、make が作るファイルだけを消す（同じ名前のフォルダに別の物があっても残す）
+clean_work() {
+	[[ -n "$WORK" && -d "$WORK" ]] || return 0
+	rm -f "${WORK:?}"/{v.264,a.ac3,bd.meta,bd.iso,tsmuxer.log}
+	rmdir "$WORK" 2>/dev/null || true
+}
+
+# 動画を 1 本調べて、P_* に入れる。受け付けないものは理由を出して 1 を返す
+probe() {
+	local src="$1" info
+	reject() {
+		echo "bd-video: $src: $*" >&2
+		return 1
+	}
+	# file: を付けて、: や % を含む名前を URL と取り違えさせない。V:0 はカバー画像を除いた最初の映像
+	if ! info=$(ffprobe -v error -select_streams V:0 -show_entries \
+		"stream=width,height,r_frame_rate,avg_frame_rate,field_order,color_space,color_transfer,color_primaries:format=start_time" \
+		-of default=nw=1 "file:$src"); then
+		reject "動画として読めません"
+		return 1
+	fi
+	field() { awk -F= -v k="$1" '$1 == k { print $2; exit }' <<<"$info"; }
+
+	P_RATE=$(field r_frame_rate)
+	[[ -n "$P_RATE" ]] || {
+		reject "映像がありません"
+		return 1
+	}
+	P_SIZE="$(field width)x$(field height)"
+
+	# 全パケットの表示時刻と長さから、フレーム数・映像の始まり・時刻の刻みの揺れを求める。
+	# D の付いたパケットは編集で切り落とされた部分で、再生されない
+	local packets jitter first
+	if ! packets=$(ffprobe -v error -select_streams V:0 -show_entries packet=pts,pts_time,duration,flags \
+		-of csv=p=0 "file:$src" | awk -F, '$4 !~ /D/' | sort -t, -k1,1n); then
+		reject "映像を最後まで読めません"
+		return 1
+	fi
+	read -r P_FRAMES first jitter < <(awk -F, '
+		function widen(k, v) {
+			if (!(k in lo) || v < lo[k]) lo[k] = v
+			if (!(k in hi) || v > hi[k]) hi[k] = v
+		}
+		NF >= 3 {
+			n++
+			if ($3 != "N/A") widen("duration", $3 + 0)
+			if ($1 == "N/A") next
+			if (seen) widen("step", $1 - prev); else first = $2
+			prev = $1; seen = 1
+		}
+		END {
+			for (k in lo) if (hi[k] - lo[k] > jitter) jitter = hi[k] - lo[k]
+			print n + 0, (seen ? first : 0), jitter + 0
+		}' <<<"$packets")
+	((P_FRAMES > 0)) || {
+		reject "映像のフレームがありません"
+		return 1
+	}
+	# ffmpeg は全ストリームの一番早い時刻を 0 とみなすので、映像の始まりもそこから測る
+	P_START=$(awk -v v="$first" -v f="$(field start_time)" 'BEGIN { d = v - f; printf "%.6f", (d > 0 ? d : 0) }')
+
+	# 可変フレームレート: 刻みの揺れが時刻の 1 目盛りを超えるか、平均が 0.1% より大きく外れる
+	local avg rn rd an ad
+	avg=$(field avg_frame_rate)
+	rn=${P_RATE%/*} rd=${P_RATE#*/} an=${avg%/*} ad=${avg#*/}
+	if ((jitter > 1 || ad == 0 || (an * rd - rn * ad) * 1000 > rn * ad || (rn * ad - an * rd) * 1000 > rn * ad)); then
+		reject "可変フレームレートの動画は使えません（公称 ${P_RATE}、平均 ${avg}）。固定のフレームレートで書き出し直してください"
+		return 1
+	fi
+
+	P_SLOW=0
+	case "$P_RATE" in
+	24000/1001) P_FORMAT=24p ;;
+	24/1) P_FORMAT=24p P_SLOW=1 ;;
+	30000/1001) P_FORMAT=30p ;;
+	30/1) P_FORMAT=30p P_SLOW=1 ;;
+	60000/1001) P_FORMAT=60i ;;
+	60/1) P_FORMAT=60i P_SLOW=1 ;;
+	*)
+		reject "フレームレート $P_RATE は使えません（使えるのは 23.976 / 24 / 29.97 / 30 / 59.94 / 60fps）"
+		return 1
+		;;
+	esac
+
+	local scan space transfer primaries
+	scan=$(field field_order)
+	case "$scan" in
+	progressive | unknown | "") ;;
+	*)
+		reject "インターレースの動画は使えません（field_order=${scan}）。プログレッシブで書き出し直してください"
+		return 1
+		;;
+	esac
+
+	space=$(field color_space) transfer=$(field color_transfer) primaries=$(field color_primaries)
+	case "$transfer" in
+	smpte2084 | arib-std-b67)
+		reject "HDR の動画は使えません（color_transfer=${transfer}）。SDR の BT.709 で書き出し直してください"
+		return 1
+		;;
+	esac
+	case "$primaries" in
+	bt709 | unknown | "") ;;
+	*)
+		reject "BT.709 以外の色の動画は使えません（color_primaries=${primaries}）"
+		return 1
+		;;
+	esac
+	case "$space" in
+	bt709 | gbr | unknown | "") ;;
+	*)
+		reject "BT.709 以外の色の動画は使えません（color_space=${space}）"
+		return 1
+		;;
+	esac
+
+	P_AUDIO=$(ffprobe -v error -select_streams a:0 -show_entries stream=index -of csv=p=0 "file:$src")
+}
+
+cmd_make() {
+	local srcs=() out="" label="" keep=0
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		-o)
+			out="${2:?}"
+			shift 2
+			;;
+		--label)
+			label="${2:?}"
+			shift 2
+			;;
+		--keep)
+			keep=1
+			shift
+			;;
+		-*) usage ;;
+		*)
+			srcs+=("$1")
+			shift
+			;;
+		esac
+	done
+	local n=${#srcs[@]} src
+	((n > 0)) || usage
+	for src in "${srcs[@]}"; do
+		[[ -f "$src" ]] || die "$src がありません"
+	done
+	need ffmpeg ffprobe python3
+	[[ -x "$TSMUXER" ]] || die "tsMuxeR がありません（${TSMUXER}）。chezmoi apply で入ります"
+	[[ -f "$CHECK_ISO" ]] || die "検査のプログラムがありません（${CHECK_ISO}）。chezmoi apply で入ります"
+
+	local base
+	base=$(basename "${srcs[0]%.*}")
+	[[ -n "$out" ]] || out="$(cd "$(dirname "${srcs[0]}")" && pwd)/${base}_BD.iso"
+	[[ "$out" == *.iso ]] || die "出力の名前は .iso で終わらせてください（${out}）"
+	[[ -d "$(dirname "$out")" ]] || die "出力先のフォルダがありません（$(dirname "$out")）"
+	[[ ! -d "$out" ]] || die "$out はフォルダです"
+	# ボリューム名は英大文字・数字・_ で 32 文字まで
+	if [[ -z "$label" ]]; then
+		label=$(printf '%s' "$base" | LC_ALL=C tr -c 'A-Za-z0-9_' '_' | tr '[:lower:]' '[:upper:]' | cut -c1-32)
+		[[ "$label" =~ [A-Z0-9] ]] || label="BD_VIDEO"
+	elif [[ -n "$(printf '%s' "$label" | LC_ALL=C tr -d 'A-Z0-9_')" || ${#label} -gt 32 ]]; then
+		die "--label は英大文字・数字・_ で 32 文字までにしてください（${label}）"
+	fi
+
+	# 動画を全部調べてから、受け付けられないものがあれば止まる
+	local P_RATE P_SIZE P_FORMAT P_SLOW P_FRAMES P_START P_AUDIO
+	local rates=() sizes=() formats=() slows=() counts=() starts=() audios=() bad=0 mixed=0 i
+	for src in "${srcs[@]}"; do
+		probe "$src" || {
+			bad=1
+			continue
+		}
+		rates+=("$P_RATE") sizes+=("$P_SIZE") formats+=("$P_FORMAT") slows+=("$P_SLOW")
+		counts+=("$P_FRAMES") starts+=("$P_START") audios+=("$P_AUDIO")
+		[[ "$P_FORMAT" == "${formats[0]}" ]] || mixed=1
+	done
+	((bad == 0)) || die "使えない動画があるので止めます"
+	if ((mixed)); then
+		for ((i = 0; i < n; i++)); do
+			echo "  ${srcs[i]}: ${rates[i]}fps → ${formats[i]}" >&2
+		done
+		die "ディスク上の形式が動画どうしで違います。DaVinci Resolve で同じフレームレートに揃えて書き出してください"
+	fi
+
+	# 形式ごとの違い。1 フレームは 1001/fps 秒
+	local format="${formats[0]}" fps meta_fps x264 flags=()
+	x264="bluray-compat=1:vbv-maxrate=30000:vbv-bufsize=30000:open-gop=1:slices=4:nal-hrd=vbr:aud=1:force-cfr=1:bframes=3:ref=4:min-keyint=1"
+	case "$format" in
+	24p)
+		fps=24000 meta_fps=23.976
+		x264+=":keyint=24"
+		;;
+	30p)
+		fps=30000 meta_fps=29.97
+		x264+=":keyint=30:fake-interlaced=1:pic-struct=1"
+		;;
+	60i)
+		fps=30000 meta_fps=29.97
+		x264+=":keyint=30:tff=1:pic-struct=1"
+		flags=(-flags +ilme+ildct)
+		;;
+	esac
+
+	# 動画ごとに映像と音声の長さを揃えてから、つないで 1 回だけ圧縮する。
+	# 映像は時刻をフレーム番号から付け直す。ちょうど 24 / 30 / 60fps の動画は、これで 0.1% 遅くなる。
+	# 音声の長さは、つないだ全体の境目を 48kHz のサンプルに丸めた差にして、端数を溜めない
+	local inputs=() graph="" vjoin="" ajoin="" chapters="" keys=""
+	local total=0 samples=0 end frames ms v a
+	for ((i = 0; i < n; i++)); do
+		inputs+=(-i "file:${srcs[i]}")
+		frames=${counts[i]}
+
+		ms=$(((total * 1001 * 1000 * 2 + fps) / (2 * fps)))
+		chapters+="${chapters:+;}$(printf '%02d:%02d:%02d.%03d' \
+			$((ms / 3600000)) $((ms / 60000 % 60)) $((ms / 1000 % 60)) $((ms % 1000)))"
+		keys+="${keys:++}eq(n,$total)"
+
+		v="scale=w='2*round(min(1920,1080*dar)/2)':h='2*round(min(1080,1920/dar)/2)'"
+		v+=":flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv"
+		v+=",setsar=1,format=yuv420p,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
+		if [[ "$format" == 60i ]]; then
+			echo "${srcs[i]}: ${rates[i]}fps を 59.94i に変換します" >&2
+			# 2 フレームで 1 枚になる。奇数のときは最後のフレームを 1 つ足し、次の動画と混ぜない
+			((frames % 2 == 0)) || v+=",tpad=stop=1:stop_mode=clone"
+			frames=$(((frames + 1) / 2))
+			v+=",interlace=scan=tff:lowpass=complex"
+		fi
+		v+=",settb=1001/$fps,setpts=N"
+		v+=",setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+		graph+="[$i:V:0]${v}[v$i];"
+		vjoin+="[v$i]"
+
+		total=$((total + frames))
+		end=$(((total * 1001 * 48000 * 2 + fps) / (2 * fps)))
+		if [[ -n "${audios[i]}" ]]; then
+			a="[$i:a:0]atrim=start=${starts[i]},asetpts=PTS-${starts[i]}/TB"
+			a+=",aresample=48000:async=1:first_pts=0"
+			((slows[i] == 0)) || a+=",atempo=1000/1001"
+		else
+			a="anullsrc=r=48000:cl=stereo"
+		fi
+		a+=",aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+		graph+="${a},apad,atrim=end_sample=$((end - samples)),asetpts=N/SR/TB[a$i];"
+		ajoin+="[a$i]"
+		samples=$end
+
+		echo "変換: ${srcs[i]}（${sizes[i]} ${rates[i]}fps）→ 1920x1080 ${format}、${frames} フレーム" >&2
+	done
+	graph+="${vjoin}concat=n=$n:v=1:a=0[v];${ajoin}concat=n=$n:v=0:a=1[a]"
+
+	WORK="${out%.iso}.work"
+	clean_work
+	mkdir -p "$WORK"
+	((keep)) || trap clean_work EXIT
+
+	ffmpeg -nostdin -hide_banner -nostats -loglevel error -y "${inputs[@]}" -filter_complex "$graph" \
+		-map '[v]' -c:v libx264 -preset "${BD_X264_PRESET:-slow}" -crf 16 -profile:v high -level 4.1 \
+		-r "$fps/1001" -forced-idr 1 -force_key_frames "expr:$keys" -x264-params "$x264" ${flags[@]+"${flags[@]}"} \
+		-color_primaries bt709 -color_trc bt709 -colorspace bt709 -f h264 "$WORK/v.264" \
+		-map '[a]' -c:a ac3 -b:a 448k -ar 48000 -ac 2 -f ac3 "$WORK/a.ac3" ||
+		die "変換に失敗しました"
+
+	# チャプターはフレーム数から決めているので、コマの過不足があれば位置がずれる
+	local encoded
+	encoded=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets \
+		-of csv=p=0 "$WORK/v.264")
+	[[ "$encoded" == "$total" ]] ||
+		die "変換後のフレーム数が合いません（予定 ${total}、実際 ${encoded}）。壊れた動画が混ざっていないか確かめてください"
+
+	cat >"$WORK/bd.meta" <<META
+MUXOPT --blu-ray --custom-chapters=$chapters --label=$label
+V_MPEG4/ISO/AVC, "v.264", fps=$meta_fps
+A_AC3, "a.ac3"
+META
+	(cd "$WORK" && "$TSMUXER" bd.meta bd.iso >tsmuxer.log 2>&1) && [[ -s "$WORK/bd.iso" ]] || {
+		tail -n 20 "$WORK/tsmuxer.log" >&2
+		die "tsMuxeR で ISO を作れませんでした"
+	}
+
+	local bytes
+	bytes=$(wc -c <"$WORK/bd.iso" | tr -d ' ')
+	((bytes <= MAX_BYTES)) ||
+		die "1 層の BD-R に収まりません（ISO は $bytes バイト、上限は $MAX_BYTES バイト）。動画を減らすか、ディスクを分けてください"
+
+	if ! python3 -I "$CHECK_ISO" "$WORK/bd.iso" --chapters "$n"; then
+		mv -f "$WORK/bd.iso" "${out%.iso}.failed.iso"
+		die "検査に落ちました。この ISO は焼かないでください（${out%.iso}.failed.iso）"
+	fi
+	mv -f "$WORK/bd.iso" "$out"
+	ls -lh "$out"
+}
+
+[[ "$(uname -s) $(uname -m)" == "Darwin arm64" ]] ||
+	die "macOS の Apple Silicon でだけ動きます（tsMuxeR の Mac 版が arm64 のみ）"
+
+case "${1:-}" in
+make)
+	shift
+	cmd_make "$@"
+	;;
+*) usage ;;
+esac

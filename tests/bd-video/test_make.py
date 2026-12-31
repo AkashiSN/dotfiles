@@ -1,0 +1,463 @@
+import array
+import json
+import re
+import subprocess
+
+import pytest
+
+AC3_FRAME = 1536 / 48000
+
+
+# ---------- 作ったものを読む ----------
+def work_of(iso):
+    return iso.with_suffix(".work")
+
+
+def video_info(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_streams",
+         "-of", "json", str(path)],
+        check=True, capture_output=True, text=True,
+    ).stdout  # fmt: skip
+    return json.loads(out)["streams"][0]
+
+
+def sps(path):
+    """v.264 の先頭の SPS を ffmpeg に読ませ、項目名から値を引ける関数にして返す。"""
+    trace = subprocess.run(
+        ["ffmpeg", "-v", "trace", "-i", str(path), "-c", "copy", "-frames:v", "1",
+         "-bsf:v", "trace_headers", "-f", "null", "-"],
+        check=True, capture_output=True, text=True,
+    ).stderr  # fmt: skip
+    return lambda name: int(re.search(rf"\b{re.escape(name)}\s+\S+ = (\d+)", trace).group(1))
+
+
+def fps(path):
+    """SPS に書かれた 1 秒あたりのフレーム数（分子, 分母）。固定であることも見る。"""
+    field = sps(path)
+    assert field("fixed_frame_rate_flag") == 1
+    return field("time_scale") // 2, field("num_units_in_tick")
+
+
+def frame_count(path):
+    return int(video_info(path)["nb_read_frames"])
+
+
+def pcm(path, *filters):
+    """48kHz モノラルのサンプル列。"""
+    af = ",".join([*filters, "aformat=sample_fmts=s16:channel_layouts=mono:sample_rates=48000"])
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-af", af, "-f", "s16le", "-"],
+        check=True, capture_output=True,
+    ).stdout  # fmt: skip
+    return array.array("h", raw)
+
+
+def peak(samples, start, end):
+    return max(map(abs, samples[int(start * 48000) : int(end * 48000)]))
+
+
+def onset(samples, threshold=1000):
+    """しきい値を最初に超える時刻（秒）。"""
+    return next(i for i, s in enumerate(samples) if abs(s) > threshold) / 48000
+
+
+def pixels(path, at=0):
+    """at 番目のフレームの RGB を、(x, y) で引ける関数にして返す。"""
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-vf", f"select=eq(n\\,{at})", "-frames:v", "1",
+         "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+        check=True, capture_output=True,
+    ).stdout  # fmt: skip
+    assert len(raw) == 1920 * 1080 * 3
+    return lambda x, y: tuple(raw[(y * 1920 + x) * 3 : (y * 1920 + x) * 3 + 3])
+
+
+def is_black(rgb):
+    return max(rgb) < 24
+
+
+def slice_types(path):
+    """AUD で区切ったフレームごとの、最初のスライスの nal_unit_type と、スライスの数。"""
+    frames = []
+    for m in re.finditer(rb"\x00\x00\x01(.)", path.read_bytes(), re.S):
+        t = m.group(1)[0] & 0x1F
+        if t == 9:
+            frames.append([])
+        elif t in (1, 5):
+            frames[-1].append(t)
+    return [(f[0], len(f)) for f in frames]
+
+
+def chapters(work):
+    meta = (work / "bd.meta").read_text()
+    marks = re.search(r"--custom-chapters=(\S+)", meta).group(1).split(";")
+    return [int(h) * 3600 + int(m) * 60 + float(s) for h, m, s in (x.split(":") for x in marks)]
+
+
+def label(work):
+    return re.search(r"--label=(\S+)", (work / "bd.meta").read_text()).group(1)
+
+
+def leftovers(folder):
+    return sorted(p.name for p in folder.iterdir())
+
+
+# ---------- 形式 ----------
+def test_30p(iso_30p):
+    v = work_of(iso_30p) / "v.264"
+    info = video_info(v)
+    assert (info["width"], info["height"]) == (1920, 1080)
+    assert (info["profile"], info["level"], info["pix_fmt"]) == ("High", 41, "yuv420p")
+    assert fps(v) == (30000, 1001)
+    assert (info["color_primaries"], info["color_transfer"], info["color_space"]) == ("bt709",) * 3
+    assert int(info["nb_read_frames"]) == 180 + 120
+
+    field = sps(v)
+    assert field("frame_mbs_only_flag") == 0
+    assert field("nal_hrd_parameters_present_flag") == 1
+    assert field("cbr_flag[0]") == 0
+    # bit_rate / cpb_size は 30Mbps / 30Mbit を超えない
+    assert (field("bit_rate_value_minus1[0]") + 1) << (6 + field("bit_rate_scale")) <= 30_000_000
+    assert (field("cpb_size_value_minus1[0]") + 1) << (4 + field("cpb_size_scale")) <= 30_000_000
+    assert {n for _, n in slice_types(v)} == {4}
+
+
+@pytest.mark.parametrize("name, limit", [("iso_30p", 30), ("iso_24p", 24)])
+def test_gop_limit(request, name, limit):
+    v = work_of(request.getfixturevalue(name)) / "v.264"
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "frame=pict_type", "-of", "csv=p=0", str(v)],
+        check=True, capture_output=True, text=True,
+    ).stdout  # fmt: skip
+    types = [line.strip(",") for line in out.split()]
+    heads = [i for i, t in enumerate(types) if t == "I"] + [len(types)]
+    assert heads[0] == 0
+    assert max(b - a for a, b in zip(heads, heads[1:])) <= limit
+
+
+def test_ac3(iso_30p):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,sample_rate,channels,bit_rate",
+         "-of", "json", str(work_of(iso_30p) / "a.ac3")],
+        check=True, capture_output=True, text=True,
+    ).stdout  # fmt: skip
+    assert json.loads(out)["streams"] == [
+        {"codec_name": "ac3", "sample_rate": "48000", "channels": 2, "bit_rate": "448000"}
+    ]
+
+
+def test_24p_native(iso_24p):
+    v = work_of(iso_24p) / "v.264"
+    info = video_info(v)
+    assert fps(v) == (24000, 1001)
+    assert int(info["nb_read_frames"]) == 72
+    assert info["field_order"] == "progressive"
+
+
+def test_24_exact(clip, run_make, tmp_path):
+    src = clip("film.mov", rate="24", dur=10)
+    out = tmp_path / "o.iso"
+    r = run_make(src, "-o", out, "--keep")
+    assert r.returncode == 0, r.stderr
+    v = work_of(out) / "v.264"
+    assert fps(v) == (24000, 1001)
+    assert frame_count(v) == 240
+    audio = pcm(work_of(out) / "a.ac3")
+    assert len(audio) / 48000 == pytest.approx(10.01, abs=AC3_FRAME)
+    # 音声も遅くなっているので、終わりの直前まで音がある
+    assert peak(audio, 9.98, 10.0) > 1000
+
+
+@pytest.mark.parametrize("rate, frames", [("60000/1001", 61), ("60", 60)])
+def test_60p_to_60i(clip, run_make, tmp_path, rate, frames):
+    # 1 フィールドごとに明るさが変わる絵。2 つのフィールドが別の時刻であることを見る
+    num, _, den = rate.partition("/")
+    dur = (frames - 0.25) * int(den or 1) / int(num)
+    src = clip(
+        "fast.mov", rate=rate, dur=dur, video="color=c=black",
+        vf="geq=lum='if(mod(N,2),180,60)':cb=128:cr=128",
+    )  # fmt: skip
+    assert frame_count(src) == frames
+    out = tmp_path / "o.iso"
+    r = run_make(src, "-o", out, "--keep")
+    assert r.returncode == 0, r.stderr
+    assert "59.94i" in r.stderr
+    v = work_of(out) / "v.264"
+    info = video_info(v)
+    assert info["field_order"] == "tt"
+    assert fps(v) == (30000, 1001)
+    assert int(info["nb_read_frames"]) == (frames + 1) // 2
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(v), "-vf", "separatefields", "-frames:v", "2",
+         "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+        check=True, capture_output=True,
+    ).stdout  # fmt: skip
+    half = 1920 * 540
+    top, bottom = (sum(raw[i : i + half : 997]) / len(raw[i : i + half : 997]) for i in (0, half))
+    assert bottom - top > 80
+
+
+# ---------- 複数の動画 ----------
+def test_chapters(iso_30p):
+    work = work_of(iso_30p)
+    first = 180
+    marks = chapters(work)
+    assert len(marks) == 2
+    assert marks[0] == 0
+    assert marks[1] == pytest.approx(first * 1001 / 30000, abs=0.001)
+    types = slice_types(work / "v.264")
+    assert len(types) == 300
+    assert types[0][0] == 5
+    assert types[first][0] == 5
+
+
+def test_check_gets_chapter_count(clip, run_make, tmp_path):
+    a = clip("a.mov", dur=1)
+    out = tmp_path / "o.iso"
+    r = run_make(a, a, a, "-o", out)
+    assert r.returncode == 0, r.stderr
+    assert re.search(r"^fake-check: \S+ --chapters 3$", r.stdout, re.M)
+    assert leftovers(tmp_path) == ["o.iso"]
+
+
+def test_mixed_rates(clip, run_make, tmp_path):
+    a = clip("opening.mov", rate="24000/1001", dur=1)
+    b = clip("profile.mov", dur=1)
+    r = run_make(a, b, "-o", tmp_path / "o.iso")
+    assert r.returncode == 1
+    for s in ("opening.mov", "24000/1001", "profile.mov", "30000/1001", "DaVinci Resolve"):
+        assert s in r.stderr
+    assert leftovers(tmp_path) == []
+
+
+REJECTED = {
+    "25/1": (dict(rate="25"), "25/1"),
+    "50/1": (dict(rate="50"), "50/1"),
+    "vfr": (
+        dict(rate="30", vf="setpts='if(lt(N,10),N,10+(N-10)*1.5)/30/TB'", vargs=["-fps_mode", "vfr"]),
+        "可変",
+    ),
+    "interlaced": (dict(vf="setfield=tff", vargs=["-flags", "+ilme+ildct"]), "インターレース"),
+    "hdr": (dict(vargs=["-color_trc", "smpte2084"], vf="setparams=color_trc=smpte2084"), "smpte2084"),
+    "bt2020": (
+        dict(vargs=["-color_primaries", "bt2020"], vf="setparams=color_primaries=bt2020"),
+        "bt2020",
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", REJECTED)
+def test_rejected(clip, run_make, tmp_path, kind):
+    opts, reason = REJECTED[kind]
+    src = clip("bad.mov", dur=1, size="640x360", **opts)
+    r = run_make(src, "-o", tmp_path / "o.iso")
+    assert r.returncode == 1
+    assert "bad.mov" in r.stderr
+    assert reason in r.stderr
+    assert leftovers(tmp_path) == []
+
+
+def test_rejected_gap_in_timestamps(clip, run_make, tmp_path):
+    """長さの欄は一定のまま、途中のコマが抜けている mkv。"""
+    src = clip(
+        "gap.mkv", dur=2, size="640x360",
+        vf="select='not(between(n,20,25))'", vargs=["-fps_mode", "passthrough", "-bf", "0"],
+    )  # fmt: skip
+    r = run_make(src, "-o", tmp_path / "o.iso")
+    assert r.returncode == 1
+    assert "可変" in r.stderr
+
+
+def test_not_a_movie(run_make, tmp_path):
+    src = tmp_path / "memo.mov"
+    src.write_text("動画ではない")
+    r = run_make(src)
+    assert r.returncode == 1
+    assert "memo.mov" in r.stderr
+    assert leftovers(tmp_path) == ["memo.mov"]
+
+
+# ---------- 音声 ----------
+def test_no_audio(clip, run_make, tmp_path):
+    a = clip("silent.mov", dur=1.16, audio=False)
+    b = clip("sound.mov", dur=2)
+    frames = [frame_count(a), frame_count(b)]
+    assert frames == [35, 60]
+    out = tmp_path / "o.iso"
+    r = run_make(a, b, "-o", out, "--keep")
+    assert r.returncode == 0, r.stderr
+    cut = 35 * 1001 / 30000
+    # 1.16783 秒。1ms に丸めると 1.168（切り捨てなら 1.167）
+    assert chapters(work_of(out))[1] == 1.168
+    audio = pcm(work_of(out) / "a.ac3")
+    assert len(audio) / 48000 == pytest.approx(95 * 1001 / 30000, abs=AC3_FRAME)
+    assert peak(audio, 0, cut - 0.04) < 10
+    assert peak(audio, cut + 0.04, cut + 1.9) > 1000
+
+
+BEEP = "sine=frequency=4000"
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        dict(audio_dur=1),
+        dict(audio_dur=3),
+        dict(audio_delay=0.5),
+        dict(video_delay=0.5, audio_dur=2.5),
+        dict(rate="30", audio_dur=1),
+    ],
+    ids=["short", "long", "late", "late-video", "short-30"],
+)
+def test_audio_alignment(clip, run_make, tmp_path, first):
+    a = clip("a.mov", **{"dur": 2, "sound": "sine=frequency=440", **first})
+    b = clip("b.mov", dur=1, sound=BEEP)
+    frames = frame_count(a)
+    assert frames == 60
+    out = tmp_path / "o.iso"
+    r = run_make(a, b, "-o", out, "--keep")
+    assert r.returncode == 0, r.stderr
+    cut = frames * 1001 / 30000
+    ac3 = work_of(out) / "a.ac3"
+    high = pcm(ac3, *["highpass=f=2500"] * 3)
+    assert onset(high) == pytest.approx(cut, abs=0.04)
+    low = pcm(ac3, *["lowpass=f=1000"] * 3)
+    assert onset(low) == pytest.approx(first.get("audio_delay", 0), abs=0.04)
+    # 1 本目の音は 2 本目に食い込まない
+    assert peak(low, cut + 0.04, cut + 0.9) < 1000
+
+
+# ---------- 絵の収め方 ----------
+def test_rotated(clip, run_make, tmp_path):
+    # 左半分が赤、右半分が青の横長の絵を、時計回りに 90 度回して見せる → 上が赤、下が青
+    src = clip(
+        "phone.mov", dur=1, video="color=c=red", rotation=-90,
+        vf="drawbox=x=iw/2:y=0:w=iw/2:h=ih:color=blue:t=fill",
+    )  # fmt: skip
+    out = tmp_path / "o.iso"
+    r = run_make(src, "-o", out, "--keep")
+    assert r.returncode == 0, r.stderr
+    px = pixels(work_of(out) / "v.264")
+    # 絵の幅は 1080 * 1080 / 1920 = 608
+    for x in (0, 640, 1280, 1919):
+        assert is_black(px(x, 200)) and is_black(px(x, 900))
+    for x in (670, 960, 1250):
+        r_, _, b_ = px(x, 200)
+        assert r_ > 200 and b_ < 60
+        r_, _, b_ = px(x, 900)
+        assert b_ > 200 and r_ < 60
+
+
+@pytest.mark.parametrize(
+    "size, vf, left",
+    [("1440x1080", None, 240), ("1440x1080", "setsar=4/3", 0)],
+    ids=["square", "anamorphic"],
+)
+def test_4x3(clip, run_make, tmp_path, size, vf, left):
+    src = clip("old.mov", dur=1, size=size, video="color=c=white", vf=vf)
+    out = tmp_path / "o.iso"
+    r = run_make(src, "-o", out, "--keep")
+    assert r.returncode == 0, r.stderr
+    px = pixels(work_of(out) / "v.264")
+    row = [px(x, 540) for x in range(1920)]
+    black = [x for x, rgb in enumerate(row) if is_black(rgb)]
+    assert black == [*range(left), *range(1920 - left, 1920)]
+    assert min(row[960]) > 240
+
+
+# ---------- 出力 ----------
+def test_odd_names(clip, run_make):
+    src = clip('結婚式 "A" 100%.mov', dur=1)
+    r = run_make(src, "--keep")
+    assert r.returncode == 0, r.stderr
+    out = src.with_name('結婚式 "A" 100%_BD.iso')
+    assert out.stat().st_size > 0
+    assert re.fullmatch(r"[A-Z0-9_]{1,32}", label(work_of(out)))
+
+
+@pytest.mark.parametrize("name", ["12:30 it's $HOME 'x' `y`.mov", "結婚式.mov"])
+def test_more_odd_names(clip, run_make, name):
+    src = clip("a.mov", dur=1)
+    src = src.rename(src.with_name(name))
+    r = run_make(src, "--keep")
+    assert r.returncode == 0, r.stderr
+    out = src.with_name(src.stem + "_BD.iso")
+    assert out.stat().st_size > 0
+    assert re.fullmatch(r"[A-Z0-9_]{1,32}", label(work_of(out)))
+
+
+def test_label_option(clip, run_make, tmp_path):
+    src = clip("a.mov", dur=1)
+    out = tmp_path / "o.iso"
+    bad = run_make(src, "-o", out, "--label", "MY WEDDING")
+    assert bad.returncode == 1
+    assert "--label" in bad.stderr
+    assert leftovers(tmp_path) == []
+    r = run_make(src, "-o", out, "--label", "WEDDING_2026", "--keep")
+    assert r.returncode == 0, r.stderr
+    assert label(work_of(out)) == "WEDDING_2026"
+
+
+def test_keep_previous_iso(clip, run_make, tmp_path):
+    src = clip("a.mov", dur=1)
+    out = tmp_path / "o.iso"
+    out.write_text("前の ISO")
+    r = run_make(src, "-o", out, env={"TSMUXER": "/usr/bin/false"})
+    assert r.returncode == 1
+    assert "tsMuxeR" in r.stderr
+    assert out.read_text() == "前の ISO"
+    assert leftovers(tmp_path) == ["o.iso"]
+
+
+def test_check_failure(clip, run_make, tmp_path):
+    src = clip("a.mov", dur=1)
+    out = tmp_path / "o.iso"
+    r = run_make(src, "-o", out, check_ok=False)
+    assert r.returncode == 1
+    assert "o.failed.iso" in r.stderr
+    assert leftovers(tmp_path) == ["o.failed.iso"]
+
+    out.write_text("前の ISO")
+    r = run_make(src, "-o", out, check_ok=False)
+    assert r.returncode == 1
+    assert out.read_text() == "前の ISO"
+    assert leftovers(tmp_path) == ["o.failed.iso", "o.iso"]
+
+
+def test_too_big(clip, run_make, tmp_path):
+    src = clip("a.mov", dur=1)
+    r = run_make(src, "-o", tmp_path / "o.iso", env={"BD_MAX_BYTES": "1000000"})
+    assert r.returncode == 1
+    assert "1000000" in r.stderr and "収まりません" in r.stderr
+    assert leftovers(tmp_path) == []
+
+
+def test_work_folder_of_someone_else(clip, run_make, tmp_path):
+    """同じ名前のフォルダに入っている、自分のものでないファイルは消さない。"""
+    work = tmp_path / "o.work"
+    work.mkdir()
+    (work / "memo.txt").write_text("大事")
+    r = run_make(clip("a.mov", dur=1), "-o", tmp_path / "o.iso")
+    assert r.returncode == 0, r.stderr
+    assert leftovers(work) == ["memo.txt"]
+
+
+# ---------- 前提が揃わないとき ----------
+@pytest.mark.parametrize("var", ["TSMUXER", "BD_CHECK_ISO"])
+def test_missing_tool(clip, run_make, tmp_path, var):
+    missing = tmp_path / "nothing-here"
+    r = run_make(clip("a.mov", dur=1), "-o", tmp_path / "o.iso", env={var: str(missing)})
+    assert r.returncode == 1
+    assert str(missing) in r.stderr
+    assert "変換:" not in r.stderr
+    assert leftovers(tmp_path) == []
+
+
+def test_other_platform(run_make, tmp_path):
+    fake = tmp_path / "uname"
+    fake.write_text("#!/bin/sh\necho x86_64\n")
+    fake.chmod(0o755)
+    r = run_make("a.mov", env={"PATH": f"{tmp_path}:/usr/bin:/bin"})
+    assert r.returncode == 1
+    assert "Apple Silicon" in r.stderr
