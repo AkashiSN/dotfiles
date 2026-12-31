@@ -1,0 +1,217 @@
+#!/bin/bash
+# cd-audio — 音源や動画の音から、トラック間に隙間のない音楽 CD を作って焼く
+#
+# 使い方:
+#   cd-audio make <音源か動画>... [-o <出力.cue>] [--split <時刻>]...
+#   cd-audio check <CUE>
+#   cd-audio burn <CUE> [--speed <倍速>] [--no-test]
+#   cd-audio verify <CUE>
+#   cd-audio status
+#
+#   make    音を 44.1kHz / 16bit の WAV 1 本にまとめ、トラックの区切りを書いた CUE と並べて置く。
+#           入力を複数渡すと 1 つずつ別のトラックになる。--split は全体の頭からの時刻（212.9 / 3:32.9）で、
+#           そこでもトラックを分ける（何回でも書ける）。区切りは番地を打つだけで、音は切らない。
+#           出力の既定は <最初の入力と同じ場所>/<名前>_CD.cue。最後に check を通す。
+#   check   CUE と WAV が隙間なしで焼ける形かを見る。
+#   burn    CD-R に焼く。レーザーを点けないテスト書き込み（-dummy）を通してから、ディスクを一度に書く
+#           方式（SAO）で焼く。この方式だけがトラック間の 2 秒の無音を入れずに書ける。最後に verify を通す。
+#   verify  入っている CD を読み、トラックの長さと音の中身が WAV と同じかを 1 サンプルずつ比べる。
+#   status  ドライブとディスクの状態を出す（drutil status）。
+#
+# 前提: ffmpeg / cdrecord（cdrtools）/ python3（chezmoi の install-packages で導入）、drutil（macOS 標準）
+
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:$PATH"
+
+CUE_PY="$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/../libexec/cd-audio/cue.py"
+TMP=""
+trap '[[ -z "$TMP" ]] || rm -rf "$TMP"' EXIT
+
+usage() {
+	sed -n '4,9p' "$0" | sed 's/^# \{0,1\}//'
+	exit 1
+}
+
+die() {
+	echo "cd-audio: $*" >&2
+	exit 1
+}
+
+need() {
+	local c
+	for c in "$@"; do
+		command -v "$c" >/dev/null 2>&1 || die "$c が見つかりません"
+	done
+}
+
+# <入力> <出力> : 最初の音声を CD の形式のヘッダなし PCM にする
+to_pcm() {
+	ffmpeg -nostdin -v error -y -i "$1" -map 0:a:0 -ac 2 \
+		-af "aresample=44100:filter_size=256:cutoff=0.97:osf=s16:dither_method=triangular" \
+		-f s16le "$2" || die "$1 の音を変換できません"
+}
+
+cmd_make() {
+	local out="" src=() split=()
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		-o)
+			out="${2:?}"
+			shift 2
+			;;
+		--split)
+			split+=(--split "${2:?}")
+			shift 2
+			;;
+		-*) usage ;;
+		*)
+			src+=("$1")
+			shift
+			;;
+		esac
+	done
+	((${#src[@]})) || usage
+	need ffmpeg python3
+	local f i=0 pcm=()
+	for f in "${src[@]}"; do
+		[[ -f "$f" ]] || die "$f がありません"
+	done
+	if [[ -z "$out" ]]; then
+		f=$(basename "${src[0]%.*}")
+		out="$(cd "$(dirname "${src[0]}")" && pwd)/${f}_CD.cue"
+	fi
+	[[ "$out" == *.cue ]] || die "出力の名前は .cue で終わらせてください"
+	for f in "${src[@]}"; do
+		[[ ! "$f" -ef "${out%.cue}.wav" ]] || die "出力の WAV が入力の $f を上書きします（-o で別の名前に）"
+	done
+	TMP=$(mktemp -d)
+	for f in "${src[@]}"; do
+		i=$((i + 1))
+		to_pcm "$f" "$TMP/$i.pcm"
+		pcm+=("$TMP/$i.pcm")
+	done
+	python3 -I "$CUE_PY" build "$out" "${pcm[@]}" ${split[@]+"${split[@]}"}
+	python3 -I "$CUE_PY" check "$out" || die "$out は隙間なしで焼ける形になっていません"
+	echo "$out"
+}
+
+cmd_check() {
+	[[ $# -eq 1 && -f "$1" ]] || usage
+	need python3
+	python3 -I "$CUE_PY" check "$1"
+}
+
+# CD がマウントされるまで <秒> 待ち、マウント先を出す（macOS は音楽 CD をトラックごとの AIFF として見せる）
+cd_mount() {
+	local i dir
+	for ((i = 0; i < $1; i++)); do
+		dir=$(mount | sed -n 's/^.* on \(\/Volumes\/.*\) (cddafs.*$/\1/p' | head -1) || dir=""
+		if [[ -n "$dir" ]]; then
+			printf '%s\n' "$dir"
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+# <CUE> <待つ秒数>
+verify_disc() {
+	local dir f n=0 pcm=()
+	dir=$(cd_mount "$2") || return 2
+	TMP=$(mktemp -d)
+	echo "CD を読んで突き合わせ中" >&2
+	# ファイル名は「1 曲名.aiff」の形なので、先頭の番号の順に読む
+	while IFS= read -r f; do
+		n=$((n + 1))
+		ffmpeg -nostdin -v error -y -i "$dir/$f" -f s16le "$TMP/$n.pcm" || return 1
+		pcm+=("$TMP/$n.pcm")
+	done < <(cd "$dir" && printf '%s\n' *.aiff | sort -n)
+	python3 -I "$CUE_PY" compare "$1" "${pcm[@]}"
+}
+
+cmd_verify() {
+	[[ $# -eq 1 && -f "$1" ]] || usage
+	need ffmpeg python3
+	local rc=0
+	verify_disc "$1" 30 || rc=$?
+	((rc != 2)) || die "音楽 CD が見つかりません（入れ直してからもう一度）"
+	((rc == 0)) || die "CD の中身が WAV と一致しません"
+}
+
+cmd_burn() {
+	local cue="" speed=8 test=1
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--speed)
+			speed="${2:?}"
+			shift 2
+			;;
+		--no-test)
+			test=0
+			shift
+			;;
+		-*) usage ;;
+		*)
+			[[ -z "$cue" ]] || usage
+			cue="$1"
+			shift
+			;;
+		esac
+	done
+	[[ -n "$cue" && -f "$cue" ]] || usage
+	need cdrecord drutil ffmpeg python3
+	python3 -I "$CUE_PY" check "$cue" >/dev/null || die "$cue はこのままでは焼けません（cd-audio check で詳細）"
+
+	local st dev dir name
+	st=$(drutil status) || st=""
+	if ! grep -q 'Type: *CD-R' <<<"$st" || ! grep -q 'Writability: .*blank' <<<"$st"; then
+		die "空の CD-R が入っていません（DVD-R では音楽 CD になりません。cd-audio status で確認）"
+	fi
+	dev=$(cdrecord -scanbus 2>/dev/null | awk '/Removable CD-ROM/{print $1; exit}') || dev=""
+	[[ -n "$dev" ]] || die "cdrecord から CD ドライブが見えません（直挿しで認識しないときは USB ハブ経由で繋ぐ）"
+
+	# cdrecord は root でないと優先度とメモリを確保できず、バッファ切れの警告を出す。root では動かさず、
+	# データの供給が途切れても続きから書けるドライブの機能（BURN-Free。cdrecord の既定はオフ）で防ぐ
+	echo "cdrecord の privileges / priority / buffer underrun の警告は、管理者権限なしで動かすと必ず出ます" >&2
+	# CUE の中の WAV は CUE と同じ場所から探させる
+	dir=$(cd "$(dirname "$cue")" && pwd)
+	name=$(basename "$cue")
+	if ((test)); then
+		echo "テスト書き込み（レーザーは点けない）" >&2
+		(cd "$dir" && cdrecord dev="$dev" speed="$speed" gracetime=2 driveropts=burnfree -dao -dummy cuefile="$name") ||
+			die "テスト書き込みに失敗しました（ディスクは空のまま）"
+	fi
+	echo "書き込み（最大 ${speed} 倍速・隙間なし。途中で抜かない）" >&2
+	(cd "$dir" && cdrecord dev="$dev" speed="$speed" gracetime=2 driveropts=burnfree -dao cuefile="$name") ||
+		die "書き込みに失敗しました（このディスクは使えません）"
+
+	# 焼いた直後はそのままでは音楽 CD として見えないことがあるので、出して入れ直してもらう
+	local rc=0
+	verify_disc "$dir/$name" 20 || rc=$?
+	if ((rc == 2)); then
+		drutil eject || true
+		echo "書き込みは終わりました。突き合わせるので、同じディスクを入れ直してください（5 分待ちます）" >&2
+		rc=0
+		verify_disc "$dir/$name" 300 || rc=$?
+	fi
+	((rc != 2)) || die "書き込みは終わりましたが、突き合わせは未実施です（入れ直して cd-audio verify）"
+	((rc == 0)) || die "CD の中身が WAV と一致しません"
+	drutil eject
+	echo "完了。CD プレーヤーで再生を確かめてください" >&2
+}
+
+case "${1:-}" in
+make | check | burn | verify)
+	cmd="$1"
+	shift
+	"cmd_$cmd" "$@"
+	;;
+status)
+	need drutil
+	drutil list
+	drutil status
+	;;
+*) usage ;;
+esac
