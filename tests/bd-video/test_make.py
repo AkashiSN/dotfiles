@@ -743,6 +743,30 @@ def test_end_to_end(clip, run_make, tmp_path):
     assert leftovers(tmp_path) == ["o.iso"]
 
 
+@pytest.mark.parametrize("rate", ["24000/1001", "30000/1001", "60000/1001"])
+def test_noisy_opening(clip, run_make, tmp_path, rate):
+    """ノイズで始まり、B フレームが 2MB より後で初めて現れる動画。
+
+    tsMuxeR は並べ替えの深さを先頭の 2MB で決める。途中で深くなると DTS が 1 フレームずれ、同じ DTS の絵ができる。
+    """
+    noisy = 48 if rate.startswith("6") else 24
+    src = clip(
+        "fade.mov", rate=rate, dur=4, video="color=gray", vf=f"noise=alls=100:allf=t:enable='lt(n,{noisy})'", vargs=["-qp", "6"]
+    )  # fmt: skip
+    out = tmp_path / "o.iso"
+    r = run_make(src, "-o", out, "--keep", env={"BD_CHECK_ISO": str(CHECK_ISO), "BD_X264_PRESET": None})
+    assert r.returncode == 0, r.stdout + r.stderr
+    v = work_of(out) / "v.264"
+    kinds = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "frame=pict_type", "-of", "csv=p=0", str(v)],
+        check=True, capture_output=True, text=True,
+    ).stdout.replace(",", "").split()  # fmt: skip
+    first = kinds.index("B")
+    sizes = [len(x) for x in v.read_bytes().split(b"\0\0\0\1\x09")[1:]]
+    assert sum(sizes[: first - 1]) > 2 << 20
+    assert "B-pyramid" not in (work_of(out) / "tsmuxer.log").read_text()
+
+
 def test_fine_detail(clip, run_make, tmp_path):
     """粒状のノイズが乗った絵。5Mbit のバッファでは転送レートを超え、小さくすると本物の検査に通る。"""
     src = clip("grain.mov", rate="24000/1001", dur=5, vf="noise=alls=12:allf=t", vargs=["-qp", "6"])

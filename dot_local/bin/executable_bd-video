@@ -283,7 +283,10 @@ cmd_make() {
 
 	# 形式ごとの違い。1 フレームは 1001/fps 秒
 	local format="${formats[0]}" fps meta_fps x264 flags=()
-	x264="bluray-compat=1:vbv-maxrate=30000:open-gop=1:slices=4:nal-hrd=vbr:aud=1:force-cfr=1:bframes=3:ref=4:min-keyint=1"
+	# b-pyramid=none: 他の絵から参照される B フレームを作らせない。tsMuxeR は絵の並べ替えの深さを先頭の 2MB だけで
+	# 決め、そのあとで初めてこの形が現れると、途中から DTS を 1 フレームずらして同じ DTS の絵を 2 枚作る
+	x264="bluray-compat=1:vbv-maxrate=30000:open-gop=1:slices=4:nal-hrd=vbr:aud=1:force-cfr=1:bframes=3:b-pyramid=none"
+	x264+=":ref=4:min-keyint=1"
 	case "$format" in
 	24p)
 		fps=24000 meta_fps=23.976
