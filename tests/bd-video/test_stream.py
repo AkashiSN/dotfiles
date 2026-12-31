@@ -7,6 +7,7 @@ import time
 
 import bdmv
 import pytest
+import rules
 import stream
 import udf
 from conftest import CHECK_ISO, TSMUXER
@@ -39,7 +40,7 @@ def parts(iso):
 def judge(scan, playlist, clip):
     """stream.check の NG の文言。"""
     lines = []
-    stream.check(scan, playlist, clip, lambda ok, msg, **_: ok or lines.append(msg))
+    rules.check(scan, playlist, clip, lambda ok, msg, **_: ok or lines.append(msg))
     return lines
 
 

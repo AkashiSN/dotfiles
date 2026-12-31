@@ -19,6 +19,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import bdmv  # noqa: E402
+import rules  # noqa: E402
 import stream  # noqa: E402
 import udf  # noqa: E402
 
@@ -42,7 +43,7 @@ def check_clip(volume, report, chapters):
     if path in volume.files:
         scan = udf.attempt(report, f"{path} を最後まで読める", stream.scan, volume.files[path])
         if scan:
-            stream.check(scan, playlist, clip, report)
+            rules.check(scan, playlist, clip, report)
 
 
 def main():
