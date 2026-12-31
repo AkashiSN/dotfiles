@@ -8,7 +8,8 @@ DVD（NTSC）の映像は 29.97fps でなければならない。23.976fps の�
   top_field_first 1    0    0    1
   repeat_first    1    0    1    0     （1 のコマは 3 フィールド）
 
-ほかに、シーケンスヘッダーのフレームレートを 29.97 に、progressive_sequence を 0 にし、GOP の時刻を
+ほかに、シーケンスヘッダーのフレームレートを 29.97 に、バッファの大きさ（vbv_buffer_size）を DVD の上限に、
+progressive_sequence を 0 にし、GOP の時刻を
 29.97fps で数え直す。絵のデータには触れず、ファイルの大きさも変わらない。
 
 コマの表示時刻（PTS / DTS）は、呼び出す側が同じ 2-3 の並びで付けておく。
@@ -28,7 +29,10 @@ RATE_23_976, RATE_29_97 = 1, 4
 
 # ピクチャー、シーケンス、拡張、GOP のヘッダー
 HEADERS = re.compile(rb"\x00\x00\x01[\x00\xb3\xb5\xb8]", re.S)
-HEADER_SIZE = 9  # 見るのは、開始コードから 9 バイト目まで
+HEADER_SIZE = 12  # 見るのは、開始コードから 12 バイト目まで
+# DVD の上限の 1,835,008 ビット（単位は 16,384 ビット）。コマの表示時間が均等でない分、圧縮では小さめに見積もっている。
+# その値のままだと、書かれた大きさの上ではデータが間に合わないコマができる
+VBV_BUFFER_SIZE = 112
 CHUNK = 8 << 20
 
 
@@ -64,7 +68,7 @@ def video_parts(m):
 
 
 def headers(m):
-    """映像のヘッダーを (先頭の 9 バイト, 各バイトのファイル内の位置) で順に返す。
+    """映像のヘッダーを (先頭の 12 バイト, 各バイトのファイル内の位置) で順に返す。
 
     ヘッダーはパケットの境目で分かれることがあるので、映像だけをつないで探す。
     """
@@ -91,7 +95,7 @@ def headers(m):
         data += m[a:b]
         if len(data) >= CHUNK:
             yield from found(False)
-            # 境目にかかったヘッダーを次の回で見るため、終わりの 9 バイトを残す
+            # 境目にかかったヘッダーを次の回で見るため、終わりの 12 バイトを残す
             cut = len(data) - HEADER_SIZE
             i = bisect.bisect_right(starts, cut) - 1
             places = [places[i] + cut - starts[i]] + places[i + 1:]
@@ -112,6 +116,8 @@ def plan(m):
                 raise Unsupported("23.976fps（24 コマ）の映像ではありません")
             sequences += 1
             yield where[7], h[7] & 0xF0 | RATE_29_97
+            yield where[10], h[10] & 0xE0 | VBV_BUFFER_SIZE >> 5
+            yield where[11], h[11] & 0x07 | (VBV_BUFFER_SIZE & 31) << 3
         elif code == 0xB8:
             base, count = base + count, 0
             t = timecode(base) << 7 | h[7] & 0x7F  # 下位は closed_gop と broken_link

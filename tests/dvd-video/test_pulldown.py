@@ -16,16 +16,20 @@ def run(*cmd, **kw):
     return subprocess.run([str(c) for c in cmd], check=True, capture_output=True, text=True, **kw).stdout
 
 
-def clip(path, rate, seconds, audio=True, extra=()):
+def clip(path, rate, seconds, audio=True, cuts=False, late=0):
     """1 秒ごと（24 コマごと）に白く光り、同時に鳴る動画"""
     period = "1.001" if "1001" in rate else "1"
-    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
-           f"testsrc2=s=1280x720:r={rate}:d={seconds},drawbox=c=black:t=fill,"
+    # cuts は、画面の上半分の絵柄を 31 コマごとに切り替える
+    picture = "drawbox=c=black:t=fill,"
+    if cuts:
+        picture += "geq=lum='if(lt(Y,H/2),if(mod(floor(N/31),2),mod(X*7+Y*3,200),mod(X*3+Y*11,120)),16)':cb=128:cr=128,"
+    cmd = ["ffmpeg", "-v", "error", "-y", *(["-itsoffset", str(late * 1001 / 24000)] if late else []), "-f", "lavfi", "-i",
+           f"testsrc2=s=640x360:r={rate}:d={seconds},{picture}"
            f"drawbox=c=white:t=fill:enable='lt(mod(n,{24 if rate.startswith('24') else 30}),2)'"]
     if audio:
         cmd += ["-f", "lavfi", "-i",
                 f"aevalsrc='0.5*sin(6283*t)*lt(mod(t,{period}),0.08)':s=48000:d={seconds}", "-c:a", "pcm_s16le"]
-    run(*cmd, "-c:v", "prores_ks", "-profile:v", "0", *extra, path)
+    run(*cmd, "-c:v", "prores_ks", "-profile:v", "0", path)
 
 
 @pytest.fixture(scope="module")
@@ -121,10 +125,78 @@ def test_dvdauthor_is_quiet(film):
     assert not re.search(r"WARN|ERR", log), log[-2000:]
 
 
-def test_gop_is_short_enough(film):
-    """NTSC の DVD の GOP は 36 フィールドまで"""
-    data = vob(film).read_bytes()
-    assert data.count(b"\x00\x00\x01\xb8") >= 240 / 14
+def pictures(work):
+    """映像のヘッダーを自前で読み、(GOP の時刻の 25 ビット, [(表示順の番号, TFF, RFF)]) を GOP ごとに返す"""
+    es = work / "check.m2v"
+    run("ffmpeg", "-v", "error", "-y", "-i", vob(work), "-map", "0:v:0", "-c", "copy", "-f", "mpeg2video", es)
+    data, gops = es.read_bytes(), []
+    for m in re.finditer(rb"\x00\x00\x01([\x00\xb3\xb5\xb8])", data):
+        b = data[m.end():m.end() + 8]
+        if m[1] == b"\xb8":
+            gops.append((int.from_bytes(b[:4], "big") >> 7, []))
+        elif m[1] == b"\x00":
+            number = b[0] << 2 | b[1] >> 6
+        elif m[1] == b"\xb3":
+            assert (b[6] & 31) << 5 | b[7] >> 3 == 112  # 書かれたバッファの大きさは DVD の上限（1,835,008 ビット）
+        elif b[0] >> 4 == 8:
+            gops[-1][1].append((number, b[3] >> 7, b[3] >> 1 & 1))
+    return gops
+
+
+def check_structure(work):
+    """フィールドの上下が最後まで交互に続き、GOP の時刻と長さが合っているか"""
+    fields = 0
+    for code, pics in pictures(work):
+        assert [n for n, _, _ in sorted(pics)] == list(range(len(pics)))
+        frame = fields // 2
+        s = frame // 30
+        assert (code >> 19 & 31, code >> 13 & 63, code >> 6 & 63, code & 63) == (s // 3600, s // 60 % 60, s % 60, frame % 30)
+        start = fields
+        for _, tff, rff in sorted(pics):
+            assert tff == (fields % 2 == 0)
+            fields += 2 + rff
+        assert fields - start <= 36  # NTSC の DVD の GOP の上限
+    return fields
+
+
+def test_structure(film):
+    assert check_structure(film) in range(597, 602)
+
+
+def test_long_clip_with_scene_cuts(make):
+    """場面の切り替わりで GOP の長さが 4 の倍数でなくなっても、目印・時刻・音が 1 分先まで合う"""
+    work = make("cuts", "24000/1001", 70, cuts=True)
+    assert check_structure(work) > 4100
+    assert any(len(p) % 4 for _, p in pictures(work)[:-1])
+    light, sound = onsets(vob(work))
+    pairs = [(a, min(sound, key=lambda s: abs(s - a))) for a in light if a > 0.5]
+    assert len(pairs) >= 60
+    assert max(abs(a - b) for a, b in pairs) < 0.045
+
+
+def test_video_that_starts_late(make):
+    """映像が音声より 2 コマ遅れて始まる動画"""
+    work = make("late", "24000/1001", 5, late=2)
+    check_structure(work)
+    light, sound = onsets(vob(work))
+    pairs = [(a, min(sound, key=lambda s: abs(s - a))) for a in light if a > 0.5]
+    # 元の動画で、光が音より 2 コマ（83ms）遅い
+    assert len(pairs) >= 3 and all(abs(a - b - 0.083) < 0.045 for a, b in pairs)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5])
+def test_very_short(make, n):
+    check_structure(make(f"short{n}", "24000/1001", n * 1001 / 24000))
+
+
+def test_old_ffmpeg_is_refused_with_a_reason(tmp_path):
+    """setts に prescale が無い ffmpeg では、変換を始める前に止まる"""
+    src = tmp_path / "a.mov"
+    clip(src, "24000/1001", 1)
+    # スクリプトは PATH の先頭に Homebrew などを足すので、関数で置き換える
+    code = "ffmpeg() { [[ $* == *bsf=setts* ]] || exit 99; }; export -f ffmpeg; exec bash \"$@\""
+    p = subprocess.run(["bash", "-c", code, "x", str(TOOL), "make", str(src)], capture_output=True, text=True)
+    assert p.returncode == 1 and "ffmpeg が古く" in p.stderr
 
 
 def test_no_audio(make):

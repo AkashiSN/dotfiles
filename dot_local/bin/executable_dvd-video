@@ -38,7 +38,7 @@
 # ディスクは「データ用」の DVD-R を使う（DVD+R / RW / 録画用 CPRM は避ける）。
 # 外付けドライブは Mac に直挿しで認識しないことがある。そのときは USB ハブ経由で繋ぐ。
 #
-# 前提: ffmpeg / ffprobe / dvdauthor / mkisofs（cdrtools）/ python3（chezmoi の install-packages で導入）、
+# 前提: ffmpeg（24p の動画には setts フィルタの prescale が要る。8.1 で確認） / ffprobe / dvdauthor / mkisofs（cdrtools）/ python3（chezmoi の install-packages で導入）、
 #       hdiutil / drutil（macOS 標準）
 
 set -euo pipefail
@@ -129,12 +129,14 @@ cmd_make() {
 	# フレームレート。film=1 は 24 コマのまま圧縮し、あとで pulldown.py が 29.97fps で表示する目印を付ける。
 	# NTSC の DVD の GOP は 36 フィールドまで。24p の 12 コマは 30 フィールド、29.97fps の 15 コマも 30 フィールド。
 	# 24p はコマの表示時間が 2 と 3 フィールドで交互に変わり、バッファの残りが均等なときより最大 71kbit（8.5Mbps の
-	# 半フィールド分）ずれるので、その分バッファを小さく見積もる
+	# 半フィールド分）ずれるので、その分バッファを小さく見積もる（映像に書く大きさは pulldown.py が上限の値にする）
 	# timing は、n 番目のコマの時刻を目印と同じ並び（それより前に (5n+1)/2 フィールド。90kHz で 1 フィールドは 1501.5、1 コマは 3753.75）にする
 	local fpsvf film=0 timing=() ratevopt=(-r 30000/1001 -g 15 -flags +ilme+ildct -top 1 -bufsize 1835k)
 	case "$rate" in
 	24000/1001 | 24/1)
 		film=1 fpsvf="fps=24000/1001"
+		grep -q prescale < <(ffmpeg -hide_banner -h bsf=setts 2>/dev/null) ||
+			die "ffmpeg が古く、24p の動画を扱えません（setts フィルタの prescale が要ります。8.1 で確認）"
 		ratevopt=(-r 24000/1001 -g 12 -bufsize 1750k)
 		timing=(-bsf:v "setts=time_base=1/90000:prescale=1:pts=round(floor((5*round(PTS/3753.75)+1)/2)*1501.5):dts=round(floor((5*round(DTS/3753.75)+1)/2)*1501.5)")
 		;;
