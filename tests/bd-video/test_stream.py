@@ -38,7 +38,7 @@ def parts(iso):
 
 
 def judge(scan, playlist, clip):
-    """stream.check の NG の文言。"""
+    """rules.check の NG の文言。"""
     lines = []
     rules.check(scan, playlist, clip, lambda ok, msg, **_: ok or lines.append(msg))
     return lines

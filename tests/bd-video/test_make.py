@@ -687,10 +687,10 @@ def test_check_failure(clip, run_make, tmp_path):
 @pytest.mark.parametrize(
     "codes, ok, buffer",
     [
-        ((3, 0), True, 3_000_000),
+        ((3, 0), True, 2_500_000),
         ((3, 3, 0), True, 1_500_000),
         ((3, 3, 3), False, 1_500_000),
-        ((3, 1), False, 3_000_000),
+        ((3, 1), False, 2_500_000),
         ((3, 3, 1), False, 1_500_000),
         ((1,), False, 5_000_000),
     ],
@@ -716,7 +716,7 @@ def test_retry_when_rate_is_too_high(clip, run_make, tmp_path, codes, ok, buffer
     # 作り直すたびに、理由と次のバッファを 1 行で知らせる
     said = [line for line in r.stderr.splitlines() if "作り直します" in line]
     assert len(said) == len(codes) - 1
-    assert all("転送レートの上限" in line and f"{size}Mbit" in line for size, line in zip(("3", "1.5"), said))
+    assert all("転送レートの上限" in line and f"{size}Mbit" in line for size, line in zip(("2.5", "1.5"), said))
     assert hrd(work_of(out) / "v.264") == (30_000_000, buffer)
     # 一番小さいバッファでも超えたときだけ、直し方を知らせる
     advice = [line for line in r.stderr.splitlines() if "ノイズ" in line]
