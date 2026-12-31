@@ -1,14 +1,19 @@
 """bd-video のテストで使う合成動画と、make の実行。"""
 
+import itertools
 import os
 import platform
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+LIBEXEC = ROOT / "dot_local" / "libexec" / "bd-video"
+CHECK_ISO = LIBEXEC / "executable_check-iso.py"
+sys.path.insert(0, str(LIBEXEC))
 BD_VIDEO = ROOT / "dot_local" / "bin" / "executable_bd-video"
 TSMUXER = Path(os.environ.get("TSMUXER", Path.home() / ".local/libexec/bd-video/tsMuxeR"))
 
@@ -125,3 +130,49 @@ def iso_24p(clip, run_make, tmp_path_factory):
     """23.976p の 3 秒を 1 本。圧縮は既定の設定。作業フォルダは iso.with_suffix(".work")。"""
     a = clip("film.mov", rate="24000/1001")
     return _build(run_make, tmp_path_factory.mktemp("iso24p") / "p24.iso", a)
+
+
+@pytest.fixture
+def check():
+    """check-iso.py を、make と同じ起動のしかたで動かす関数。"""
+
+    def run(iso, *args):
+        return subprocess.run(
+            ["python3", "-I", str(CHECK_ISO), str(iso), *map(str, args)], capture_output=True, text=True
+        )
+
+    return run
+
+
+@pytest.fixture
+def damage(tmp_path):
+    """ISO を複製し、ISO 内のファイル path の offset バイト目から data を書いたものを返す関数。
+
+    backup=True なら BDMV/BACKUP の同じファイルにも書く（BACKUP に無いファイルは本体だけ）。
+    """
+    import udf
+
+    count = itertools.count(1)
+
+    def run(iso, path, offset, data, *, backup=True):
+        out = tmp_path / f"{Path(iso).stem}-damage{next(count)}.iso"
+        shutil.copyfile(iso, out)
+        with open(out, "r+b") as f:
+            files = udf.Volume(f, out.stat().st_size).files
+            targets = [files[path]]
+            copy = files.get(path.replace("BDMV/", "BDMV/BACKUP/", 1))
+            if backup and copy:
+                targets.append(copy)
+            for target in targets:
+                assert offset + len(data) <= target.size
+                rest, pos = data, offset
+                for start, length in target.extents:
+                    if pos < length and rest:
+                        f.seek(start + pos)
+                        f.write(rest[: length - pos])
+                        rest = rest[length - pos :]
+                        pos = length
+                    pos -= length
+        return out
+
+    return run
