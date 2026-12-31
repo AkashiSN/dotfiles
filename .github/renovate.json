@@ -15,6 +15,10 @@
     "description": "共有ストアへ入れる uv の CLI。lockfile（bootstrap/uv/<tool>/requirements.txt）のヘッダのコマンドを uv で実行し直し、requirements.in の版も上げる",
     "managerFilePatterns": ["/^bootstrap/uv/[^/]+/requirements\\.txt$/"]
   },
+  "pip_requirements": {
+    "description": "既定では pip-compile と同じ requirements.txt を拾い、公開からの日数を待たずに、推移的な依存まで個別に上げる。uv の lockfile は pip-compile だけに任せる",
+    "enabled": false
+  },
   "lockFileMaintenance": {
     "description": "npm と uv の lockfile の推移的な依存も、新しい PR と同じ時間帯に週 1 回上げる。main が進むたびに作り直し、deps の PR が上げたトップレベルの版を前提にした lockfile にする（行が重ならず衝突と出ないときも）",
     "enabled": true,

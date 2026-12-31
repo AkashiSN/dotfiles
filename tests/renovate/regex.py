@@ -87,6 +87,11 @@ if files_matching(conf["pip-compile"]["managerFilePatterns"]) != uv_locks:
     failed += 1
     print("FAIL: pip-compile manager が lockfile 以外を拾う")
 
+# 既定で有効な pip_requirements も requirements.txt を拾い、推移的な依存まで個別に上げるので止めておく
+ok = conf.get("pip_requirements", {}).get("enabled") is False
+print(("PASS" if ok else "FAIL") + ": pip_requirements manager は無効")
+failed += not ok
+
 # lockfile のヘッダは Renovate が読み直せる形にする（値は --<名前>=<値>、Renovate が知っているオプションだけ）
 UV_FLAGS = {"--universal", "--generate-hashes", "--no-strip-extras", "--all-extras", "--emit-index-url"}
 UV_WITH_VALUE = {"--python-version", "--exclude-newer", "--output-file"}
