@@ -1,0 +1,86 @@
+{{ if eq .chezmoi.os "darwin" -}}
+#!/bin/sh
+# sudo の認証を Touch ID で通せるようにする（/etc/pam.d/sudo_local）。
+# herdr / tmux のペインは GUI(Aqua) の外のセッションで動き、pam_tid だけでは Touch ID の
+# ダイアログが出ない。pam_reattach で sudo を GUI セッションへつなぎ直してから pam_tid を呼ぶ。
+#
+# run_after: apply のたびに実行する。配置済みで中身も同じなら sudo を呼ばずに抜ける（全操作が冪等）。
+set -eu
+
+{{ template "shell-log" }}
+{{ if eq .chezmoi.arch "arm64" -}}
+SRC=/opt/homebrew/opt/pam-reattach/lib/pam/pam_reattach.so
+{{- else -}}
+SRC=/opt/local/lib/pam/pam_reattach.so
+{{- end }}
+# sudo が root で読み込むので、親ディレクトリまで root だけが書ける場所にコピーして使う。
+# /opt/homebrew はグループで書けるため、直接参照すると権限昇格に使える。
+LIB=/Library/PrivilegedHelperTools/pam_reattach.so
+PAM_SUDO=/etc/pam.d/sudo
+DEST=/etc/pam.d/sudo_local
+
+# ignore_ssh: SSH 越しの sudo では手元に無い Mac のダイアログを出さず、パスワードを聞く。
+CONTENT="# chezmoi (run_after_43-sudo-touch-id) が配置する
+auth       optional       $LIB ignore_ssh
+auth       sufficient     pam_tid.so"
+
+# sudo_local を読まない macOS（13 以前）は対象外。
+grep -q sudo_local "$PAM_SUDO" 2>/dev/null || exit 0
+
+if [ -f "$LIB" ] && [ -f "$DEST" ] && [ "$(cat "$DEST")" = "$CONTENT" ] &&
+	{ [ ! -f "$SRC" ] || cmp -s "$SRC" "$LIB"; }; then
+	exit 0
+fi
+
+step "sudo の Touch ID を設定中"
+
+# Touch ID 以外の設定が書かれた sudo_local は上書きしない。
+if [ -f "$DEST" ] && grep -Ev '^[[:space:]]*(#|$)' "$DEST" | grep -Evq 'pam_(tid|reattach)\.so'; then
+	notice "$DEST に独自の設定があるため、sudo の Touch ID の設定を見送った"
+	note "手で足す場合は docs/sudo-touch-id-cheatsheet.md を参照"
+	exit 0
+fi
+if [ ! -f "$SRC" ]; then
+	notice "pam-reattach が無いため、sudo の Touch ID の設定を見送った"
+	note "pam-reattach を入れて chezmoi apply を再実行すると設定される"
+	exit 0
+fi
+if [ "${DOTFILES_SHARED_SKIP:-}" = 1 ]; then
+	notice "DOTFILES_SHARED_SKIP=1 のため、sudo の Touch ID の設定を見送った"
+	exit 0
+fi
+if ! sudo -n true 2>/dev/null && [ ! -t 0 ]; then
+	notice "sudo の Touch ID を設定できなかった（sudo を使えない）"
+	note "対話端末で chezmoi apply を再実行すると設定される"
+	exit 0
+fi
+
+# 1 つの root シェルの中で配置から確認まで済ませる。PAM の設定が壊れると sudo 自体が使えなくなり、
+# 後から sudo で直せないため、確認に失敗したらこのシェルが sudo_local を消してパスワード認証に戻す。
+# - モジュールを先に、sudo_local を後に置く（在りもしないモジュールを指す瞬間を作らない）。
+# - root の sudo は認証を省くが、PAM の初期化（モジュールの読み込み）は行うので確認に使える。
+# shellcheck disable=SC2016 # root シェルの中で展開する
+INSTALL='
+set -eu
+src=$1 lib=$2 dest=$3 content=$4
+trap "rm -f \"$lib.new\" \"$dest.new\"" EXIT
+mkdir -p "$(dirname "$lib")"
+/usr/bin/install -o root -g wheel -m 444 "$src" "$lib.new"
+mv -f "$lib.new" "$lib"
+printf "%s\n" "$content" >"$dest.new"
+chmod 444 "$dest.new"
+mv -f "$dest.new" "$dest"
+if ! /usr/bin/sudo -n /usr/bin/true; then
+	rm -f "$dest"
+	exit 1
+fi
+'
+if ! sudo /bin/sh -c "$INSTALL" sh "$SRC" "$LIB" "$DEST" "$CONTENT"; then
+	notice "sudo の Touch ID を設定できなかった（sudo はパスワードで使える）"
+	note "対話端末で chezmoi apply を再実行すると再試行する"
+	exit 0
+fi
+
+echo "sudo: Touch ID の設定完了 ($DEST)"
+note "確認: sudo -k; sudo true で Touch ID のダイアログが出る"
+{{- end }}

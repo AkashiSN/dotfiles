@@ -9,6 +9,7 @@
 | herdr（AI エージェント多重化） | [herdr-cheatsheet.md](herdr-cheatsheet.md) | `dot_config/herdr/config.toml` |
 | git 差分レビュー（difit / gitui） | [git-diff-cheatsheet.md](git-diff-cheatsheet.md) | `dot_local/bin/herdr-difit` / `difit` / `difit-port` / `dot_config/gitui/theme.ron` / `dot_config/herdr/config.toml` / `.chezmoiscripts/run_onchange_after_30-node-default.sh.tmpl` |
 | Markdown プレビュー（glow / mo） | [markdown-preview-cheatsheet.md](markdown-preview-cheatsheet.md) | `dot_config/herdr/config.toml` / `dot_local/bin/herdr-mo` / `mo` / `mo-port` / `dot_config/aquaproj-aqua/aqua.yaml` |
+| sudo の Touch ID（macOS） | [sudo-touch-id-cheatsheet.md](sudo-touch-id-cheatsheet.md) | `.chezmoiscripts/run_after_43-sudo-touch-id.sh.tmpl` |
 | Ghostty | [ghostty-cheatsheet.md](ghostty-cheatsheet.md) | `dot_config/ghostty/config` |
 | zsh / bash | [zsh-cheatsheet.md](zsh-cheatsheet.md) | `dot_zshrc` / `dot_zshenv.tmpl` / `dot_config/shell/` / `dot_bashrc` |
 | AI Git / PR | [ai-git-cheatsheet.md](ai-git-cheatsheet.md) | `dot_local/bin/git-aicommit` / `gh-pr-aicreate` / `private_dot_claude/hooks/pr-refresh-check.sh` |
