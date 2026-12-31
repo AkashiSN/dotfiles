@@ -534,6 +534,7 @@ class Demux:
         if pid in self.units:
             if start:
                 self.finish(pid)
+                need(self.pat and self.pmt, "最初の映像か音声より前に、PAT と PMT が揃っていない")
                 need(self.offset is not None, "最初の PCR より前に映像か音声がある")
                 self.units[pid] = Unit(n, t, data)
             else:
@@ -641,7 +642,6 @@ def scan(file):
             at += PACKET
         for pid, waiting in demux.units.items():
             need(not waiting or len(waiting.parts) * 184 <= MAX_PES_BYTES, f"PID 0x{pid:04X}: 1 つの PES が大きすぎる")
-    need(demux.pat and demux.pmt, "PAT か PMT が無い")
     demux.finish(VIDEO_PID)
     demux.finish(AUDIO_PID)
     need(demux.aus, "映像が無い")
