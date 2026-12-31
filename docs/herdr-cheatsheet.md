@@ -320,6 +320,8 @@ yazi 内で `.` を押せば一時的にトグルできる。
 > ウィザードも復活する。`.chezmoiignore` や `create_` で逃げると雛形の更新を配れなくなるため、
 > ソースに値を明示する。
 
+> ペイン内の `sudo` で Touch ID を使う仕組み（`pam_reattach`）は [sudo-touch-id-cheatsheet.md](sudo-touch-id-cheatsheet.md)。
+
 > 反映は `herdr server reload-config` または `<prefix> shift+r`。検証は `herdr config check`。
 > `~/.config/herdr/` 内の `session.json` / `*.log` / `release-notes.json` は**実行時の状態ファイル**で、
 > chezmoi ソースには含めない（管理対象は `config.toml` のみ）。

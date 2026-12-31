@@ -46,6 +46,8 @@ FORMULAE=(
 	flock
 	# agmsg: メッセージ DB 用 sqlite3 CLI (macOS は標準搭載するが依存として明示導入)
 	sqlite
+	# sudo の Touch ID: herdr / tmux のペインから pam_tid を使えるようにする PAM モジュール（配置は run_after_43）
+	pam-reattach
 	# パッケージ / バージョンマネージャ
 	aqua
 	# aqua で入れる sheldon の配布バイナリ（aarch64-apple-darwin）が Homebrew の openssl@4 を動的リンクする
@@ -159,6 +161,8 @@ PORTS=(
 	flock
 	# agmsg: メッセージ DB 用 sqlite3 CLI (macOS は標準搭載するが依存として明示導入)
 	sqlite3 # sqlite
+	# sudo の Touch ID: herdr / tmux のペインから pam_tid を使えるようにする PAM モジュール（配置は run_after_43）
+	pam-reattach
 	# aqua 補助: .pkg/.dmg 形式パッケージ(aws-cli 等)の展開に必要
 	unar
 	# メディア
