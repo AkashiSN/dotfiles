@@ -1401,6 +1401,58 @@ def test_bad_picture_numbers(pictures, words):
         orders(*pictures)
 
 
+# ---------- 元のファイルとの照合 ----------
+@pytest.fixture
+def originals(iso_60i, tmp_path):
+    """ISO に入れた映像と音声の写し。"""
+    paths = []
+    for name in ("v.264", "a.ac3"):
+        shutil.copyfile(iso_60i.with_suffix(".work") / name, tmp_path / name)
+        paths.append(tmp_path / name)
+    return paths
+
+
+def test_originals_same(check, iso_60i, originals):
+    video, audio = originals
+    r = check(iso_60i, "--video", video, "--audio", audio)
+    assert r.returncode == 0, r.stdout + r.stderr
+    same = [line for line in r.stdout.splitlines() if "元のファイル" in line]
+    assert len(same) == 2 and "映像" in same[0] and "音声" in same[1]
+    # 渡さなければ、比べない
+    assert "元のファイル" not in check(iso_60i).stdout
+
+
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("change", ["byte", "last", "short", "long", "empty"])
+def test_originals_differ(check, iso_60i, originals, which, change):
+    path = originals[which]
+    data = bytearray(path.read_bytes())
+    at = {"byte": 5000, "last": len(data) - 1, "short": len(data) - 1, "long": len(data), "empty": 0}[change]
+    if change in ("byte", "last"):
+        data[at] ^= 1
+    else:
+        data = data[:at] + bytes(change == "long")
+    path.write_bytes(data)
+    r = check(iso_60i, "--video", originals[0], "--audio", originals[1])
+    assert_ng(r, ("映像", "音声")[which], "元のファイル", f"{at} バイト目")
+    assert len(ng_lines(r)) == 1
+
+
+@pytest.mark.parametrize("option", ["--video", "--audio"])
+def test_one_original(check, iso_60i, originals, option):
+    r = check(iso_60i, option, originals[option == "--audio"])
+    assert r.returncode == 0
+    assert r.stdout.count("元のファイル") == 1
+
+
+@pytest.mark.parametrize("option", ["--video", "--audio"])
+def test_original_missing(check, iso_60i, tmp_path, option):
+    for path in (tmp_path / "無い", tmp_path):
+        r = check(iso_60i, option, path)
+        assert r.returncode == 2
+        assert "開けません" in r.stderr and "結果" not in r.stdout
+
+
 # ---------- 規格外の ISO ----------
 X264 = (
     "bluray-compat=1:vbv-maxrate=30000:vbv-bufsize=5000:open-gop=1:slices=4:nal-hrd=vbr:aud=1:force-cfr=1"

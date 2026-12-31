@@ -224,6 +224,14 @@ def check_multiplex(scan, clip, report):
         report(soon <= MAX_EARLY, f"{name}: 復号の 1 秒より前に届かない（最大 {soon / 27_000:.0f} ミリ秒前）")
 
 
+def check_originals(scan, report):
+    """m2ts に入れる前のファイルを渡されたとき、取り出した中身がそれと同じであること。"""
+    for pid, name in ((VIDEO_PID, "映像"), (AUDIO_PID, "音声")):
+        if pid in scan.differs:
+            at = scan.differs[pid]
+            report(at is None, f"{name}が元のファイルとバイト単位で同じ" + ("" if at is None else f"（{at} バイト目から違う）"))
+
+
 def check(scan, playlist, clip, report):
     """検査 5（クリップ情報）・6（映像と音声）・7（多重化）。
 
@@ -236,3 +244,4 @@ def check(scan, playlist, clip, report):
     check_random_access(scan, playlist, clip, report)
     check_times(scan, form, clip, report)
     check_multiplex(scan, clip, report)
+    check_originals(scan, report)

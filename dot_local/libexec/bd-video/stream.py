@@ -54,10 +54,11 @@ Ac3 = collections.namedtuple("Ac3", "rate channels bitrate")
 Pmt = collections.namedtuple("Pmt", "pcr_pid streams")
 # pcr_gap（最後の 1 回を除いた間隔の最大）・pcr_last_gap・pcr_tail・pcr_drift・audio_early・audio_margin・
 # psi_gap（PAT か PMT の無い時間の最大。終わりまでを含む）は 27MHz の目盛り、max_rate はビット/秒。
+# differs は、元のファイルと比べた PID ごとの、最初に違う位置（同じなら None）
 Scan = collections.namedtuple(
     "Scan",
     "packets streams pmt sps aus ac3 audio_start audio_end audio_early audio_margin audio_steps_ok "
-    "max_rate pcr_ok pcr_gap pcr_last_gap pcr_tail pcr_drift pts_ok psi_gap",
+    "max_rate pcr_ok pcr_gap pcr_last_gap pcr_tail pcr_drift pts_ok psi_gap differs",
 )
 
 
@@ -547,10 +548,34 @@ class Unit:
         self.parts = [body]
 
 
+class Original:
+    """m2ts に入れる前のファイル。取り出した中身を順に受け取り、同じかを少しずつ比べる。"""
+
+    def __init__(self, file):
+        self.file = file
+        self.pos = 0
+        self.wrong = None
+
+    def compare(self, data):
+        if self.wrong is None:
+            want = self.file.read(len(data))
+            if want != data:
+                same = next((i for i, (a, b) in enumerate(zip(want, data)) if a != b), len(want))
+                self.wrong = self.pos + same
+        self.pos += len(data)
+
+    def finish(self):
+        """最初に違う位置を返す。同じなら None。"""
+        if self.wrong is None and self.file.read(1):
+            self.wrong = self.pos
+        return self.wrong
+
+
 class Demux:
     """パケットを順に受け取り、PSI・PCR・PES を読む。時刻は 27MHz で、PCR の時計に合わせる。"""
 
-    def __init__(self):
+    def __init__(self, originals):
+        self.originals = originals
         self.program = self.pmt = None
         # 最初に届いた PAT と PMT の中身と、最後に届いた時刻
         self.tables, self.table_at, self.psi_gap = {}, {}, 0
@@ -644,12 +669,16 @@ class Demux:
         if pid == VIDEO_PID:
             need(len(self.aus) < MAX_PICTURES, f"映像のピクチャーが {MAX_PICTURES} 枚より多い")
             pts, dts, body = read_pes(data, 0xE0, b"", "映像")
+            if pid in self.originals:
+                self.originals[pid].compare(body)
             self.pts_ok = self.pts_ok and (not self.aus or dts > self.aus[-1].dts)
             self.aus.append(
                 AU(unit.packet, pts, dts, last_arrival=last, first_arrival=first, **self.pictures.read(body))
             )
             return
         pts, _, body = read_pes(data, 0xFD, b"\x01\x81\x71", "音声")
+        if pid in self.originals:
+            self.originals[pid].compare(body)
         form, count = read_ac3(body)
         if self.ac3 is None:
             self.ac3, self.audio_start = form, pts
@@ -662,10 +691,13 @@ class Demux:
         self.audio_margin = min(self.audio_margin, pts * 300 - last)
 
 
-def scan(file):
-    """m2ts を 1 回だけ通して読み、Scan を返す。読み方を知らない構造なら FormatError。"""
+def scan(file, originals=None):
+    """m2ts を 1 回だけ通して読み、Scan を返す。読み方を知らない構造なら FormatError。
+
+    originals は PID ごとの元のファイル（読み込み用に開いたもの）。あれば、取り出した中身と比べる。
+    """
     need(file.size and file.size % ALIGNED == 0, f"大きさ {file.size} が {ALIGNED} バイトの倍数でない")
-    demux = Demux()
+    demux = Demux({pid: Original(f) for pid, f in (originals or {}).items()})
     # パケットの大半は映像の続きなので、次に来るはずのヘッダーと一致したら中身をためるだけにする。
     # 比べる前に、読まない項目（優先のビット 0x00200000）を除く
     expected, parts, unit = None, None, None
@@ -725,4 +757,5 @@ def scan(file):
         pcr_drift=demux.pcr_drift,
         pts_ok=demux.pts_ok,
         psi_gap=max(demux.psi_gap, *(t - at for at in demux.table_at.values())),
+        differs={pid: original.finish() for pid, original in demux.originals.items()},
     )

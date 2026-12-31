@@ -12,6 +12,7 @@
 """
 
 import argparse
+import contextlib
 import os
 import sys
 
@@ -32,8 +33,8 @@ def positive(text):
     return int(text)
 
 
-def check_clip(volume, report, chapters):
-    """プレイリストからクリップをたどり、その中身を確かめる。"""
+def check_clip(volume, report, chapters, originals):
+    """プレイリストからクリップをたどり、その中身を確かめる。originals は PID ごとの、m2ts に入れる前のファイル。"""
     found = bdmv.check(volume, report, chapters)
     if not found:
         return
@@ -41,7 +42,7 @@ def check_clip(volume, report, chapters):
     path = f"BDMV/STREAM/{playlist.items[0].clip}.m2ts"
     # 無ければ bdmv.check が不合格にしている
     if path in volume.files:
-        scan = udf.attempt(report, f"{path} を最後まで読める", stream.scan, volume.files[path])
+        scan = udf.attempt(report, f"{path} を最後まで読める", stream.scan, volume.files[path], originals)
         if scan:
             rules.check(scan, playlist, clip, report)
 
@@ -50,6 +51,8 @@ def main():
     parser = argparse.ArgumentParser(prog="check-iso.py", description="BD ビデオの ISO を検査する")
     parser.add_argument("iso", metavar="ISO")
     parser.add_argument("--chapters", type=positive, metavar="N", help="あるはずのチャプターの数")
+    parser.add_argument("--video", metavar="FILE", help="ISO に入れた映像（H.264）。中身がこれと同じかも確かめる")
+    parser.add_argument("--audio", metavar="FILE", help="ISO に入れた音声（AC-3）。中身がこれと同じかも確かめる")
     args = parser.parse_args()
 
     failed = by_rate_failed = 0
@@ -63,15 +66,20 @@ def main():
         print(("OK   " if ok else "NG   ") + " ".join(msg.splitlines()))
         return bool(ok)
 
-    try:
-        f = open(args.iso, "rb")
-    except OSError as e:
-        print(f"check-iso.py: {args.iso} を開けません（{e.strerror}）", file=sys.stderr)
-        return EXIT_USAGE
-    with f:
+    with contextlib.ExitStack() as opened:
+        files = {}
+        for key, path in ((None, args.iso), (stream.VIDEO_PID, args.video), (stream.AUDIO_PID, args.audio)):
+            if path is None:
+                continue
+            try:
+                files[key] = opened.enter_context(open(path, "rb"))
+            except OSError as e:
+                print(f"check-iso.py: {path} を開けません（{e.strerror}）", file=sys.stderr)
+                return EXIT_USAGE
+        f = files.pop(None)
         volume = udf.check(f, f.seek(0, os.SEEK_END), report)
         if volume:
-            check_clip(volume, report, args.chapters)
+            check_clip(volume, report, args.chapters, files)
 
     if failed:
         print(f"結果: 不合格（NG が {failed} 件）。家庭用プレーヤーでは再生できないおそれがある")
