@@ -248,7 +248,7 @@ def partner_dates(plan, stack_partners):
 
 
 def apply_fix(c, plan, stack_partners):
-    """計画を 1 件ずつ書く。(成功数, 失敗数) を返す。401 は呼び出し側へ上げる。
+    """計画を 1 件ずつ PATCH /assets/{id} で書く。(成功数, 失敗数) を返す。401 は呼び出し側へ上げる。
 
     日時を変える資産のスタックの仲間には同じ日時を書く。仲間が計画に位置だけの項目を
     持つなら、その項目の更新に日時を足し、1 つの資産への書き込みは 1 回に保つ。
@@ -259,7 +259,7 @@ def apply_fix(c, plan, stack_partners):
     ok = bad = 0
     for aid, body in bodies.items():
         try:
-            c.update_asset(aid, body)
+            c.request("PATCH", "/assets/%s" % aid, body)
             ok += 1
         except client.AuthError:
             raise

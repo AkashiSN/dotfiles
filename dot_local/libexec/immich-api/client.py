@@ -65,7 +65,6 @@ class Client:
         self.base_url = normalize_url(base_url)
         self.token = token
         self.last_headers = {}
-        self._update_method = None
 
     def request(self, method, path, body=None, *, cookies=None, raw=False):
         """API を呼ぶ。JSON を decode して返す（204 は None、raw=True は bytes）。
@@ -105,27 +104,6 @@ class Client:
             except ValueError as e:
                 raise ApiError(200, "応答を JSON として読めません: %s" % e) from None
         return payload if raw else decoded
-
-    def update_asset(self, asset_id, body):
-        """1 つの資産を書き換える。"""
-        return self.request(self._asset_update_method(), "/assets/%s" % asset_id, body)
-
-    def update_assets(self, body):
-        """body の ids の資産をまとめて書き換える。"""
-        return self.request(self._asset_update_method(), "/assets", body)
-
-    def _asset_update_method(self):
-        """資産の更新に使うメソッド。サーバは v3 までは PUT だけ、v4 からは PATCH だけを受け付ける。
-
-        版が読めなければ、推測で書かずに ApiError。
-        """
-        if self._update_method is None:
-            version = self.request("GET", "/server/version")
-            major = version.get("major") if isinstance(version, dict) else None
-            if not isinstance(major, int):
-                raise ApiError(200, "サーバの版を読めません: %r" % (version,))
-            self._update_method = "PATCH" if major >= 4 else "PUT"
-        return self._update_method
 
     def _keep_headers(self, resp):
         # set-cookie のように同名が複数ある応答ヘッダは、改行で連結して残す。

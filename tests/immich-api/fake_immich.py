@@ -26,7 +26,6 @@ class _QuietServer(http.server.ThreadingHTTPServer):
 class FakeImmich:
     def __init__(self):
         self.routes = {}
-        self.serve_version(3, 4, 2)
         self.requests = []
         outer = self
 
@@ -72,10 +71,6 @@ class FakeImmich:
 
         self._server = _QuietServer(("127.0.0.1", 0), Handler)
         self.url = "http://127.0.0.1:%d" % self._server.server_address[1]
-
-    def serve_version(self, major, minor, patch):
-        """GET /server/version が返す版を決める（既定は 3.4.2）。"""
-        self.routes[("GET", "/api/server/version")] = (200, {"major": major, "minor": minor, "patch": patch})
 
     def body_of(self, method, path):
         """最後に来た (method, path) の要求本体（JSON なら decode 済み）。"""

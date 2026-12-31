@@ -44,14 +44,14 @@ class TimefixCliTest(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def puts(self, srv):
-        return [r for r in srv.requests if r.method == "PUT"]
+        return [r for r in srv.requests if r.method == "PATCH"]
 
     def serve_stacked(self, srv):
         stack = {"id": "s", "assetCount": 2, "primaryAssetId": "a"}
         a, raw = asset("a", "A.JPG", stack=stack), asset("a-raw", "A.CR2", stack=stack)
         srv.routes[("GET", "/api/assets/a")] = (200, a)
         srv.routes[("GET", "/api/stacks/s")] = (200, {"id": "s", "assets": [a, raw]})
-        srv.routes[("PUT", "/api/assets")] = (204, None)
+        srv.routes[("PATCH", "/api/assets")] = (204, None)
 
     def test_set_time_requires_offset(self):
         code, _, err = self.run_cli(["set-time", "2019-08-12T14:03", "--ids", "a"], "http://127.0.0.1:1")
@@ -123,7 +123,7 @@ class TimefixCliTest(unittest.TestCase):
     def test_set_time_apply_failure_exits_1(self):
         with FakeImmich() as srv:
             self.serve_stacked(srv)
-            srv.routes[("PUT", "/api/assets")] = (400, {"message": "bad"})
+            srv.routes[("PATCH", "/api/assets")] = (400, {"message": "bad"})
             code, out, err = self.run_cli(["set-time", "2019-08-12T15:00:00+09:00", "--ids", "a", "--apply"], srv.url)
         self.assertEqual(code, 1)
         self.assertIn("HTTP 400", err)
@@ -198,7 +198,7 @@ class TimefixCliTest(unittest.TestCase):
         with FakeImmich() as srv:
             srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": [bare], "nextCursor": None}})
             srv.routes[("GET", "/api/assets/a")] = (500, {"message": "x"})
-            srv.routes[("PUT", "/api/assets")] = (204, None)
+            srv.routes[("PATCH", "/api/assets")] = (204, None)
             code, _, err = self.run_cli(["shift-time", "--by", "5", "--album", "x", "--apply"], srv.url)
             puts = self.puts(srv)
         self.assertEqual(code, 1)
@@ -210,7 +210,7 @@ class TimefixCliTest(unittest.TestCase):
         del bare["stack"]
         with FakeImmich() as srv:
             srv.routes[("GET", "/api/assets/a")] = (200, bare)
-            srv.routes[("PUT", "/api/assets")] = (204, None)
+            srv.routes[("PATCH", "/api/assets")] = (204, None)
             code, _, err = self.run_cli(["set-time", "2019-08-12T15:00:00+09:00", "--ids", "a", "--apply"], srv.url)
             puts = self.puts(srv)
         self.assertEqual(code, 1)
@@ -221,7 +221,7 @@ class TimefixCliTest(unittest.TestCase):
         items = [asset("i%d" % n) for n in range(1200)]
         with FakeImmich() as srv:
             srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": items, "nextCursor": None}})
-            srv.routes[("PUT", "/api/assets")] = (204, None)
+            srv.routes[("PATCH", "/api/assets")] = (204, None)
             code, _, _ = self.run_cli(["shift-time", "--by", "1", "--album", "x", "--apply"], srv.url)
             puts = self.puts(srv)
         self.assertEqual(code, 0)
@@ -231,7 +231,7 @@ class TimefixCliTest(unittest.TestCase):
         items = [asset("i%d" % n) for n in range(1200)]
         with FakeImmich() as srv:
             srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": items, "nextCursor": None}})
-            srv.routes[("PUT", "/api/assets")] = lambda req: (400, {"message": "bad"}) if "i0" in req.body["ids"] else (204, None)
+            srv.routes[("PATCH", "/api/assets")] = lambda req: (400, {"message": "bad"}) if "i0" in req.body["ids"] else (204, None)
             code, _, err = self.run_cli(["shift-time", "--by", "1", "--album", "x", "--apply"], srv.url)
             puts = self.puts(srv)
         self.assertEqual(code, 1)
@@ -266,7 +266,7 @@ class TimefixCliTest(unittest.TestCase):
         items = [asset("i%d" % n) for n in range(1200)]
         with FakeImmich() as srv:
             srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": items, "nextCursor": None}})
-            srv.routes[("PUT", "/api/assets")] = lambda req: (401, {"message": "no"}) if "i500" in req.body["ids"] else (204, None)
+            srv.routes[("PATCH", "/api/assets")] = lambda req: (401, {"message": "no"}) if "i500" in req.body["ids"] else (204, None)
             code, out, err = self.run_cli(["shift-time", "--by", "1", "--album", "x", "--apply"], srv.url)
             n_puts = len(self.puts(srv))
         self.assertEqual(code, 3)
@@ -291,7 +291,7 @@ class TimefixCliTest(unittest.TestCase):
             return 204, None
         with FakeImmich() as srv, mock.patch.object(client, "TIMEOUT_S", 0.2):
             srv.routes[("POST", "/api/search/metadata")] = (200, {"assets": {"items": items, "nextCursor": None}})
-            srv.routes[("PUT", "/api/assets")] = put
+            srv.routes[("PATCH", "/api/assets")] = put
             code, out, err = self.run_cli(["shift-time", "--by", "1", "--album", "x", "--apply"], srv.url)
         self.assertEqual(code, 1)
         self.assertIn("書きました: 100 件（失敗 500 件）", out)
@@ -304,7 +304,7 @@ class TimefixCliTest(unittest.TestCase):
     def test_set_time_failure_saves_ids(self):
         with FakeImmich() as srv:
             self.serve_stacked(srv)
-            srv.routes[("PUT", "/api/assets")] = (400, {"message": "bad"})
+            srv.routes[("PATCH", "/api/assets")] = (400, {"message": "bad"})
             code, _, err = self.run_cli(["set-time", "2019-08-12T15:00:00+09:00", "--ids", "a", "--apply"], srv.url)
         self.assertEqual(code, 1)
         files = self.failed_files()
@@ -317,7 +317,7 @@ class PutBatchesTest(unittest.TestCase):
         def __init__(self, outcomes):
             self.outcomes = list(outcomes)
 
-        def update_assets(self, body):
+        def request(self, method, path, body):
             exc = self.outcomes.pop(0)
             if exc:
                 raise exc
