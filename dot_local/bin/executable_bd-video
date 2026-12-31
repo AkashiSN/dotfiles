@@ -174,7 +174,9 @@ probe() {
 		;;
 	esac
 
-	P_AUDIO=$(ffprobe -v error -select_streams a:0 -show_entries stream=index -of csv=p=0 "file:$src")
+	# 音声が無ければ P_AUDIO は空。P_CUT は、映像が始まる前にある音声の秒数（1ms 未満なら空）
+	P_AUDIO=$(ffprobe -v error -select_streams a:0 -show_entries stream=start_time -of default=nw=1 "file:$src")
+	P_CUT=$(awk -v v="$first" -v a="${P_AUDIO#*=}" 'BEGIN { if (a ~ /^-?[0-9]/ && v - a >= 0.001) printf "%.3f", v - a }')
 }
 
 cmd_make() {
@@ -224,15 +226,15 @@ cmd_make() {
 	fi
 
 	# 動画を全部調べてから、受け付けられないものがあれば止まる
-	local P_RATE P_SIZE P_FORMAT P_SLOW P_FRAMES P_START P_AUDIO
-	local rates=() sizes=() formats=() slows=() counts=() starts=() audios=() bad=0 mixed=0 i
+	local P_RATE P_SIZE P_FORMAT P_SLOW P_FRAMES P_START P_AUDIO P_CUT
+	local rates=() sizes=() formats=() slows=() counts=() starts=() audios=() cuts=() bad=0 mixed=0 i
 	for src in "${srcs[@]}"; do
 		probe "$src" || {
 			bad=1
 			continue
 		}
 		rates+=("$P_RATE") sizes+=("$P_SIZE") formats+=("$P_FORMAT") slows+=("$P_SLOW")
-		counts+=("$P_FRAMES") starts+=("$P_START") audios+=("$P_AUDIO")
+		counts+=("$P_FRAMES") starts+=("$P_START") audios+=("$P_AUDIO") cuts+=("$P_CUT")
 		[[ "$P_FORMAT" == "${formats[0]}" ]] || mixed=1
 	done
 	((bad == 0)) || die "使えない動画があるので止めます"
@@ -266,14 +268,18 @@ cmd_make() {
 	# 映像は時刻をフレーム番号から付け直す。ちょうど 24 / 30 / 60fps の動画は、これで 0.1% 遅くなる。
 	# 音声の長さは、つないだ全体の境目を 48kHz のサンプルに丸めた差にして、端数を溜めない
 	local inputs=() graph="" vjoin="" ajoin="" chapters="" keys=""
-	local total=0 samples=0 end frames ms v a
+	local total=0 samples=0 end frames ticks us v a
 	for ((i = 0; i < n; i++)); do
 		inputs+=(-i "file:${srcs[i]}")
 		frames=${counts[i]}
 
-		ms=$(((total * 1001 * 1000 * 2 + fps) / (2 * fps)))
-		chapters+="${chapters:+;}$(printf '%02d:%02d:%02d.%03d' \
-			$((ms / 3600000)) $((ms / 60000 % 60)) $((ms / 1000 % 60)) $((ms % 1000)))"
+		# チャプターは先頭のフレームより前に来てはいけない（前の動画の終わりから再生が始まりうる）。
+		# ディスク上の単位（45kHz）に切り上げる。tsMuxeR は受け取った秒を 45kHz に切り捨てるので、
+		# 1/4 目盛り足した時刻をマイクロ秒で渡し、狙った目盛りに落とす
+		ticks=$(((total * 1001 * 45000 + fps - 1) / fps))
+		us=$((ticks > 0 ? (4 * ticks + 1) * 100 / 18 : 0))
+		chapters+="${chapters:+;}$(printf '%02d:%02d:%02d.%06d' \
+			$((us / 3600000000)) $((us / 60000000 % 60)) $((us / 1000000 % 60)) $((us % 1000000)))"
 		keys+="${keys:++}eq(n,$total)"
 
 		v="scale=w='2*round(min(1920,1080*dar)/2)':h='2*round(min(1080,1920/dar)/2)'"
@@ -294,6 +300,8 @@ cmd_make() {
 		total=$((total + frames))
 		end=$(((total * 1001 * 48000 * 2 + fps) / (2 * fps)))
 		if [[ -n "${audios[i]}" ]]; then
+			[[ -z "${cuts[i]}" ]] ||
+				echo "${srcs[i]}: 映像が始まる前にある ${cuts[i]} 秒の音声を切ります" >&2
 			a="[$i:a:0]atrim=start=${starts[i]},asetpts=PTS-${starts[i]}/TB"
 			a+=",aresample=48000:async=1:first_pts=0"
 			((slows[i] == 0)) || a+=",atempo=1000/1001"

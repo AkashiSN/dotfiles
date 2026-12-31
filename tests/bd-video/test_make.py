@@ -1,6 +1,7 @@
 import array
 import json
 import re
+import struct
 import subprocess
 
 import pytest
@@ -93,6 +94,46 @@ def chapters(work):
     meta = (work / "bd.meta").read_text()
     marks = re.search(r"--custom-chapters=(\S+)", meta).group(1).split(";")
     return [int(h) * 3600 + int(m) * 60 + float(s) for h, m, s in (x.split(":") for x in marks)]
+
+
+def mpls_marks(iso):
+    """ISO の中の 00000.mpls のチャプターの時刻（45kHz）。"""
+    data = iso.read_bytes()
+    head = data.index(b"MPLS0200")
+    marks = head + struct.unpack_from(">I", data, head + 12)[0]
+    count = struct.unpack_from(">H", data, marks + 4)[0]
+    return [struct.unpack_from(">I", data, marks + 6 + 14 * i + 4)[0] for i in range(count)]
+
+
+def video_pts(iso):
+    """ISO の中の m2ts から、フレームごとの (PTS（90kHz）, IDR か) を取り出す。"""
+    data = iso.read_bytes()
+    # m2ts は 192 バイト単位で、5 バイト目が 0x47。32 個続く位置を先頭とみなす
+    start = next(
+        o for o in range(0, len(data) - 6144, 2048)
+        if all(data[o + 192 * i + 4] == 0x47 for i in range(32))
+    )  # fmt: skip
+    frames = []
+    for o in range(start, len(data) - 191, 192):
+        p = data[o + 4 : o + 192]
+        if p[0] != 0x47:
+            break
+        # 映像の PID で、中身のあるパケットだけを見る
+        if (p[1] & 0x1F) << 8 | p[2] != 0x1011 or not p[3] & 0x10:
+            continue
+        payload = p[5 + p[4] :] if p[3] & 0x20 else p[4:]
+        if p[1] & 0x40:
+            t = payload[9:14]
+            pts = (t[0] >> 1 & 7) << 30 | t[1] << 22 | t[2] >> 1 << 15 | t[3] << 7 | t[4] >> 1
+            frames.append((pts, bytearray(payload[9 + payload[8] :])))
+        else:
+            frames[-1][1].extend(payload)
+
+    def is_idr(es):
+        types = (m.group(1)[0] & 0x1F for m in re.finditer(rb"\x00\x00\x01(.)", es, re.S))
+        return next(t for t in types if t in (1, 5)) == 5
+
+    return [(pts, is_idr(es)) for pts, es in frames]
 
 
 def label(work):
@@ -212,6 +253,28 @@ def test_chapters(iso_30p):
     assert types[first][0] == 5
 
 
+@pytest.mark.parametrize("rate", ["24000/1001", "30000/1001"])
+def test_marks_not_before_idr(clip, run_make, tmp_path, rate):
+    """チャプターが IDR より前にあると、前の動画の終わりから再生が始まる機種がありうる。
+
+    境目の 33 / 66 フレーム目は 1ms の倍数でなく、PTS（90kHz）も 45kHz では表せない位置を含む。
+    """
+    num, den = map(int, rate.split("/"))
+    src = clip("a.mov", rate=rate, dur=32.75 * den / num)
+    assert frame_count(src) == 33
+    out = tmp_path / "o.iso"
+    r = run_make(src, src, src, "-o", out)
+    assert r.returncode == 0, r.stderr
+    frames = sorted(video_pts(out))
+    assert len(frames) == 99
+    heads = [frames[i] for i in (0, 33, 66)]
+    assert [idr for _, idr in heads] == [True] * 3
+    late = [mark * 2 - pts for mark, (pts, _) in zip(mpls_marks(out), heads, strict=True)]
+    # 許されるのは 1ms（90 目盛り）まで。45kHz に切り上げた分だけなら 2 目盛り未満に収まる
+    assert late[0] == 0
+    assert all(0 <= x < 2 for x in late), late
+
+
 def test_check_gets_chapter_count(clip, run_make, tmp_path):
     a = clip("a.mov", dur=1)
     out = tmp_path / "o.iso"
@@ -288,8 +351,6 @@ def test_no_audio(clip, run_make, tmp_path):
     r = run_make(a, b, "-o", out, "--keep")
     assert r.returncode == 0, r.stderr
     cut = 35 * 1001 / 30000
-    # 1.16783 秒。1ms に丸めると 1.168（切り捨てなら 1.167）
-    assert chapters(work_of(out))[1] == 1.168
     audio = pcm(work_of(out) / "a.ac3")
     assert len(audio) / 48000 == pytest.approx(95 * 1001 / 30000, abs=AC3_FRAME)
     assert peak(audio, 0, cut - 0.04) < 10
@@ -326,6 +387,27 @@ def test_audio_alignment(clip, run_make, tmp_path, first):
     assert onset(low) == pytest.approx(first.get("audio_delay", 0), abs=0.04)
     # 1 本目の音は 2 本目に食い込まない
     assert peak(low, cut + 0.04, cut + 0.9) < 1000
+
+
+@pytest.mark.parametrize(
+    "opts, cut",
+    [
+        (dict(video_delay=0.5, audio_dur=1.5), "0.500 秒"),
+        (dict(audio_delay=0.5), None),
+        (dict(), None),
+    ],
+    ids=["late-video", "late-audio", "together"],
+)
+def test_message_when_leading_audio_is_cut(clip, run_make, tmp_path, opts, cut):
+    src = clip("lead.mov", dur=1, **opts)
+    r = run_make(src, "-o", tmp_path / "o.iso")
+    assert r.returncode == 0, r.stderr
+    lines = [x for x in r.stderr.splitlines() if "音声を切ります" in x]
+    if cut:
+        assert len(lines) == 1
+        assert "lead.mov" in lines[0] and cut in lines[0]
+    else:
+        assert lines == []
 
 
 # ---------- 絵の収め方 ----------
