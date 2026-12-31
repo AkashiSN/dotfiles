@@ -17,6 +17,9 @@ Library
 # sd-archive は diskutil / hdiutil / Disk Arbitration を使う macOS 専用ツール
 .local/bin/sd-archive
 .local/libexec/sd-archive
+# bd-video は Apple Silicon の macOS 専用
+.local/bin/bd-video
+.local/libexec/bd-video
 # beatcut のメニューバーのアプリ（AppKit）のソース。ビルドは darwin だけ
 .local/libexec/beatcut/app
 {{- end }}
