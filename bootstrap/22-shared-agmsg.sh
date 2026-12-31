@@ -16,8 +16,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$here/lib.sh"
 
-AGMSG_VERSION="1.9.5"
-AGMSG_COMMIT="87ca1631d504899c5da07167338955586644af15"
+AGMSG_VERSION="1.10.2"
+AGMSG_COMMIT="d5160e2b694788001f54b64ef804d8daa56a30f1"
 
 SHARED_ROOT="${SHARED_ROOT:-/opt}"
 ROOT="$SHARED_ROOT/agmsg"

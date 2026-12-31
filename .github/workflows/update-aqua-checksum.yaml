@@ -36,7 +36,7 @@ jobs:
       # update-checksum-action は aqua 本体を入れないので先に導入する。
       - uses: aquaproj/aqua-installer@v4.2.1
         with:
-          aqua_version: v2.66.6
+          aqua_version: v2.66.7
         env:
           AQUA_GITHUB_TOKEN: ${{ github.token }}
       # aqua.yaml はリポジトリ直下ではなくこのディレクトリにある。
