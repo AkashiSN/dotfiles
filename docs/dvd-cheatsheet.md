@@ -16,8 +16,8 @@ dvd-video make movie.mov              # → movie_DVD.iso（同じフォルダ�
 dvd-video make movie.mov -o out.iso --label MY_MOVIE --keep
 dvd-video check movie_DVD.iso         # 家庭用プレーヤーで読める並びか確かめる（make の最後でも走る）
 dvd-video status                      # ドライブとディスクの状態
-dvd-video burn movie_DVD.iso          # テスト書き込み → 本番（4 倍速・ファイナライズ・照合）
-dvd-video burn movie_DVD.iso --speed 8 --no-test
+dvd-video burn movie_DVD.iso          # 焼く（4 倍速・ファイナライズ・照合）
+dvd-video burn movie_DVD.iso --speed 8 --test   # 先にテスト書き込みをする
 ```
 
 | オプション | 意味 |
@@ -26,7 +26,7 @@ dvd-video burn movie_DVD.iso --speed 8 --no-test
 | `make --label <名前>` | ディスクのボリューム名（英数字と `_`、32 文字まで）。既定は動画名から作り、英数字が無ければ `DVD_VIDEO` |
 | `make --keep` | 途中のファイル（`movie.mpg` / `VIDEO_TS` / `dvdauthor.log`）を `<出力名>.work/` に残す |
 | `burn --speed <n>` | 書き込み速度（既定 4）。DVD-R は 4 倍くらいが無難 |
-| `burn --no-test` | レーザーを点けないテスト書き込みを省く |
+| `burn --test` | 先に、レーザーを点けないテスト書き込みをする（途中でディスクの入れ直しが要ることがある） |
 
 ## make がすること
 
@@ -67,12 +67,12 @@ ProRes 422 HQ / タイムラインと同じフレームレート / 音声 Linear
 
 1. `check` を通す。不合格の ISO は焼かない
 2. ドライブと空の DVD-R があるか確かめる
-3. `hdiutil burn -testburn`（レーザーを点けずに一連の流れを通す）
+3. `--test` を付けたときだけ、`hdiutil burn -testburn`（レーザーを点けずに一連の流れを通す）
 4. `hdiutil burn -speed 4 -forceclose -verifyburn`（ファイナライズして、書いた内容を照合）
 5. 焼いたディスクと ISO の中の `VIDEO_TS` を 1 ファイルずつハッシュで突き合わせ、取り出す
    （書き込み直後はディスクがすぐ見えないので、マウントされるまで最大 60 回・1 秒おきに待つ）
 
-テスト書き込みのあとにディスクが出てくることがある。入れ直せば本番が始まる（それまで待っている）。
+テスト書き込みのあとは、`-noeject` を付けていてもディスクが出てくることがある。入れ直せば本番が始まる（それまで待っている）。
 本番は照合込みで十数分かかることがあり、終わるまで進み具合は出ない。**途中で抜かない。**
 
 ## ディスクとドライブ
@@ -124,3 +124,6 @@ ffprobe -v error -show_entries stream=codec_name,display_aspect_ratio,field_orde
   9.8Mbps の上限があるので無くならない。目印を付けた映像を後から ffmpeg の `-c copy` でまとめると、コマの時刻が
   最大 1 フィールドほどずれ、GOP の先頭に時刻の無いところができたため、時刻は圧縮と同時に `setts` で付けている。
   **この方式で焼いたディスクは、まだ家庭用プレーヤーで試していない。**
+- **2027-01（テスト書き込みを既定から外した）**: 以前は毎回テスト書き込みをしていた。`-noeject` を付けても終わると
+  ディスクが出てきて、入れ直すまで本番が始まらなかった。焼いた後の照合で失敗は分かるので、`--test` を付けた
+  ときだけにした。

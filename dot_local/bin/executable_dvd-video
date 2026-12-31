@@ -4,7 +4,7 @@
 # 使い方:
 #   dvd-video make <動画> [-o <出力.iso>] [--label <ボリューム名>] [--keep]
 #   dvd-video check <ISO>
-#   dvd-video burn <ISO> [--speed <倍速>] [--no-test]
+#   dvd-video burn <ISO> [--speed <倍速>] [--test]
 #   dvd-video status
 #
 #   make   動画を MPEG-2（720x480）にして dvdauthor で VIDEO_TS にまとめ、ISO にする。
@@ -15,9 +15,10 @@
 #   check  ISO を家庭用プレーヤーと同じ見方で確かめる。IFO に書かれたセクタの番地と、ISO の中の
 #          実際のファイルの位置が一致するか、UDF 1.02 と ISO9660 の両方があるかを見る。
 #          パソコンの再生ソフトはファイル名で探すので、番地がずれた ISO でも再生できてしまう。
-#   burn   DVD-R に焼く。check を通らない ISO は焼かない。先にレーザーを点けないテスト書き込み（-testburn）を通し、
-#          本番は指定速度（既定 4 倍）で書いてファイナライズし、書いた内容を照合する。
-#          最後にディスクと ISO の中のファイルをハッシュで突き合わせる。
+#   burn   DVD-R に焼く。check を通らない ISO は焼かない。指定速度（既定 4 倍）で書いてファイナライズし、
+#          書いた内容を照合する。最後にディスクと ISO の中のファイルをハッシュで突き合わせて、取り出す。
+#          --test を付けると、先にレーザーを点けないテスト書き込み（-testburn）を通す。macOS は、-noeject を
+#          付けてもテストの後にディスクを出すことがあり、そのときは入れ直しが要る。
 #   status ドライブとディスクの状態を出す（drutil status）。
 #
 # 映像:
@@ -219,14 +220,18 @@ cmd_check() {
 
 # ---------- burn ----------
 cmd_burn() {
-	local iso="" speed=4 test=1
+	local iso="" speed=4 test=0
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
 		--speed)
 			speed="${2:?}"
 			shift 2
 			;;
-		--no-test)
+		--test)
+			test=1
+			shift
+			;;
+		--no-test) # 既定と同じ
 			test=0
 			shift
 			;;
