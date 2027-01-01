@@ -13,8 +13,8 @@ cd-audio make movie.mov                          # 動画の音を 1 トラッ�
 cd-audio make movie.mov --split 3:32.92          # 全体の頭から 3:32.92 で 2 トラックに分ける
 cd-audio make a.flac b.wav -o disc.cue           # 1 曲 1 トラック。曲の間に隙間は入らない
 cd-audio check disc.cue                          # 隙間なしで焼ける形か（make の最後でも走る）
-cd-audio burn disc.cue                           # テスト書き込み → 本番（8 倍速）→ 突き合わせ
-cd-audio burn disc.cue --speed 16 --no-test
+cd-audio burn disc.cue                           # 焼く（4 倍速）→ 突き合わせ
+cd-audio burn disc.cue --speed 16 --test         # 先にテスト書き込みをする（途中でディスクの入れ直しが要る）
 cd-audio verify disc.cue                         # 焼いた CD を後から突き合わせる
 cd-audio status                                  # ドライブとディスクの状態
 ```
@@ -23,8 +23,8 @@ cd-audio status                                  # ドライブとディスク�
 | --- | --- |
 | `make -o <cue>` | 出力先。WAV は同じ名前で隣に置く。既定は `<最初の入力>_CD.cue` |
 | `make --split <時刻>` | 全体の頭からの時刻でトラックを分ける（`212.9` / `3:32.9`）。何回でも書ける |
-| `burn --speed <n>` | 書き込み速度（既定 8）。ドライブが対応する速度に下げて焼く（4 / 10 / 16 倍速…のドライブなら 8 は 4 倍速） |
-| `burn --no-test` | レーザーを点けないテスト書き込みを省く |
+| `burn --speed <n>` | 書き込み速度（既定 4）。使える速度は `cd-audio status` の Write Speeds に出る |
+| `burn --test` | 先に、レーザーを点けないテスト書き込みをする。終わるとディスクが出てくるので、入れ直すと本番が始まる |
 
 ## make がすること
 
@@ -39,17 +39,18 @@ cd-audio status                                  # ドライブとディスク�
 ## burn がすること
 
 1. `check` を通し、空の CD-R が入っているか確かめる
-2. `cdrecord -dao -dummy`（レーザーを点けずに一連の流れを通す）
-3. `cdrecord -dao`（SAO。ディスクを一度に書く）。トラックごとに書く方式（TAO）は間に 2 秒の無音が入るので使わない
-4. **verify**: macOS が見せるトラックごとの AIFF を読み、トラックの長さと音の中身を WAV と 1 サンプルずつ比べる。
-   焼いた直後に音楽 CD として見えないときは、ディスクを出して入れ直しを頼む（5 分待つ）
+2. WAV の音をヘッダなしの `disc.bin` に、区切りを `BINARY` の `disc.cue` にして、一時フォルダに書く
+3. `--test` を付けたときだけ、`drutil burn -test -eject`（レーザーを点けずに一連の流れを通す）。入れ直しを 5 分待つ
+4. `drutil burn -mount`（macOS 標準。焼いたあとも取り出さない）。CUE に隙間の指定が無いので、2 曲目からの前の無音は 0 秒になる
+5. **verify**: macOS が見せるトラックごとの AIFF を読み、トラックの長さと音の中身を WAV と 1 サンプルずつ比べる。
+   焼いた直後に音楽 CD として見えないときは、ディスクを出して入れ直しを頼む（5 分待つ）。一致しないときは
+   1 回だけ読み直し、それでも違えば失敗にする
 
 CD ドライブは音の読み書きの位置が機種ごとに一定数ずれるので、verify はずれを求めてから比べ、サンプル数を出す
 （千サンプル = 23 ミリ秒くらいまでなら正常。Pioneer BDR-UD02 では 667）。
 
-cdrecord は `Insufficient … privileges` / `Cannot set priority` / `high risk for buffer underruns` の警告を出す。
-管理者権限なしで動かすと必ず出るもので、失敗ではない。`sudo` は使わず、データの供給が途切れても続きから
-書けるドライブの機能（`driveropts=burnfree`。cdrecord の既定はオフ）で防ぎ、結果は verify で確かめる。
+テスト書き込みのあとディスクを出さずに置くと、ドライブがテストの曲目表を覚えたままになり、空のディスクが
+「Audio CD」としてマウントされる（音は読めず、`drutil status` から blank が消える）。入れ直すと空に戻る。
 
 ## ディスクとドライブ
 
@@ -62,3 +63,15 @@ cdrecord は `Insufficient … privileges` / `Cannot set priority` / `high risk 
 - CD と DVD は別の機械なので、頭は人が合わせる。再生ボタンから出るまでの間が機械ごとに違うので、本番の機械で試す
 - 途中のトラックからでは合わない。必ずトラック 1 の頭から再生する
 - 1 枚に別々の動画の音を入れると、隙間が無いので続けて鳴る。動画ごとにディスクを分ける
+
+## 経緯
+
+- **2027-01（書き込みを cdrecord から drutil に替えた）**: 以前は `cdrecord -dao`（cdrtools）で焼いていた。Pioneer BDR-UD02 では、
+  2 トラックの CUE を焼くと、2 トラック目の最初の書き込みで約 15 秒応答がなくなり、
+  `logical unit communication time-out` で必ず止まった（4 倍速のテスト書き込みで 2 回、10 倍速で 1 回、本番で 1 回。どれも同じ位置）。
+  1 トラックならテスト書き込みは最後まで通った。同じ 2 トラックを `drutil burn` で焼くと最後まで書け、音も WAV と一致した。
+  ドライブ側と cdrecord 側のどちらが原因かは分かっていない
+- **2027-01（テスト書き込みを `--test` にした）**: 以前は既定で行い、`--no-test` で省いていた。`dvd-video` とそろえ、
+  ディスクの入れ直しも要るので、付けたときだけにした。`--no-test` は既定と同じ意味で残す
+- **2027-01（一致しないとき読み直すようにした）**: `drutil` で焼いた直後の verify が 1 回だけ不一致になり、
+  同じディスクを読み直すと 3 回とも完全に一致した

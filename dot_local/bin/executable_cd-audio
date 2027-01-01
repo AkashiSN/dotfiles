@@ -4,7 +4,7 @@
 # 使い方:
 #   cd-audio make <音源か動画>... [-o <出力.cue>] [--split <時刻>]...
 #   cd-audio check <CUE>
-#   cd-audio burn <CUE> [--speed <倍速>] [--no-test]
+#   cd-audio burn <CUE> [--speed <倍速>] [--test]
 #   cd-audio verify <CUE>
 #   cd-audio status
 #
@@ -13,12 +13,13 @@
 #           そこでもトラックを分ける（何回でも書ける）。区切りは番地を打つだけで、音は切らない。
 #           出力の既定は <最初の入力と同じ場所>/<名前>_CD.cue。最後に check を通す。
 #   check   CUE と WAV が隙間なしで焼ける形かを見る。
-#   burn    CD-R に焼く。レーザーを点けないテスト書き込み（-dummy）を通してから、ディスクを一度に書く
-#           方式（SAO）で焼く。この方式だけがトラック間の 2 秒の無音を入れずに書ける。最後に verify を通す。
+#   burn    CD-R に焼く。macOS 標準の drutil に音と CUE を渡し、トラック間に隙間を入れずに書く。
+#           最後に verify を通す。--test を付けると、先にレーザーを点けないテスト書き込みをする
+#           （終わるとディスクが出てくるので、入れ直すと本番が始まる）。
 #   verify  入っている CD を読み、トラックの長さと音の中身が WAV と同じかを 1 サンプルずつ比べる。
 #   status  ドライブとディスクの状態を出す（drutil status）。
 #
-# 前提: ffmpeg / cdrecord（cdrtools）/ python3（chezmoi の install-packages で導入）、drutil（macOS 標準）
+# 前提: ffmpeg / python3（chezmoi の install-packages で導入）、drutil（macOS 標準）
 
 set -euo pipefail
 
@@ -120,7 +121,7 @@ cd_mount() {
 verify_disc() {
 	local dir f n=0 pcm=()
 	dir=$(cd_mount "$2") || return 2
-	TMP=$(mktemp -d)
+	[[ -n "$TMP" ]] || TMP=$(mktemp -d)
 	echo "CD を読んで突き合わせ中" >&2
 	# ファイル名は「1 曲名.aiff」の形なので、先頭の番号の順に読む
 	while IFS= read -r f; do
@@ -140,15 +141,26 @@ cmd_verify() {
 	((rc == 0)) || die "CD の中身が WAV と一致しません"
 }
 
+# 空の CD-R が入っているか
+blank_cd() {
+	local st
+	st=$(drutil status) || return 1
+	grep -q 'Type: *CD-R' <<<"$st" && grep -q 'Writability: .*blank' <<<"$st"
+}
+
 cmd_burn() {
-	local cue="" speed=8 test=1
+	local cue="" speed=4 test=0
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
 		--speed)
 			speed="${2:?}"
 			shift 2
 			;;
-		--no-test)
+		--test)
+			test=1
+			shift
+			;;
+		--no-test) # 既定と同じ
 			test=0
 			shift
 			;;
@@ -161,40 +173,45 @@ cmd_burn() {
 		esac
 	done
 	[[ -n "$cue" && -f "$cue" ]] || usage
-	need cdrecord drutil ffmpeg python3
+	need drutil ffmpeg python3
 	python3 -I "$CUE_PY" check "$cue" >/dev/null || die "$cue はこのままでは焼けません（cd-audio check で詳細）"
 
-	local st dev dir name
-	st=$(drutil status) || st=""
-	if ! grep -q 'Type: *CD-R' <<<"$st" || ! grep -q 'Writability: .*blank' <<<"$st"; then
-		die "空の CD-R が入っていません（DVD-R では音楽 CD になりません。cd-audio status で確認）"
-	fi
-	dev=$(cdrecord -scanbus 2>/dev/null | awk '/Removable CD-ROM/{print $1; exit}') || dev=""
-	[[ -n "$dev" ]] || die "cdrecord から CD ドライブが見えません（直挿しで認識しないときは USB ハブ経由で繋ぐ）"
+	blank_cd || die "空の CD-R が入っていません（DVD-R では音楽 CD になりません。cd-audio status で確認）"
 
-	# cdrecord は root でないと優先度とメモリを確保できず、バッファ切れの警告を出す。root では動かさず、
-	# データの供給が途切れても続きから書けるドライブの機能（BURN-Free。cdrecord の既定はオフ）で防ぐ
-	echo "cdrecord の privileges / priority / buffer underrun の警告は、管理者権限なしで動かすと必ず出ます" >&2
-	# CUE の中の WAV は CUE と同じ場所から探させる
-	dir=$(cd "$(dirname "$cue")" && pwd)
-	name=$(basename "$cue")
+	local i
+	TMP=$(mktemp -d)
+	python3 -I "$CUE_PY" image "$cue" "$TMP"
 	if ((test)); then
 		echo "テスト書き込み（レーザーは点けない）" >&2
-		(cd "$dir" && cdrecord dev="$dev" speed="$speed" gracetime=2 driveropts=burnfree -dao -dummy cuefile="$name") ||
+		# 取り出さずに続けると、ドライブがテストの曲目表を覚えたままで、空のディスクを書き込み済みと見せる
+		if ! drutil burn -test -noverify -eject -speed "$speed" "$TMP/disc.cue" 2>&1 | tee "$TMP/log" ||
+			! grep -q 'Burn completed' "$TMP/log"; then
 			die "テスト書き込みに失敗しました（ディスクは空のまま）"
+		fi
+		echo "テスト書き込みは通りました。同じディスクを入れ直すと本番を始めます（5 分待ちます）" >&2
+		for ((i = 0; i < 300; i++)); do
+			! blank_cd || break
+			sleep 1
+		done
+		((i < 300)) || die "空の CD-R が入らなかったので、本番は書き込んでいません"
 	fi
-	echo "書き込み（最大 ${speed} 倍速・隙間なし。途中で抜かない）" >&2
-	(cd "$dir" && cdrecord dev="$dev" speed="$speed" gracetime=2 driveropts=burnfree -dao cuefile="$name") ||
+	echo "書き込み（${speed} 倍速・隙間なし。途中で抜かない）" >&2
+	drutil burn -notest -noverify -mount -speed "$speed" "$TMP/disc.cue" ||
 		die "書き込みに失敗しました（このディスクは使えません）"
 
 	# 焼いた直後はそのままでは音楽 CD として見えないことがあるので、出して入れ直してもらう
 	local rc=0
-	verify_disc "$dir/$name" 20 || rc=$?
+	verify_disc "$cue" 20 || rc=$?
 	if ((rc == 2)); then
 		drutil eject || true
 		echo "書き込みは終わりました。突き合わせるので、同じディスクを入れ直してください（5 分待ちます）" >&2
 		rc=0
-		verify_disc "$dir/$name" 300 || rc=$?
+		verify_disc "$cue" 300 || rc=$?
+	fi
+	if ((rc == 1)); then
+		echo "焼いた直後は読み間違えることがあるので、もう一度読みます" >&2
+		rc=0
+		verify_disc "$cue" 20 || rc=$?
 	fi
 	((rc != 2)) || die "書き込みは終わりましたが、突き合わせは未実施です（入れ直して cd-audio verify）"
 	((rc == 0)) || die "CD の中身が WAV と一致しません"
