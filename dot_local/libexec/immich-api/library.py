@@ -103,6 +103,8 @@ def _get_asset(c, asset_id):
             _sleep(_retry_wait(c, e, delay))
 
 
+get_asset = _get_asset  # 他のモジュールから使う公開名
+
 ABORT_AFTER = 5  # 取り直しの後でも失敗した資産がこの数だけ続いたら、残りの確認をやめる
 PROGRESS_EVERY = 500
 ABORTED = "打ち切り"

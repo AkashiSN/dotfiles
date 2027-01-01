@@ -5,6 +5,7 @@ import collections
 import datetime
 import json
 import os
+import pathlib
 import sys
 import webbrowser
 
@@ -15,6 +16,9 @@ import client  # noqa: E402
 import dupes  # noqa: E402
 import guard  # noqa: E402
 import library  # noqa: E402
+import offset  # noqa: E402
+import offset_review  # noqa: E402
+import offset_store  # noqa: E402
 import session  # noqa: E402
 import stacking  # noqa: E402
 import takeout  # noqa: E402
@@ -648,7 +652,129 @@ def _dupes(argv, base_url):
     return _dupes_list(argv[1:] if argv and argv[0] == "list" else argv, base_url)
 
 
-COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time, "dupes": _dupes}
+def _fix_offset_scan(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api fix-offset scan", description="撮影時刻が 9 時間先の写真を探して保存する")
+    parser.parse_args(argv)
+
+    def work(c):
+        shots = offset.shots(library.search_all(c, {"type": "IMAGE"}))
+        candidates = offset.detect(shots)
+        groups = offset.group(candidates, shots)
+        offset_store.save(offset_store.build(shots, candidates, groups, offset_store.load()))
+        print("候補: %d 件（まとまり %d 個）。保存しました: %s" % (len(candidates), len(groups), offset_store.path()))
+        counts = collections.Counter((x.shot.camera, x.shot.taken.astimezone(timeutil.JST).year) for x in candidates)
+        for (camera, year), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            print("  %s %d: %d 件" % (camera, year, n))
+        for x in candidates[:EXAMPLE_COUNT]:
+            print("  %s: %s → %s" % (x.shot.name, timeutil.to_jst_str(x.shot.taken), timeutil.to_jst_str(x.fixed)))
+        if len(candidates) > EXAMPLE_COUNT:
+            print("  ほか %d 件" % (len(candidates) - EXAMPLE_COUNT))
+        if candidates:
+            print("確認するなら `immich-api fix-offset review`")
+        return EXIT_OK
+
+    return _run_with_client(base_url, work)
+
+
+def _fix_offset_review(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api fix-offset review", description="候補を前後の写真と並べて確かめるページを開く")
+    parser.add_argument("--port", type=int, default=offset_review.REVIEW_PORT, help="待ち受けるポート（既定: %(default)s）")
+    parser.add_argument("--no-open", action="store_true", help="ブラウザを開かず URL だけ表示する")
+    args = parser.parse_args(argv)
+    data = offset_store.load()
+    if data is None:
+        print("immich-api: 保存がありません。先に `immich-api fix-offset scan` を実行してください", file=sys.stderr)
+        return EXIT_ERROR
+
+    def work(c):
+        if c.token is None:
+            print("immich-api: ログインしていないので、サムネイルは出ません（`immich-api login`）", file=sys.stderr)
+        page = os.path.join(os.path.dirname(os.path.abspath(__file__)), offset_review.PAGE_NAME)
+        try:
+            srv = offset_review.make_server(c, data, args.port, pathlib.Path(page), client.normalize_url(base_url))
+        except OSError as e:
+            print("immich-api: 確認ページを開けません: %s" % e, file=sys.stderr)
+            return EXIT_ERROR
+        url = "http://127.0.0.1:%d/%s/" % (srv.server_address[1], srv.secret)
+        print("→ %s（Ctrl-C で終了）" % url, file=sys.stderr)
+        if not args.no_open and not webbrowser.open(url):
+            print("ブラウザを開けませんでした。上の URL を開いてください", file=sys.stderr)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+        print("確認済み: %d まとまり / 書く対象: %d 件。書くなら `immich-api fix-offset apply`"
+              % (len(data.get("confirmed") or []), len(offset_store.targets(data))))
+        return EXIT_OK
+
+    return _run_with_client(base_url, work)
+
+
+def _fix_offset_apply(argv, base_url):
+    parser = argparse.ArgumentParser(prog="immich-api fix-offset apply", description="確認済みの候補の撮影時刻を 9 時間戻す（既定は表示だけ）")
+    parser.add_argument("--limit", type=int, metavar="N", help="先頭から N 件だけ書く")
+    parser.add_argument("--apply", action="store_true", help="実際に書く")
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        return _usage_error("--limit は 1 以上にしてください")
+    data = offset_store.load()
+    if data is None:
+        print("immich-api: 保存がありません。先に `immich-api fix-offset scan` を実行してください", file=sys.stderr)
+        return EXIT_ERROR
+    ids = offset_store.targets(data)[:args.limit]
+
+    if not args.apply:
+        groups = data.get("groups") or []
+        confirmed = set(data.get("confirmed") or [])
+        skip = set(data.get("excluded") or []) | set(data.get("written") or [])
+        open_groups = [g for g in groups if g["key"] not in confirmed]
+        open_count = sum(1 for g in open_groups for i in g["candidateIds"] if i not in skip)
+        print("書く: %d 件（確認済み %d まとまり。未確認 %d まとまりの %d 件は書きません）。書くなら --apply"
+              % (len(ids), len(groups) - len(open_groups), len(open_groups), open_count))
+        for i in ids[:TIME_EXAMPLES]:
+            a = data["assets"][i]
+            print("  %s: %s → %s" % (a["name"], timeutil.to_jst_str(timeutil.parse_aware(a["taken"])),
+                                     timeutil.to_jst_str(timeutil.parse_aware(a["fixed"]))))
+        if len(ids) > TIME_EXAMPLES:
+            print("  ほか %d 件" % (len(ids) - TIME_EXAMPLES))
+        return EXIT_OK
+
+    def work(c):
+        try:
+            result = offset.apply_fix(c, data, ids)
+        finally:
+            offset_store.save(data)
+        print("書きました: %d 件 / 既に直っていた: %d 件 / scan の後に変わったので飛ばした: %d 件 / 失敗: %d 件"
+              % (len(result.written), len(result.already), len(result.changed), len(result.failed)))
+        for i, reason in result.failed:
+            print("immich-api: %s を書けません: %s" % (data["assets"][i]["name"], reason), file=sys.stderr)
+        if result.aborted:
+            print("immich-api: %d 件続けて失敗したので残りを試していません。打ち切り: %d 件。"
+                  "サーバの様子を見てから同じコマンドを叩き直してください" % (library.ABORT_AFTER, len(result.aborted)),
+                  file=sys.stderr)
+        if result.auth:
+            print("immich-api: 401 を受けたので止めました。`immich-api login` して同じコマンドをもう一度実行してください"
+                  "（書けた分は保存済みです）", file=sys.stderr)
+        print("書いたあとは `immich-api stack-raw` で組み直せます")
+        return EXIT_AUTH if result.auth else EXIT_ERROR if result.failed or result.aborted else EXIT_OK
+
+    return _run_with_client(base_url, work)
+
+
+def _fix_offset(argv, base_url):
+    if argv and argv[0] == "scan":
+        return _fix_offset_scan(argv[1:], base_url)
+    if argv and argv[0] == "review":
+        return _fix_offset_review(argv[1:], base_url)
+    if argv and argv[0] == "apply":
+        return _fix_offset_apply(argv[1:], base_url)
+    return _usage_error("使い方: immich-api fix-offset scan | review [--port N] [--no-open] | apply [--limit N] [--apply]")
+
+
+COMMANDS = {"stack-raw": _stack_raw, "set-time": _set_time, "shift-time": _shift_time, "dupes": _dupes,
+            "fix-offset": _fix_offset}
 
 
 def _takeout_index(argv):
