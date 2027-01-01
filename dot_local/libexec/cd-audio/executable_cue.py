@@ -4,6 +4,7 @@
 使い方:
   cue.py build <出力.cue> <PCM> [<PCM>...] [--split <時刻>]...
   cue.py check <CUE>
+  cue.py image <CUE> <フォルダ>
   cue.py compare <CUE> <トラックの PCM> [<トラックの PCM>...]
 
 PCM は 44.1kHz / 16bit / ステレオのリトルエンディアン（ヘッダなし）。
@@ -109,6 +110,17 @@ def check(cue):
     return ok
 
 
+def image(cue, out):
+    """drutil burn に渡す disc.bin（ヘッダなしの音）と disc.cue を <フォルダ> に書く。"""
+    wav, starts, _ = load(cue)
+    with wave.open(str(wav), "rb") as w:
+        (out / "disc.bin").write_bytes(w.readframes(w.getnframes()))
+    lines = ['FILE "disc.bin" BINARY']
+    for n, s in enumerate(starts, 1):
+        lines += [f"  TRACK {n:02d} AUDIO", f"    INDEX 01 {msf(s)}"]
+    (out / "disc.cue").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def compare(cue, tracks):
     """読み取った音を WAV と 1 サンプルずつ比べる。
 
@@ -161,6 +173,9 @@ def main(argv):
         return True
     if len(argv) == 2 and argv[0] == "check":
         return check(Path(argv[1]))
+    if len(argv) == 3 and argv[0] == "image":
+        image(Path(argv[1]), Path(argv[2]))
+        return True
     if len(argv) >= 3 and argv[0] == "compare":
         return compare(Path(argv[1]), argv[2:])
     sys.exit(__doc__)
